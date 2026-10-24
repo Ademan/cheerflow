@@ -4,3 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+cheerflow-proto = { workspace = true }
+cheerflow-rates = { workspace = true }
+ark-lib = { workspace = true }
+bark-wallet = { workspace = true }
+bitcoin = { workspace = true }
+lightning-invoice = { workspace = true }
+nostr-sdk = { workspace = true }
+tokio = { workspace = true }

@@ -8,3 +8,29 @@ members = [
     "crates/cheerflow-spa",
     "crates/cheerflow-wallet",
 ]
+
+[workspace.dependencies]
+# Internal
+cheerflow-proto = { path = "crates/cheerflow-proto" }
+cheerflow-rates = { path = "crates/cheerflow-rates" }
+cheerflow-service = { path = "crates/cheerflow-service" }
+
+# Bark (Second). Released together; keep all three on the same version.
+ark-lib = "0.8.0"
+bark-wallet = "0.8.0"
+bip321 = "0.4.0"
+
+# Bitcoin and Lightning: match Bark's requirements.
+bitcoin = "0.32.7"
+lightning-invoice = "0.34.1"
+
+# Nostr
+nostr = { version = "0.45.5", default-features = false, features = ["std", "os-rng", "nip59"] }
+nostr-sdk = "0.45.4"
+
+# UI
+dioxus = "0.7.10"
+qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+
+# Runtime
+tokio = "1.35"
