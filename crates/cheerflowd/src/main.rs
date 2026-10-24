@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use bark::movement::Movement;
 use bark::onchain::OnchainWallet;
+use bark::payment_request::PaymentInitOutput;
 use bark::persist::BarkPersister;
 use bark::persist::sqlite::SqliteClient;
 use bark::{Config, OpenWalletArgs, Wallet, WalletSeed};
@@ -46,7 +48,7 @@ enum Command {
     OnchainAddress,
     /// Move on-chain funds into Ark
     Board {
-        /// Amount in sats, or `all`
+        /// Amount with a unit (e.g. 10000sat), or `all`
         amount: BoardAmount,
     },
     /// Print the address at an already derived key index, or a newly derived one
@@ -56,8 +58,8 @@ enum Command {
     },
     /// Mint a Lightning invoice, and cancel it unless --keep
     Invoice {
-        /// Amount in sats
-        sats: u64,
+        /// Amount with a unit (e.g. 1000sat)
+        amount: Amount,
         /// Leave the invoice open to be paid
         #[arg(long)]
         keep: bool,
@@ -66,8 +68,9 @@ enum Command {
     Send {
         /// Ark address, Lightning invoice or BIP 321 URI
         destination: String,
-        /// Amount in sats, if the destination doesn't carry one
-        sats: Option<u64>,
+        /// Amount with a unit (e.g. 2000sat), if the destination doesn't
+        /// carry one
+        amount: Option<Amount>,
     },
     /// Run the wallet's daemon, print wallet movements, and check that a relay
     /// forwards kind 21059 events
@@ -81,16 +84,16 @@ enum Command {
 #[derive(Clone, Copy)]
 enum BoardAmount {
     All,
-    Sats(u64),
+    Amount(Amount),
 }
 
 impl FromStr for BoardAmount {
-    type Err = std::num::ParseIntError;
+    type Err = <Amount as FromStr>::Err;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "all" => Ok(Self::All),
-            sats => sats.parse().map(Self::Sats),
+            amount => amount.parse().map(Self::Amount),
         }
     }
 }
@@ -117,11 +120,11 @@ async fn main() -> anyhow::Result<()> {
         Command::OnchainAddress => onchain_address(&open(&datadir, false).await?).await,
         Command::Board { amount } => board(&open(&datadir, false).await?, amount).await,
         Command::ArkAddress { index } => ark_address(&open(&datadir, false).await?, index).await,
-        Command::Invoice { sats, keep } => {
-            invoice(&open(&datadir, false).await?, sats, keep).await
+        Command::Invoice { amount, keep } => {
+            invoice(&open(&datadir, false).await?, amount, keep).await
         }
-        Command::Send { destination, sats } => {
-            send(&open(&datadir, false).await?, &destination, sats).await
+        Command::Send { destination, amount } => {
+            send(&open(&datadir, false).await?, &destination, amount).await
         }
         Command::Watch { relay } => watch(&datadir, &relay).await,
     }
@@ -234,7 +237,7 @@ async fn board(wallet: &Wallet, amount: BoardAmount) -> anyhow::Result<()> {
     sync(wallet).await?;
     let pending = match amount {
         BoardAmount::All => wallet.board_all().await?,
-        BoardAmount::Sats(sats) => wallet.board_amount(Amount::from_sat(sats)).await?,
+        BoardAmount::Amount(amount) => wallet.board_amount(amount).await?,
     };
     println!("Board broadcast: {pending:#?}");
     println!("It completes after confirmation; run `watch` (or `info`) to let the wallet register it.");
@@ -250,9 +253,9 @@ async fn ark_address(wallet: &Wallet, index: Option<u32>) -> anyhow::Result<()> 
     Ok(())
 }
 
-async fn invoice(wallet: &Wallet, sats: u64, keep: bool) -> anyhow::Result<()> {
+async fn invoice(wallet: &Wallet, amount: Amount, keep: bool) -> anyhow::Result<()> {
     let invoice = wallet
-        .bolt11_invoice(Amount::from_sat(sats), Some("Cheerflow spike".to_owned()), None)
+        .bolt11_invoice(amount, Some("Cheerflow spike".to_owned()), None)
         .await?;
     println!("{invoice}");
     if !keep {
@@ -264,16 +267,41 @@ async fn invoice(wallet: &Wallet, sats: u64, keep: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn send(wallet: &Wallet, destination: &str, sats: Option<u64>) -> anyhow::Result<()> {
+async fn send(wallet: &Wallet, destination: &str, amount: Option<Amount>) -> anyhow::Result<()> {
     sync(wallet).await?;
     let request = wallet.parse_payment_request(destination).await?;
     let option = request.default_option().context("no usable payment method")?;
-    let amount = request.amount.or(sats.map(Amount::from_sat));
+    let amount = request.amount.or(amount);
     let output = wallet
         .send_payment(&option.method, amount, None::<&str>, true)
         .await?;
-    println!("{output:#?}");
+    match output {
+        PaymentInitOutput::Ark(movement) => println!("Sent over Ark, movement {movement}"),
+        PaymentInitOutput::Lightning(invoice) => {
+            println!("Paid invoice, payment hash {}", invoice.payment_hash())
+        }
+        PaymentInitOutput::Onchain(txid) => println!("Sent on-chain, txid {txid}"),
+    }
+    let balance = wallet.balance().await?;
+    println!("Balance: spendable {}, pending {}", balance.spendable, balance.pending_in_round);
     Ok(())
+}
+
+/// One line per wallet movement, in place of Bark's multi-line debug output.
+fn print_movement(movement: &Movement) {
+    let mut line = format!(
+        "movement {} {}/{} {}: {}, fee {}",
+        movement.id,
+        movement.subsystem.name,
+        movement.subsystem.kind,
+        movement.status,
+        movement.effective_balance,
+        movement.offchain_fee,
+    );
+    if let Some(hash) = movement.metadata.get("payment_hash").and_then(|hash| hash.as_str()) {
+        line.push_str(&format!(", payment hash {hash}"));
+    }
+    println!("{line}");
 }
 
 async fn watch(datadir: &Path, relay: &str) -> anyhow::Result<()> {
@@ -301,8 +329,15 @@ async fn watch(datadir: &Path, relay: &str) -> anyhow::Result<()> {
     let probe = EventBuilder::new(Kind::Custom(21059), "cheerflowd relay probe")
         .tag(Tag::public_key(keys.public_key()))
         .finalize(&Keys::generate())?;
-    sender.send_event(&probe).await?;
-    println!("[{:.1?}] Published kind 21059 probe {}", started.elapsed(), probe.id);
+    // send_event succeeds even when every relay rejects the event; the
+    // rejections are in `failed`.
+    let output = sender.send_event(&probe).await?;
+    for url in output.success.keys() {
+        println!("[{:.1?}] {url} accepted kind 21059 probe {}", started.elapsed(), probe.id);
+    }
+    for (url, reason) in &output.failed {
+        println!("[{:.1?}] {url} rejected kind 21059 probe: {reason}", started.elapsed());
+    }
 
     let mut movements = wallet.subscribe_notifications();
     println!("Watching wallet movements and Nostr events; Ctrl-C to stop.");
@@ -310,7 +345,13 @@ async fn watch(datadir: &Path, relay: &str) -> anyhow::Result<()> {
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
-            Some(notification) = movements.next() => println!("Wallet: {notification:#?}"),
+            Some(notification) = movements.next() => {
+                print!("[{:.1?}] Wallet: ", started.elapsed());
+                match notification.movement() {
+                    Some(movement) => print_movement(movement),
+                    None => println!("{notification:?}"),
+                }
+            }
             Some(notification) = nostr.next() => {
                 if let ClientNotification::Event { relay_url, event, .. } = notification {
                     println!("[{:.1?}] Nostr: kind {} {} from {relay_url}", started.elapsed(), event.kind, event.id);
@@ -318,7 +359,10 @@ async fn watch(datadir: &Path, relay: &str) -> anyhow::Result<()> {
             }
             _ = tick.tick() => {
                 let balance = wallet.balance().await?;
-                println!("Balance: spendable {}, pending {}", balance.spendable, balance.pending_in_round);
+                println!(
+                    "[{:.1?}] Balance: spendable {}, pending {}",
+                    started.elapsed(), balance.spendable, balance.pending_in_round,
+                );
             }
         }
     }
