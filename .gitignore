@@ -1,0 +1,3 @@
+/target
+# Built by crates/cheerflow-spa/build.rs
+/crates/cheerflow-spa/assets/nostr-pow-worker/

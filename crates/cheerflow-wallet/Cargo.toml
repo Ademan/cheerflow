@@ -5,5 +5,9 @@ edition = "2024"
 
 [dependencies]
 cheerflow-service = { workspace = true }
-dioxus = { workspace = true, features = ["desktop"] }
+dioxus = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[features]
+default = ["desktop"]
+desktop = ["dioxus/desktop"]

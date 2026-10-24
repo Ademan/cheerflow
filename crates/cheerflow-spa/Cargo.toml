@@ -8,10 +8,16 @@ cheerflow-proto = { workspace = true }
 cheerflow-rates = { workspace = true }
 ark-lib = { workspace = true, features = ["wasm-web"] }
 bip321 = { workspace = true }
-dioxus = { workspace = true, features = ["web"] }
+dioxus = { workspace = true }
+js-sys = { workspace = true }
 lightning-invoice = { workspace = true }
+nostr-pow-worker = { workspace = true }
 nostr-sdk = { workspace = true }
 qrcode = { workspace = true }
+
+[features]
+default = ["web"]
+web = ["dioxus/web"]
 
 # nostr's rand needs getrandom's browser backend on wasm.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

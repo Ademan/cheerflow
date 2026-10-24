@@ -1,0 +1,5 @@
+[application]
+
+[bundle]
+identifier = "org.cheerflow.wallet"
+publisher = "Cheerflow"

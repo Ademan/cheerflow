@@ -1,0 +1,13 @@
+[package]
+name = "nostr-pow"
+version = "0.1.0"
+edition = "2024"
+description = "NIP-13 proof of work for Nostr events, hashing only what changes between tries"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+nostr = { workspace = true }

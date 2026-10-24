@@ -7,6 +7,8 @@ members = [
     "crates/cheerflow-service",
     "crates/cheerflow-spa",
     "crates/cheerflow-wallet",
+    "crates/nostr-pow",
+    "crates/nostr-pow-worker",
 ]
 
 [workspace.dependencies]
@@ -14,6 +16,8 @@ members = [
 cheerflow-proto = { path = "crates/cheerflow-proto" }
 cheerflow-rates = { path = "crates/cheerflow-rates" }
 cheerflow-service = { path = "crates/cheerflow-service" }
+nostr-pow = { path = "crates/nostr-pow" }
+nostr-pow-worker = { path = "crates/nostr-pow-worker" }
 
 # Bark (Second). Released together; keep all three on the same version.
 ark-lib = "0.8.0"
@@ -34,3 +38,16 @@ qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
 
 # Runtime
 tokio = "1.35"
+
+# Serialization and hashing
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+# Browser
+futures-channel = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = "0.3"

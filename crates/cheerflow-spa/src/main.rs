@@ -1,3 +1,15 @@
+use dioxus::prelude::*;
+
+mod pow_bench;
+
 fn main() {
-    println!("Hello, world!");
+    dioxus::launch(App);
+}
+
+#[component]
+fn App() -> Element {
+    rsx! {
+        h1 { "Cheerflow" }
+        pow_bench::PowBench {}
+    }
 }

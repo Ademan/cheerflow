@@ -1,0 +1,39 @@
+[package]
+name = "nostr-pow-worker"
+version = "0.1.0"
+edition = "2024"
+description = "Mines NIP-13 proof of work for Nostr events in Web Workers"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Builds the worker module (with wasm-pack, `--target web`) rather than only
+# the page-side pool.
+worker = []
+
+[dependencies]
+nostr-pow = { workspace = true }
+futures-channel = { workspace = true }
+futures-util = { workspace = true }
+js-sys = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+web-sys = { workspace = true, features = [
+    "DedicatedWorkerGlobalScope",
+    "ErrorEvent",
+    "Event",
+    "MessageEvent",
+    "Navigator",
+    "Window",
+    "Worker",
+    "WorkerOptions",
+    "WorkerType",
+] }
+
+# wasm-opt would be downloaded at build time; leave optimisation to the page's
+# own build.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
