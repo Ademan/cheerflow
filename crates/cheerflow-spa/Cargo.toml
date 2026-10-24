@@ -18,7 +18,25 @@ qrcode = { workspace = true }
 [features]
 default = ["web"]
 web = ["dioxus/web"]
+# Spike A3 (temporary): each probe uses one dependency the way the SPA will,
+# so its code stays in the build and its size can be measured.
+probe-nostr = []
+probe-ark = []
+probe-bolt11 = []
+probe-bip321 = []
+probe-qr = []
+probe-all = ["probe-nostr", "probe-ark", "probe-bolt11", "probe-bip321", "probe-qr"]
 
-# nostr's rand needs getrandom's browser backend on wasm.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# nostr's rand needs getrandom's browser backend on wasm.
 getrandom = { version = "0.4", features = ["wasm_js"] }
+# rust-nostr reads the time through universal-time, which needs the binary to
+# supply a clock on wasm (src/clock.rs).
+universal-time = "0.3"
+web-sys = { workspace = true, features = ["Performance", "Window"] }
+# Small secp256k1 precomputed tables: the default ones add about 1.1 MB of
+# incompressible data to the wasm. Signing and verifying get slower, which
+# doesn't matter for the few signatures the page handles. One entry per
+# secp256k1-sys version in the build (0.10: bitcoin, nostr; 0.14: ark-lib).
+secp256k1-sys-0-10 = { package = "secp256k1-sys", version = "0.10", features = ["lowmemory"] }
+secp256k1-sys-0-14 = { package = "secp256k1-sys", version = "0.14", features = ["lowmemory"] }
