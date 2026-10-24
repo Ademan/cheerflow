@@ -1,0 +1,10 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/cheerflowd",
+    "crates/cheerflow-proto",
+    "crates/cheerflow-rates",
+    "crates/cheerflow-service",
+    "crates/cheerflow-spa",
+    "crates/cheerflow-wallet",
+]
