@@ -27,7 +27,8 @@ const DB_FILE: &str = "db.sqlite";
 /// A Bark wallet on Second's signet Ark server, with a Nostr client.
 #[derive(Parser)]
 struct Cli {
-    /// Wallet directory [default: ~/.local/share/cheerflowd/signet]
+    /// Wallet directory [default: the platform's data directory, then
+    /// cheerflowd/signet]
     #[arg(long, global = true)]
     datadir: Option<PathBuf>,
 
@@ -126,9 +127,11 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+/// The platform's per-user data directory (e.g. `$XDG_DATA_HOME` on Linux),
+/// then `cheerflowd/<network>`.
 fn default_datadir() -> anyhow::Result<PathBuf> {
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
-    Ok(PathBuf::from(home).join(".local/share/cheerflowd/signet"))
+    let data = dirs::data_dir().context("no data directory for this platform; pass --datadir")?;
+    Ok(data.join("cheerflowd").join(NETWORK.to_string()))
 }
 
 fn config() -> Config {
