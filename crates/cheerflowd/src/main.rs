@@ -1,21 +1,5 @@
 //! Spike A1: a Bark wallet on Second's signet Ark server, running alongside a
-//! Nostr client in one process.
-//!
-//! Usage: `cheerflowd [--datadir DIR] <command>`
-//!
-//! - `create`: create a wallet (writes a new mnemonic to DIR/mnemonic)
-//! - `info`: server, balances and pending boards
-//! - `onchain-address`: an on-chain address to fund the wallet
-//! - `board <sats|all>`: move on-chain funds into Ark
-//! - `ark-address [index]`: the address at an already derived key index
-//!   (`peek_address`), or a newly derived one
-//! - `invoice <sats> [--keep]`: mint a Lightning invoice, and cancel it unless
-//!   `--keep`
-//! - `send <destination> [sats]`: pay an Ark address, invoice or BIP 321 URI
-//! - `watch [relay]`: run the wallet's daemon, print wallet movements, and
-//!   check that a relay forwards kind 21059 events
-//!
-//! The default data directory is `~/.local/share/cheerflowd/signet`.
+//! Nostr client in one process. Run `cheerflowd --help` for usage.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -28,6 +12,7 @@ use bark::persist::BarkPersister;
 use bark::persist::sqlite::SqliteClient;
 use bark::{Config, OpenWalletArgs, Wallet, WalletSeed};
 use bitcoin::{Amount, Network};
+use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use nostr_sdk::prelude::*;
 
@@ -39,6 +24,76 @@ const DEFAULT_RELAY: &str = "wss://nos.lol";
 const MNEMONIC_FILE: &str = "mnemonic";
 const DB_FILE: &str = "db.sqlite";
 
+/// A Bark wallet on Second's signet Ark server, with a Nostr client.
+#[derive(Parser)]
+struct Cli {
+    /// Wallet directory [default: ~/.local/share/cheerflowd/signet]
+    #[arg(long, global = true)]
+    datadir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Create a wallet (writes a new mnemonic to DATADIR/mnemonic)
+    Create,
+    /// Show the server, balances and pending boards
+    Info,
+    /// Print an on-chain address to fund the wallet
+    OnchainAddress,
+    /// Move on-chain funds into Ark
+    Board {
+        /// Amount in sats, or `all`
+        amount: BoardAmount,
+    },
+    /// Print the address at an already derived key index, or a newly derived one
+    ArkAddress {
+        /// Key index to peek at (must already be derived)
+        index: Option<u32>,
+    },
+    /// Mint a Lightning invoice, and cancel it unless --keep
+    Invoice {
+        /// Amount in sats
+        sats: u64,
+        /// Leave the invoice open to be paid
+        #[arg(long)]
+        keep: bool,
+    },
+    /// Pay an Ark address, Lightning invoice or BIP 321 URI
+    Send {
+        /// Ark address, Lightning invoice or BIP 321 URI
+        destination: String,
+        /// Amount in sats, if the destination doesn't carry one
+        sats: Option<u64>,
+    },
+    /// Run the wallet's daemon, print wallet movements, and check that a relay
+    /// forwards kind 21059 events
+    Watch {
+        /// Relay to probe
+        #[arg(default_value = DEFAULT_RELAY)]
+        relay: String,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum BoardAmount {
+    All,
+    Sats(u64),
+}
+
+impl FromStr for BoardAmount {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "all" => Ok(Self::All),
+            sats => sats.parse().map(Self::Sats),
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // nostr-sdk and Bark's gRPC client both use rustls, which needs a crypto
@@ -49,37 +104,25 @@ async fn main() -> anyhow::Result<()> {
         .install_default()
         .map_err(|_| anyhow::anyhow!("a rustls crypto provider is already installed"))?;
 
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let datadir = match args.iter().position(|arg| arg == "--datadir") {
-        Some(index) => {
-            let mut taken = args.drain(index..index + 2);
-            taken.next();
-            PathBuf::from(taken.next().context("--datadir needs a path")?)
-        }
+    let cli = Cli::parse();
+    let datadir = match cli.datadir {
+        Some(datadir) => datadir,
         None => default_datadir()?,
     };
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    match args.as_slice() {
-        ["create"] => create(&datadir).await,
-        ["info"] => info(&open(&datadir, false).await?).await,
-        ["onchain-address"] => onchain_address(&open(&datadir, false).await?).await,
-        ["board", amount] => board(&open(&datadir, false).await?, amount).await,
-        ["ark-address"] => ark_address(&open(&datadir, false).await?, None).await,
-        ["ark-address", index] => {
-            ark_address(&open(&datadir, false).await?, Some(index.parse()?)).await
+    match cli.command {
+        Command::Create => create(&datadir).await,
+        Command::Info => info(&open(&datadir, false).await?).await,
+        Command::OnchainAddress => onchain_address(&open(&datadir, false).await?).await,
+        Command::Board { amount } => board(&open(&datadir, false).await?, amount).await,
+        Command::ArkAddress { index } => ark_address(&open(&datadir, false).await?, index).await,
+        Command::Invoice { sats, keep } => {
+            invoice(&open(&datadir, false).await?, sats, keep).await
         }
-        ["invoice", sats] => invoice(&open(&datadir, false).await?, sats.parse()?, false).await,
-        ["invoice", sats, "--keep"] => {
-            invoice(&open(&datadir, false).await?, sats.parse()?, true).await
+        Command::Send { destination, sats } => {
+            send(&open(&datadir, false).await?, &destination, sats).await
         }
-        ["send", destination] => send(&open(&datadir, false).await?, destination, None).await,
-        ["send", destination, sats] => {
-            send(&open(&datadir, false).await?, destination, Some(sats.parse()?)).await
-        }
-        ["watch"] => watch(&datadir, DEFAULT_RELAY).await,
-        ["watch", relay] => watch(&datadir, relay).await,
-        _ => bail!("unknown command; see the comment at the top of src/main.rs"),
+        Command::Watch { relay } => watch(&datadir, &relay).await,
     }
 }
 
@@ -184,12 +227,11 @@ async fn onchain_address(wallet: &Wallet) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn board(wallet: &Wallet, amount: &str) -> anyhow::Result<()> {
+async fn board(wallet: &Wallet, amount: BoardAmount) -> anyhow::Result<()> {
     sync(wallet).await?;
-    let pending = if amount == "all" {
-        wallet.board_all().await?
-    } else {
-        wallet.board_amount(Amount::from_sat(amount.parse()?)).await?
+    let pending = match amount {
+        BoardAmount::All => wallet.board_all().await?,
+        BoardAmount::Sats(sats) => wallet.board_amount(Amount::from_sat(sats)).await?,
     };
     println!("Board broadcast: {pending:#?}");
     println!("It completes after confirmation; run `watch` (or `info`) to let the wallet register it.");

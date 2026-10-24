@@ -10,6 +10,7 @@ ark-lib = { workspace = true }
 bark-wallet = { workspace = true, features = ["onchain-bdk"] }
 bip39 = { workspace = true }
 bitcoin = { workspace = true }
+clap = { workspace = true }
 futures-util = { workspace = true }
 env_logger = "0.11"
 nostr-sdk = { workspace = true }
