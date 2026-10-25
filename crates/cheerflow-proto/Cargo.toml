@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+bitcoin = { workspace = true }
 lightning-invoice = { workspace = true }
 nostr = { workspace = true }
 secp256k1 = { workspace = true }
 
 [dev-dependencies]
-bitcoin = { workspace = true }
 proptest = { workspace = true }

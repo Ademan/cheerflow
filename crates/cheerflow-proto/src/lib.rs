@@ -7,6 +7,7 @@ pub mod endpoint;
 pub mod error;
 pub mod kind;
 pub mod method;
+pub mod receipt;
 pub mod reply;
 pub mod request;
 pub mod status;
