@@ -1,5 +1,5 @@
 //! Spike A1: a Bark wallet on Second's signet Ark server, running alongside a
-//! Nostr client in one process. Run `cheerflowd --help` for usage.
+//! Nostr client in one process. Run `cheerflow --help` for usage.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -20,7 +20,7 @@ const DEFAULT_RELAY: &str = "wss://nos.lol";
 #[derive(Parser)]
 struct Cli {
     /// Wallet directory [default: the platform's data directory, then
-    /// cheerflowd/signet]
+    /// cheerflow/signet]
     #[arg(long, global = true)]
     datadir: Option<PathBuf>,
 
@@ -233,7 +233,7 @@ async fn watch(datadir: &Path, relay: &str) -> anyhow::Result<()> {
     let sender = Client::default();
     sender.add_relay(relay).await?;
     sender.connect().await;
-    let probe = EventBuilder::new(Kind::Custom(21059), "cheerflowd relay probe")
+    let probe = EventBuilder::new(Kind::Custom(21059), "cheerflow relay probe")
         .tag(Tag::public_key(keys.public_key()))
         .finalize(&Keys::generate())?;
     // send_event succeeds even when every relay rejects the event; the

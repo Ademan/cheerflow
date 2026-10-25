@@ -21,10 +21,10 @@ const MNEMONIC_FILE: &str = "mnemonic";
 const DB_FILE: &str = "db.sqlite";
 
 /// The platform's per-user data directory (e.g. `$XDG_DATA_HOME` on Linux),
-/// then `cheerflowd/<network>`.
+/// then `cheerflow/<network>`.
 pub fn default_datadir() -> anyhow::Result<PathBuf> {
     let data = dirs::data_dir().context("no data directory for this platform; pass --datadir")?;
-    Ok(data.join("cheerflowd").join(NETWORK.to_string()))
+    Ok(data.join("cheerflow").join(NETWORK.to_string()))
 }
 
 fn config() -> Config {

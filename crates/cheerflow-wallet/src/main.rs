@@ -4,7 +4,7 @@
 //! own responsiveness and prints it to stdout every 5 s, so a run without
 //! anyone watching still gives numbers.
 //!
-//! Usage: `cheerflow-wallet [--datadir DIR]` (default: as for `cheerflowd`).
+//! Usage: `cheerflow-wallet [--datadir DIR]` (default: as for `cheerflow`).
 
 mod bark;
 
@@ -51,7 +51,7 @@ fn log(line: impl std::fmt::Display) {
 #[derive(Parser)]
 struct Cli {
     /// Wallet directory [default: the platform's data directory, then
-    /// cheerflowd/signet]
+    /// cheerflow/signet]
     #[arg(long)]
     datadir: Option<PathBuf>,
 }

@@ -1,7 +1,11 @@
 [package]
-name = "cheerflowd"
+name = "cheerflow-cli"
 version = "0.1.0"
 edition = "2024"
+
+[[bin]]
+name = "cheerflow"
+path = "src/main.rs"
 
 [dependencies]
 cheerflow-service = { workspace = true }

@@ -1077,6 +1077,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cheerflow-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ark-lib",
+ "bark-wallet",
+ "bitcoin",
+ "cheerflow-service",
+ "clap",
+ "env_logger",
+ "futures-util",
+ "nostr-sdk",
+ "rustls",
+ "tokio",
+]
+
+[[package]]
 name = "cheerflow-proto"
 version = "0.1.0"
 dependencies = [
@@ -1137,23 +1154,6 @@ dependencies = [
  "dioxus",
  "futures-util",
  "qrcode",
- "rustls",
- "tokio",
-]
-
-[[package]]
-name = "cheerflowd"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ark-lib",
- "bark-wallet",
- "bitcoin",
- "cheerflow-service",
- "clap",
- "env_logger",
- "futures-util",
- "nostr-sdk",
  "rustls",
  "tokio",
 ]
