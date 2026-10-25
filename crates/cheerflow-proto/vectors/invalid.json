@@ -1,0 +1,829 @@
+{
+  "cases": [
+    {
+      "description": "the reply key is the payer key",
+      "error": "invalid",
+      "event": {
+        "content": "Great stream!",
+        "created_at": 1761068700,
+        "id": "65c50f2f64ed05c0de9b1eada5ca1c3d25a177ea04683827f9791977ddf87389",
+        "kind": 2842,
+        "pubkey": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+        "tags": [
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ],
+          [
+            "a",
+            "32842:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798:"
+          ],
+          [
+            "reply",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+          ],
+          [
+            "amount",
+            "5.00",
+            "USD"
+          ]
+        ]
+      },
+      "type": "request_rumor"
+    },
+    {
+      "description": "no amount",
+      "error": "missing_tag:amount",
+      "event": {
+        "content": "Great stream!",
+        "created_at": 1761068700,
+        "id": "887bb2f4366b604bc7555d6208921c916a9d79e4c8ac714779be68379330a3d7",
+        "kind": 2842,
+        "pubkey": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+        "tags": [
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ],
+          [
+            "a",
+            "32842:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798:"
+          ],
+          [
+            "reply",
+            "e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13"
+          ]
+        ]
+      },
+      "type": "request_rumor"
+    },
+    {
+      "description": "a USD amount with no decimals",
+      "error": "malformed_tag:amount",
+      "event": {
+        "content": "Great stream!",
+        "created_at": 1761068700,
+        "id": "eda4a8cfedfc9c084fe919e22bc1d926655e25210e1711f3f05a3a391eb88dfd",
+        "kind": 2842,
+        "pubkey": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+        "tags": [
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ],
+          [
+            "a",
+            "32842:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798:"
+          ],
+          [
+            "reply",
+            "e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13"
+          ],
+          [
+            "amount",
+            "5",
+            "USD"
+          ]
+        ]
+      },
+      "type": "request_rumor"
+    },
+    {
+      "description": "an unknown currency: reply unsupported_currency",
+      "error": "unknown_currency",
+      "event": {
+        "content": "Great stream!",
+        "created_at": 1761068700,
+        "id": "5cb152665f5f0a810a5c35a5944e1a0dc4c679b1a37150da23fff0c5a7cccbe5",
+        "kind": 2842,
+        "pubkey": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+        "tags": [
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ],
+          [
+            "a",
+            "32842:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798:"
+          ],
+          [
+            "reply",
+            "e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13"
+          ],
+          [
+            "amount",
+            "5.00",
+            "ABC"
+          ]
+        ]
+      },
+      "type": "request_rumor"
+    },
+    {
+      "description": "a lower-case currency",
+      "error": "malformed_tag:amount",
+      "event": {
+        "content": "Great stream!",
+        "created_at": 1761068700,
+        "id": "8e1fa8056ddd44d8d769208bf479bbc09f28e79ff22152f941fa4818a6897b3d",
+        "kind": 2842,
+        "pubkey": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+        "tags": [
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ],
+          [
+            "a",
+            "32842:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798:"
+          ],
+          [
+            "reply",
+            "e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13"
+          ],
+          [
+            "amount",
+            "5.00",
+            "usd"
+          ]
+        ]
+      },
+      "type": "request_rumor"
+    },
+    {
+      "description": "a zero amount",
+      "error": "invalid",
+      "event": {
+        "content": "Great stream!",
+        "created_at": 1761068700,
+        "id": "c9ee6a0cc07f3980e05089f049f28b6556d5122c6b2a7153583f0c68cd4f94f2",
+        "kind": 2842,
+        "pubkey": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+        "tags": [
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ],
+          [
+            "a",
+            "32842:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798:"
+          ],
+          [
+            "reply",
+            "e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13"
+          ],
+          [
+            "amount",
+            "0.00",
+            "USD"
+          ]
+        ]
+      },
+      "type": "request_rumor"
+    },
+    {
+      "description": "two endpoints",
+      "error": "duplicate_tag:a",
+      "event": {
+        "content": "Great stream!",
+        "created_at": 1761068700,
+        "id": "ee2aa419f3abc2f5f5ca77edf76d93ca67399e5ec08151158fa6aec1a9873184",
+        "kind": 2842,
+        "pubkey": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+        "tags": [
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ],
+          [
+            "a",
+            "32842:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798:"
+          ],
+          [
+            "reply",
+            "e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13"
+          ],
+          [
+            "amount",
+            "5.00",
+            "USD"
+          ],
+          [
+            "a",
+            "32842:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798:"
+          ]
+        ]
+      },
+      "type": "request_rumor"
+    },
+    {
+      "description": "two names",
+      "error": "duplicate_tag:name",
+      "event": {
+        "content": "Great stream!",
+        "created_at": 1761068700,
+        "id": "4fada5ddd7dd1c30114505d7b2d6d9bb0ab69ba277b962e7a2dbda5d8404e097",
+        "kind": 2842,
+        "pubkey": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+        "tags": [
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ],
+          [
+            "a",
+            "32842:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798:"
+          ],
+          [
+            "reply",
+            "e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13"
+          ],
+          [
+            "amount",
+            "5.00",
+            "USD"
+          ],
+          [
+            "name",
+            "a"
+          ],
+          [
+            "name",
+            "b"
+          ]
+        ]
+      },
+      "type": "request_rumor"
+    },
+    {
+      "description": "no destination",
+      "error": "invalid",
+      "event": {
+        "content": "",
+        "created_at": 1761068702,
+        "id": "46d525d890293c728c75550369a4766648179359fa09ac7ff1c989d04b597d99",
+        "kind": 2843,
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "tags": [
+          [
+            "e",
+            "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086"
+          ],
+          [
+            "p",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+          ],
+          [
+            "amount",
+            "0.00004762",
+            "BTC"
+          ],
+          [
+            "expiration",
+            "1761069302"
+          ]
+        ]
+      },
+      "type": "reply_rumor"
+    },
+    {
+      "description": "an amount in USD",
+      "error": "malformed_tag:amount",
+      "event": {
+        "content": "",
+        "created_at": 1761068702,
+        "id": "9dbe897d1803587394f32df9a41fa5cf34f4ca0c429ac847035953252d8fd42c",
+        "kind": 2843,
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "tags": [
+          [
+            "e",
+            "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086"
+          ],
+          [
+            "p",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+          ],
+          [
+            "amount",
+            "5.00",
+            "USD"
+          ],
+          [
+            "ark",
+            "ark1q"
+          ],
+          [
+            "expiration",
+            "1761069302"
+          ]
+        ]
+      },
+      "type": "reply_rumor"
+    },
+    {
+      "description": "an unparseable bolt11",
+      "error": "malformed_tag:bolt11",
+      "event": {
+        "content": "",
+        "created_at": 1761068702,
+        "id": "b9d25e31a23f78ab45cdf6213ea3d36db70066ddf0e94a62e171eff6583354b8",
+        "kind": 2843,
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "tags": [
+          [
+            "e",
+            "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086"
+          ],
+          [
+            "p",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+          ],
+          [
+            "amount",
+            "0.00004762",
+            "BTC"
+          ],
+          [
+            "bolt11",
+            "lnbc1nonsense"
+          ],
+          [
+            "expiration",
+            "1761069302"
+          ]
+        ]
+      },
+      "type": "reply_rumor"
+    },
+    {
+      "description": "no expiration",
+      "error": "missing_tag:expiration",
+      "event": {
+        "content": "",
+        "created_at": 1761068702,
+        "id": "a59dc9b68bf3a9ea4de4e312412ae6a4b97f4a57572c59765f97ed80b16d3d74",
+        "kind": 2843,
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "tags": [
+          [
+            "e",
+            "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086"
+          ],
+          [
+            "p",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+          ],
+          [
+            "amount",
+            "0.00004762",
+            "BTC"
+          ],
+          [
+            "ark",
+            "ark1q"
+          ]
+        ]
+      },
+      "type": "reply_rumor"
+    },
+    {
+      "description": "pow_required without pow",
+      "error": "missing_tag:pow",
+      "event": {
+        "content": "",
+        "created_at": 1761068702,
+        "id": "71f01219b48db10b4332b03fbe5788ded51973c41162cc06461fa492b82f33d7",
+        "kind": 2843,
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "tags": [
+          [
+            "e",
+            "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086"
+          ],
+          [
+            "p",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+          ],
+          [
+            "error",
+            "pow_required"
+          ]
+        ]
+      },
+      "type": "reply_rumor"
+    },
+    {
+      "description": "unsupported_currency without currency",
+      "error": "missing_tag:currency",
+      "event": {
+        "content": "",
+        "created_at": 1761068702,
+        "id": "30bc8eef8359813dde1c58f974c584878f7288a9d148e0201f892b29814f2ada",
+        "kind": 2843,
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "tags": [
+          [
+            "e",
+            "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086"
+          ],
+          [
+            "p",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+          ],
+          [
+            "error",
+            "unsupported_currency"
+          ]
+        ]
+      },
+      "type": "reply_rumor"
+    },
+    {
+      "description": "no service-marked p",
+      "error": "missing_tag:p",
+      "event": {
+        "content": "Cheers show up on stream!",
+        "created_at": 1761000000,
+        "id": "a65c8154cfeeaa9dac79f150943c7840b14074ba5b60044b458ab1b1c9eae984",
+        "kind": 32842,
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "sig": "fc8ce7f62c9feefc408eea93e1565fd8611c32e71f331a86f0370414eaa5e32522d778a28d0a3eb6aff07595e31ba7a6eb25e0951a4c684b83231cb753186333",
+        "tags": [
+          [
+            "d",
+            ""
+          ],
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ],
+          [
+            "relay",
+            "wss://relay.example.com"
+          ],
+          [
+            "method",
+            "ark"
+          ]
+        ]
+      },
+      "type": "endpoint"
+    },
+    {
+      "description": "two min tags for one denomination and method",
+      "error": "duplicate_tag:min",
+      "event": {
+        "content": "Cheers show up on stream!",
+        "created_at": 1761000000,
+        "id": "7d7911eef577d82f4998b6768d3b070649b86e89c119b761ddadb0aca05fc14c",
+        "kind": 32842,
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "sig": "badea94b7e0864557bbe424d6f574fa0654a6de5317fab2528787122a32ac9875ae9960767ecdf3ac340603def3351dc6798e6bcc2e3aa81213e23f03f78cd36",
+        "tags": [
+          [
+            "d",
+            ""
+          ],
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "",
+            "service"
+          ],
+          [
+            "relay",
+            "wss://relay.example.com"
+          ],
+          [
+            "method",
+            "ark"
+          ],
+          [
+            "min",
+            "1.00",
+            "USD"
+          ],
+          [
+            "min",
+            "2.00",
+            "USD"
+          ]
+        ]
+      },
+      "type": "endpoint"
+    },
+    {
+      "description": "no relay",
+      "error": "missing_tag:relay",
+      "event": {
+        "content": "Cheers show up on stream!",
+        "created_at": 1761000000,
+        "id": "9076d5b2e921a56cc1b3d0b069fbbe5914622cfe6acbd0b2d95a8252a5da69cf",
+        "kind": 32842,
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "sig": "d09dbcc05200a709c5df217f8326bf4e8d68f94d9c3e6110b0f4ad6984437d18b8ed31ed671f4e50616fa9cf27a5b02a55e3d92fb201cd077f830a1aa1753ac3",
+        "tags": [
+          [
+            "d",
+            ""
+          ],
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "",
+            "service"
+          ],
+          [
+            "method",
+            "ark"
+          ]
+        ]
+      },
+      "type": "endpoint"
+    },
+    {
+      "description": "a bad signature",
+      "error": "bad_signature",
+      "event": {
+        "content": "tampered",
+        "created_at": 1761000000,
+        "id": "0951f218481319f899b068cc3d5fe1139dfc2a879c54eb723230d5d2109196c2",
+        "kind": 32842,
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "sig": "6a9defa87e63ba58137754e23abb4ccda9e7e6bef113d89ba986c98013e80712c528b19110ccd7f37794e99ca7c222c255b08cf9e47da73c2da45d6d7f90d277",
+        "tags": [
+          [
+            "d",
+            ""
+          ],
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "",
+            "service"
+          ],
+          [
+            "relay",
+            "wss://relay.example.com"
+          ],
+          [
+            "method",
+            "ark"
+          ]
+        ]
+      },
+      "type": "endpoint"
+    },
+    {
+      "description": "a total that isn't the counted sum",
+      "error": "invalid",
+      "event": {
+        "content": "",
+        "created_at": 1761068760,
+        "id": "b8cb50b8e05d05e059045983f59451a4a81b169218fbed35a32f819b191d3197",
+        "kind": 2844,
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "sig": "7f557d6d3752889a470613779ed108a6a8ecec2284864db3a16c1c2af89a38c0363b5b088a19379da4df55fecf76ed0a2c729dfa32e2936e5ae8a0f228a8bf5e",
+        "tags": [
+          [
+            "e",
+            "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086"
+          ],
+          [
+            "p",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+          ],
+          [
+            "payment",
+            "ark",
+            "0.00004762",
+            "abababababababababababababababababababababababababababababababab:0",
+            "counted"
+          ],
+          [
+            "total",
+            "0.00004000",
+            "BTC"
+          ],
+          [
+            "status",
+            "accepted"
+          ]
+        ]
+      },
+      "type": "receipt"
+    },
+    {
+      "description": "a payment listed twice",
+      "error": "invalid",
+      "event": {
+        "content": "",
+        "created_at": 1761068760,
+        "id": "d98afe82d6957d3d201f49c3abed5bc8a7ae87ecdd13db371df50ef3d610f65e",
+        "kind": 2844,
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "sig": "a19e5eb06de4050858c4b6e4dfcb3ecab8fcb50ee9f33ee8e2eb03dc2b1e8d9b45279cfb62bdca883251d358c6592668b4d880c3cd5e6d72ea45becb7f209cc3",
+        "tags": [
+          [
+            "e",
+            "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086"
+          ],
+          [
+            "p",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+          ],
+          [
+            "payment",
+            "ark",
+            "0.00004762",
+            "abababababababababababababababababababababababababababababababab:0",
+            "counted"
+          ],
+          [
+            "payment",
+            "ark",
+            "0.00004762",
+            "abababababababababababababababababababababababababababababababab:0",
+            "ignored"
+          ],
+          [
+            "total",
+            "0.00004762",
+            "BTC"
+          ],
+          [
+            "status",
+            "accepted"
+          ]
+        ]
+      },
+      "type": "receipt"
+    },
+    {
+      "description": "a preimage matching no payment",
+      "error": "invalid",
+      "event": {
+        "content": "",
+        "created_at": 1761068760,
+        "id": "d502bdddcc4f9e5abe1a878446ab55714d7a9001fc92037960bfc06a6d4f4ab8",
+        "kind": 2844,
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "sig": "0bd5c679a3fe8b6b852896af77469018e5a932e8aed7bb81b5a9aa9aa2c0cb863c27402f0a610d412c6a1a521cf647f418dcde00ad11b9ebe5e534f7e3a986e3",
+        "tags": [
+          [
+            "e",
+            "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086"
+          ],
+          [
+            "p",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+          ],
+          [
+            "payment",
+            "lightning",
+            "0.00004762",
+            "72cd6e8422c407fb6d098690f1130b7ded7ec2f7f5e1d30bd9d521f015363793",
+            "counted"
+          ],
+          [
+            "total",
+            "0.00004762",
+            "BTC"
+          ],
+          [
+            "preimage",
+            "0202020202020202020202020202020202020202020202020202020202020202"
+          ],
+          [
+            "status",
+            "accepted"
+          ]
+        ]
+      },
+      "type": "receipt"
+    },
+    {
+      "description": "an unknown status",
+      "error": "malformed_tag:status",
+      "event": {
+        "content": "",
+        "created_at": 1761068760,
+        "id": "5b4c3a86683972fda94f05e656b06b69b58d3082991903e768b81a6d974d9651",
+        "kind": 2844,
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "sig": "08592e9365c4c509fa797d8ab4b34929cd8f7fb4d2c625160e120914ba28c21723db26268a95fb205b04b5267d3d1ebedaab2ecae72ed14c7c1e6eab8d4e683f",
+        "tags": [
+          [
+            "e",
+            "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086"
+          ],
+          [
+            "p",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+          ],
+          [
+            "payment",
+            "ark",
+            "0.00004762",
+            "abababababababababababababababababababababababababababababababab:0",
+            "counted"
+          ],
+          [
+            "total",
+            "0.00004762",
+            "BTC"
+          ],
+          [
+            "status",
+            "done"
+          ]
+        ]
+      },
+      "type": "receipt"
+    },
+    {
+      "description": "the rumor's pubkey isn't the seal's author",
+      "error": "invalid",
+      "event": {
+        "content": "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",
+        "created_at": 1761068700,
+        "id": "323c59223aaf3ff9313e3723ee20ca1389b84d48f1c1c2b46ccee84c1a7f40dc",
+        "kind": 21059,
+        "pubkey": "35f737927627c4af1e9a39ae02b086c6b31426d0d64f01e5ce3ee8a445bbd667",
+        "sig": "48fe74d8c24d05aa4bae93c51b10c142382d33b6680fa3dc0e61a0b4da2164e69dcd42f2226a90ef09f38766373fc8430b296f476dcbeb778a5fc472e5863893",
+        "tags": [
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ]
+        ]
+      },
+      "recipient": "service",
+      "type": "wrap"
+    },
+    {
+      "description": "the seal has tags",
+      "error": "invalid",
+      "event": {
+        "content": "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",
+        "created_at": 1761068700,
+        "id": "20e2dc5301917a058a6219c05ac24a86e0796d51901e779b9867fdb1bc51ee41",
+        "kind": 21059,
+        "pubkey": "35f737927627c4af1e9a39ae02b086c6b31426d0d64f01e5ce3ee8a445bbd667",
+        "sig": "eaefcd3627b31157bc1cc904f8ef541c1eb191d2b36da81e8453f75d0feda51a97f855e018b5d88181dcd3973900055facbd3baa8ff80a5e945438dfabcebe85",
+        "tags": [
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ]
+        ]
+      },
+      "recipient": "service",
+      "type": "wrap"
+    },
+    {
+      "description": "two p tags on the wrap",
+      "error": "duplicate_tag:p",
+      "event": {
+        "content": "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",
+        "created_at": 1761068700,
+        "id": "8b3b172d3e98ddbe1bc4f0e05727c91907208436c2da815619dd856f6b9d270e",
+        "kind": 21059,
+        "pubkey": "35f737927627c4af1e9a39ae02b086c6b31426d0d64f01e5ce3ee8a445bbd667",
+        "sig": "91d4a4863c0913f0f91f24687586685f20cf953f8a851a619c688f6770d21281de729ba75cf247eb70eeb98cddf5848e59191c5e98e68d000bd7fcae0629c11b",
+        "tags": [
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+          ],
+          [
+            "p",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+          ]
+        ]
+      },
+      "recipient": "service",
+      "type": "wrap"
+    }
+  ],
+  "description": "Events and rumors that must be rejected, with the reason this implementation gives. Keys are those in events.json; a wrap's recipient names the key that opens it. error is wrong_kind, bad_signature, decryption, unknown_currency, invalid, or missing_tag:, duplicate_tag: or malformed_tag: followed by the tag name.",
+  "wrong_rumor_id": {
+    "description": "Valid: the rumor inside carries a wrong id, which the recipient ignores, computing the request id instead.",
+    "request_id": "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086",
+    "wrap": {
+      "content": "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",
+      "created_at": 1761068700,
+      "id": "22f26830f1377c99bc1198648c36b312b4b4b3168cb0cff3a6f64bc090bd113d",
+      "kind": 21059,
+      "pubkey": "35f737927627c4af1e9a39ae02b086c6b31426d0d64f01e5ce3ee8a445bbd667",
+      "sig": "d68580e304ee1437057f69c7a91563297a3d929b6855ebee7f85ea9da1aadafe5d9c71f037e0368397dc97dcde95ca6b078a2b77995c4aabbb669bd626c3d351",
+      "tags": [
+        [
+          "p",
+          "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
+        ]
+      ]
+    }
+  }
+}

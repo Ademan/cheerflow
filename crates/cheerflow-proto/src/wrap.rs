@@ -120,7 +120,7 @@ pub fn seal_and_wrap(
     Ok(UnsignedWrap { event, keys })
 }
 
-fn encrypt(
+pub(crate) fn encrypt(
     secret_key: &SecretKey,
     recipient: &PublicKey,
     plaintext: &str,
@@ -130,7 +130,7 @@ fn encrypt(
         .map_err(|_| Error::Invalid("NIP-44 encryption failed"))
 }
 
-fn sign(keys: &Keys, mut event: UnsignedEvent, aux: &[u8; 32]) -> Event {
+pub(crate) fn sign(keys: &Keys, mut event: UnsignedEvent, aux: &[u8; 32]) -> Event {
     let id = event.id();
     let secp = Secp256k1::signing_only();
     let sig = keys.sign_schnorr_with_aux_rand(&secp, id.as_bytes(), aux);

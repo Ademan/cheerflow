@@ -12,6 +12,8 @@ pub mod reply;
 pub mod request;
 pub mod status;
 mod tags;
+#[cfg(test)]
+mod vectors;
 pub mod wrap;
 
 pub use error::Error;
