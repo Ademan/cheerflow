@@ -15,6 +15,7 @@
 mod bark;
 
 use std::cell::Cell;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc as std_mpsc;
@@ -114,7 +115,11 @@ struct Tray {
     quit: MenuId,
 }
 
-/// Fails where the platform has no tray (on Linux, without libappindicator).
+/// Fails where the platform has no tray. On Linux that means no
+/// libappindicator, which `libappindicator-sys` reports by panicking while the
+/// tray is built, so the panic is caught here (its message still prints).
+/// Uncaught, Dioxus would catch it and render nothing, and the window, set to
+/// hide on close, could then never quit.
 fn build_tray() -> anyhow::Result<Tray> {
     let show = MenuItem::new("Show", true, None);
     let quit = MenuItem::new("Quit", true, None);
@@ -126,7 +131,9 @@ fn build_tray() -> anyhow::Result<Tray> {
     if let Ok(icon) = dioxus::desktop::default_icon() {
         builder = builder.with_icon(icon);
     }
-    Ok(Tray { _icon: builder.build()?, show: show.id().clone(), quit: quit.id().clone() })
+    let icon = std::panic::catch_unwind(AssertUnwindSafe(|| builder.build()))
+        .map_err(|_| anyhow::anyhow!("libappindicator couldn't be loaded"))??;
+    Ok(Tray { _icon: icon, show: show.id().clone(), quit: quit.id().clone() })
 }
 
 /// Stops Bark's daemon, then exits the process. `launch` never returns, so
