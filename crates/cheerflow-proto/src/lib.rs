@@ -11,6 +11,7 @@ pub mod reply;
 pub mod request;
 pub mod status;
 mod tags;
+pub mod wrap;
 
 pub use error::Error;
 

@@ -12,6 +12,10 @@ use crate::error::Error;
 use crate::kind;
 use crate::tags::{TagList, at_most_one, format_coordinate, tag};
 
+/// How far a request's `created_at` may be from the service's clock, in
+/// seconds.
+pub const MAX_CLOCK_DIFFERENCE: u64 = 5 * 60;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     /// The payer key: the seal's author.
@@ -89,7 +93,7 @@ impl ReceivedRequest {
 
 impl Request {
     /// Parses a request rumor whose `pubkey` is the seal's author; see
-    /// the `wrap` module, which checks that. The request id is computed from
+    /// [`crate::wrap`], which checks that. The request id is computed from
     /// the rumor; any `id` field it carries is ignored.
     ///
     /// A service reads the [`ReplyTarget`] first. If that succeeds and this
@@ -156,6 +160,12 @@ impl Request {
         );
         rumor.ensure_id();
         rumor
+    }
+
+    /// Whether `created_at` is within 5 minutes of `now`, either way. A
+    /// service SHOULD ignore requests that aren't.
+    pub fn is_timely(&self, now: Timestamp) -> bool {
+        self.created_at.as_secs().abs_diff(now.as_secs()) <= MAX_CLOCK_DIFFERENCE
     }
 
     /// The service's checks against the endpoint the request names, other
@@ -321,6 +331,14 @@ mod tests {
             received.reply_target(),
             ReplyTarget::from_rumor(&sample().to_rumor()).unwrap()
         );
+    }
+
+    #[test]
+    fn timeliness() {
+        let request = sample();
+        let at = request.created_at;
+        assert!(request.is_timely(at + 300) && request.is_timely(at - 300));
+        assert!(!request.is_timely(at + 301) && !request.is_timely(at - 301));
     }
 
     #[test]

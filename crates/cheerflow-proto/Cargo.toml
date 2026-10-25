@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 lightning-invoice = { workspace = true }
 nostr = { workspace = true }
+secp256k1 = { workspace = true }
 
 [dev-dependencies]
 bitcoin = { workspace = true }

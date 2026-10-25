@@ -1101,6 +1101,7 @@ dependencies = [
  "lightning-invoice",
  "nostr",
  "proptest",
+ "secp256k1 0.30.0",
 ]
 
 [[package]]

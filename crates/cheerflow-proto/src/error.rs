@@ -10,6 +10,8 @@ pub enum Error {
     WrongKind(u16),
     /// The event's id or signature doesn't verify.
     BadSignature,
+    /// NIP-44 decryption failed: not for this key, or corrupted.
+    Decryption,
     /// A required tag is missing.
     MissingTag(&'static str),
     /// A tag that may appear only once appears more than once.
@@ -38,6 +40,7 @@ impl fmt::Display for Error {
         match self {
             Error::WrongKind(kind) => write!(f, "unexpected kind {kind}"),
             Error::BadSignature => f.write_str("bad id or signature"),
+            Error::Decryption => f.write_str("can't decrypt"),
             Error::MissingTag(tag) => write!(f, "missing `{tag}` tag"),
             Error::DuplicateTag(tag) => write!(f, "more than one `{tag}` tag"),
             Error::MalformedTag(tag) => write!(f, "malformed `{tag}` tag"),

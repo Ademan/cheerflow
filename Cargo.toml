@@ -28,7 +28,8 @@ bip321 = "0.4.0"
 bitcoin = "0.32.7"
 lightning-invoice = "0.34.1"
 
-# Nostr
+# Nostr. secp256k1 matches the version nostr uses.
+secp256k1 = { version = "0.30.0", default-features = false, features = ["alloc"] }
 nostr = { version = "0.45.5", default-features = false, features = ["std", "os-rng", "nip59"] }
 nostr-sdk = "0.45.4"
 

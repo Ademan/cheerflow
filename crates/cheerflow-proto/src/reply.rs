@@ -173,7 +173,7 @@ impl Reply {
     }
 
     /// Parses a reply rumor whose `pubkey` is the seal's author; see
-    /// the `wrap` module. A reply with an `error` tag is an error, whatever
+    /// [`crate::wrap`]. A reply with an `error` tag is an error, whatever
     /// else it carries.
     pub fn from_rumor(rumor: &UnsignedEvent) -> Result<Reply, Error> {
         if rumor.kind != kind::REPLY {
