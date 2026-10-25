@@ -8,6 +8,7 @@
 use std::time::Duration;
 
 use bitcoin::hashes::{Hash, sha256};
+use bitcoin::hex::DisplayHex;
 use lightning_invoice::Currency as Network;
 use nostr::event::{Event, EventId, Tag, Tags, UnsignedEvent};
 use nostr::key::{Keys, SecretKey};
@@ -48,10 +49,6 @@ fn check(name: &str, value: &Value) {
             "{path} is out of date; rerun with CHEERFLOW_WRITE_VECTORS=1 if the change is deliberate"
         );
     }
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// An event or rumor's JSON, as a value.
@@ -304,12 +301,12 @@ fn wrapped(
         "seal": to_value(opened.seal.as_json()),
         "wrap": to_value(wrap.as_json()),
         "randomness": {
-            "wrap_secret_key": hex(&r.wrap_key.to_secret_bytes()),
-            "seal_nonce": hex(&r.seal_nonce),
-            "wrap_nonce": hex(&r.wrap_nonce),
+            "wrap_secret_key": r.wrap_key.to_secret_bytes().to_lower_hex_string(),
+            "seal_nonce": r.seal_nonce.to_lower_hex_string(),
+            "wrap_nonce": r.wrap_nonce.to_lower_hex_string(),
             "seal_created_at": now.as_secs() - r.seal_delay,
-            "seal_aux": hex(&r.seal_aux),
-            "wrap_aux": hex(&wrap_aux(seed)),
+            "seal_aux": r.seal_aux.to_lower_hex_string(),
+            "wrap_aux": wrap_aux(seed).to_lower_hex_string(),
         },
     });
     (wrap, description)
@@ -387,10 +384,10 @@ fn outpoint(vout: u32) -> String {
 fn events() {
     let cast = cast();
     let keys = json!({
-        "identity": hex(&cast.identity.secret_key().to_secret_bytes()),
-        "service": hex(&cast.service.secret_key().to_secret_bytes()),
-        "payer": hex(&cast.payer.secret_key().to_secret_bytes()),
-        "reply": hex(&cast.reply.secret_key().to_secret_bytes()),
+        "identity": cast.identity.secret_key().to_secret_bytes().to_lower_hex_string(),
+        "service": cast.service.secret_key().to_secret_bytes().to_lower_hex_string(),
+        "payer": cast.payer.secret_key().to_secret_bytes().to_lower_hex_string(),
+        "reply": cast.reply.secret_key().to_secret_bytes().to_lower_hex_string(),
     });
 
     let endpoint = endpoint(&cast);
@@ -683,7 +680,7 @@ fn invalid() {
         unsigned.id = None;
         wrap::sign(&cast.service, unsigned, &[0xe3; 32])
     };
-    let wrong_preimage = hex(&[2; 32]);
+    let wrong_preimage = [2; 32].to_lower_hex_string();
     let receipt_cases = [
         (
             "a total that isn't the counted sum",

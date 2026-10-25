@@ -2,6 +2,7 @@
 //! delivered as the `content` of a tagless `kind:2844` rumor.
 
 use bitcoin::hashes::{Hash, sha256};
+use bitcoin::hex::{DisplayHex, FromHex};
 use nostr::event::{Event, EventId, UnsignedEvent};
 use nostr::key::PublicKey;
 use nostr::types::Timestamp;
@@ -11,7 +12,7 @@ use crate::error::Error;
 use crate::kind;
 use crate::method::Method;
 use crate::request::ReplyTarget;
-use crate::tags::{TagList, Values, tag};
+use crate::tags::{TagList, Values, is_lower_hex, tag};
 use crate::wrap::Opened;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -181,7 +182,7 @@ impl Receipt {
         }
         tags.push(tag(["total", &self.total.to_btc_string(), "BTC"]));
         if let Some(preimage) = &self.preimage {
-            tags.push(tag(["preimage", &hex(preimage)]));
+            tags.push(tag(["preimage", &preimage.to_lower_hex_string()]));
         }
         let status = match self.status {
             ReceiptStatus::Accepted => "accepted",
@@ -288,9 +289,9 @@ fn parse_payment(values: Values<'_>) -> Result<Payment, Error> {
     }
     let id = values.get(3)?.to_owned();
     let id_ok = match Method::from_name(&method_name) {
-        Some(Method::Lightning) => is_lower_hex(&id),
+        Some(Method::Lightning) => is_lower_hex(&id, 64),
         Some(Method::Ark) => id.split_once(':').is_some_and(|(txid, vout)| {
-            is_lower_hex(txid)
+            is_lower_hex(txid, 64)
                 && !vout.is_empty()
                 && vout.bytes().all(|b| b.is_ascii_digit())
                 && (vout == "0" || !vout.starts_with('0'))
@@ -316,27 +317,10 @@ fn parse_payment(values: Values<'_>) -> Result<Payment, Error> {
 
 fn parse_preimage(values: Values<'_>) -> Result<[u8; 32], Error> {
     let value = values.get(1)?;
-    if !is_lower_hex(value) {
+    if !is_lower_hex(value, 64) {
         return Err(values.malformed());
     }
-    let mut bytes = [0; 32];
-    for (byte, pair) in bytes.iter_mut().zip(value.as_bytes().chunks(2)) {
-        let pair = std::str::from_utf8(pair).expect("hex is ASCII");
-        *byte = u8::from_str_radix(pair, 16).expect("checked hex");
-    }
-    Ok(bytes)
-}
-
-/// 64 lower-case hex digits.
-fn is_lower_hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    <[u8; 32]>::from_hex(value).map_err(|_| values.malformed())
 }
 
 #[cfg(test)]
@@ -516,10 +500,10 @@ mod tests {
         let hash = sha256::Hash::hash(&PREIMAGE).to_string();
         let mut tags = base();
         tags[2] = strings(&["payment", "lightning", "0.00002000", &hash, "counted"]);
-        tags.push(strings(&["preimage", &hex(&PREIMAGE)]));
+        tags.push(strings(&["preimage", &PREIMAGE.to_lower_hex_string()]));
         assert!(parse_with(tags).is_ok());
         assert_eq!(
-            with(&["preimage", &hex(&[2; 32])]),
+            with(&["preimage", &[2; 32].to_lower_hex_string()]),
             Err(Error::Invalid("the preimage matches no Lightning payment"))
         );
         assert_eq!(

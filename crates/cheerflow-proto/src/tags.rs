@@ -111,7 +111,8 @@ impl<'a> Values<'a> {
     }
 }
 
-fn is_lower_hex(value: &str, len: usize) -> bool {
+/// Exactly `len` lower-case hex digits, the only spelling NIP-01 allows.
+pub(crate) fn is_lower_hex(value: &str, len: usize) -> bool {
     value.len() == len
         && value
             .bytes()
