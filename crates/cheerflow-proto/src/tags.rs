@@ -2,7 +2,7 @@
 //! and be well formed, unknown tags are ignored, and so are extra trailing
 //! values in known ones.
 
-use nostr::event::{Kind, Tag};
+use nostr::event::{EventId, Kind, Tag};
 use nostr::key::PublicKey;
 use nostr::nips::nip01::Coordinate;
 use nostr::types::Timestamp;
@@ -78,6 +78,14 @@ impl<'a> Values<'a> {
 
     pub(crate) fn public_key(self, index: usize) -> Result<PublicKey, Error> {
         parse_public_key(self.get(index)?).ok_or(self.malformed())
+    }
+
+    pub(crate) fn event_id(self, index: usize) -> Result<EventId, Error> {
+        let value = self.get(index)?;
+        if !is_lower_hex(value, 64) {
+            return Err(self.malformed());
+        }
+        EventId::from_hex(value).map_err(|_| self.malformed())
     }
 
     pub(crate) fn coordinate(self, index: usize) -> Result<Coordinate, Error> {
