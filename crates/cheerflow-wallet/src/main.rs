@@ -4,12 +4,20 @@
 //! own responsiveness and prints it to stdout every 5 s, so a run without
 //! anyone watching still gives numbers.
 //!
+//! Dioxus runs no tasks (`use_future`, signal updates) while the window can't
+//! be seen: it applies each render in a `requestAnimationFrame` callback and
+//! waits for that before polling again, and WebKitGTK runs none for a hidden
+//! or covered window. Anything that must work then, like the tray's Quit, runs
+//! in an event handler instead.
+//!
 //! Usage: `cheerflow-wallet [--datadir DIR]` (default: as for `cheerflow`).
 
 mod bark;
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,18 +27,21 @@ use dioxus::desktop::tao::event::{Event, WindowEvent};
 use dioxus::desktop::trayicon::menu::{Menu, MenuId, MenuItem};
 use dioxus::desktop::trayicon::{TrayIcon, TrayIconBuilder};
 use dioxus::desktop::{
-    Config, WindowBuilder, WindowCloseBehaviour, use_tray_menu_event_handler,
-    use_wry_event_handler, window,
+    Config, WindowBuilder, WindowCloseBehaviour, use_muda_event_handler,
+    use_tray_icon_event_handler, use_wry_event_handler, window,
 };
 use dioxus::prelude::*;
 use qrcode::QrCode;
 use qrcode::render::svg;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::bark::{Request, Update};
 
 /// The freeze meter's JavaScript half: the longest gap between animation
 /// frames in each 5 s window, in milliseconds.
+/// 0 means no frames seen. Once the window has been hidden it stays 0, though
+/// frames are drawn again: WebKitGTK seems to drop the pending callback, which
+/// ends this loop.
 const FRAME_GAP_JS: &str = r#"
     let last = performance.now(), max = 0;
     function frame(now) { max = Math.max(max, now - last); last = now; requestAnimationFrame(frame); }
@@ -119,14 +130,18 @@ fn build_tray() -> anyhow::Result<Tray> {
 }
 
 /// Stops Bark's daemon, then exits the process. `launch` never returns, so
-/// this is the only orderly way out.
-async fn quit(requests: mpsc::UnboundedSender<Request>) {
+/// this is the only orderly way out. Blocks the UI thread while Bark stops;
+/// called from event handlers, which run even while Dioxus tasks don't.
+fn quit(requests: &mpsc::UnboundedSender<Request>) -> ! {
     log("Quitting: stopping Bark");
-    let (done, stopped) = oneshot::channel();
+    let (done, stopped) = std_mpsc::channel();
     let _ = requests.send(Request::Shutdown(done));
-    match tokio::time::timeout(Duration::from_secs(10), stopped).await {
-        Ok(Ok(took)) => log(format!("Bark stopped in {took:.2?}")),
-        _ => log("Bark didn't stop within 10 s; exiting anyway"),
+    match stopped.recv_timeout(Duration::from_secs(10)) {
+        Ok(took) => log(format!("Bark stopped in {took:.2?}")),
+        Err(std_mpsc::RecvTimeoutError::Disconnected) => log("Bark wasn't running"),
+        Err(std_mpsc::RecvTimeoutError::Timeout) => {
+            log("Bark didn't stop within 10 s; exiting anyway")
+        }
     }
     std::process::exit(0);
 }
@@ -142,25 +157,6 @@ fn App() -> Element {
     let mut meter = use_signal(|| "measuring…".to_owned());
     let mut amount = use_signal(|| "1000sat".to_owned());
 
-    // Quit requests from the tray or the window's close button, run as a task
-    // so `quit` can await Bark.
-    let (quit_tx, quit_rx) = use_hook(|| {
-        let (tx, rx) = mpsc::unbounded_channel::<()>();
-        (tx, Rc::new(Mutex::new(Some(rx))))
-    });
-    {
-        let requests = channels.requests.clone();
-        use_future(move || {
-            let (requests, quit_rx) = (requests.clone(), quit_rx.clone());
-            async move {
-                let mut quit_rx = quit_rx.lock().unwrap().take().expect("quit receiver taken twice");
-                if quit_rx.recv().await.is_some() {
-                    quit(requests).await;
-                }
-            }
-        });
-    }
-
     let tray = use_hook(|| match build_tray() {
         Ok(tray) => {
             log("Tray icon created; closing the window hides it");
@@ -171,26 +167,49 @@ fn App() -> Element {
             None
         }
     });
+    // Set by Show; the window is focused once it is visible. tao's
+    // `set_visible` only queues a request, and its `set_focus` does nothing
+    // while the window is still hidden, so focusing straight after showing
+    // never reaches the window manager.
+    let focus_pending = use_hook(|| Rc::new(Cell::new(false)));
     {
-        let (tray, quit_tx, desktop) = (tray.clone(), quit_tx.clone(), window());
-        use_tray_menu_event_handler(move |event| {
-            let Some(tray) = &tray else { return };
-            if event.id == tray.show {
-                desktop.window.set_visible(true);
+        let desktop = window();
+        let focus_pending = focus_pending.clone();
+        use_wry_event_handler(move |event, _| {
+            if matches!(event, Event::MainEventsCleared)
+                && focus_pending.get()
+                && desktop.window.is_visible()
+            {
+                focus_pending.set(false);
                 desktop.window.set_focus();
-            } else if event.id == tray.quit {
-                let _ = quit_tx.send(());
             }
         });
     }
     {
-        let (has_tray, quit_tx) = (tray.is_some(), quit_tx.clone());
+        let (tray, requests, desktop) = (tray.clone(), channels.requests.clone(), window());
+        // Not use_tray_menu_event_handler: muda keeps only the first event
+        // handler set, and Dioxus sets its menu bar's first, so tray menu
+        // clicks arrive as muda menu events (Dioxus 0.7.10).
+        use_muda_event_handler(move |event| {
+            log(format!("Tray menu event: {:?}", event.id));
+            let Some(tray) = &tray else { return };
+            if event.id == tray.show {
+                desktop.window.set_visible(true);
+                focus_pending.set(true);
+            } else if event.id == tray.quit {
+                quit(&requests);
+            }
+        });
+        use_tray_icon_event_handler(|event| log(format!("Tray icon event: {event:?}")));
+    }
+    {
+        let (has_tray, requests) = (tray.is_some(), channels.requests.clone());
         use_wry_event_handler(move |event, _| {
             if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
                 if has_tray {
                     log("Window hidden; Bark keeps running");
                 } else {
-                    let _ = quit_tx.send(());
+                    quit(&requests);
                 }
             }
         });
@@ -230,6 +249,7 @@ fn App() -> Element {
             if report.elapsed() >= Duration::from_secs(5) {
                 // The page reports every 5 s too; take its latest value if any.
                 let gap = match tokio::time::timeout(Duration::from_millis(1), frames.recv::<f64>()).await {
+                    Ok(Ok(gap)) if gap == 0.0 => "none (no frames drawn)".to_owned(),
                     Ok(Ok(gap)) => format!("{gap:.0} ms"),
                     _ => "no report (window hidden?)".to_owned(),
                 };

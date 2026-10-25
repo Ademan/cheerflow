@@ -3,13 +3,14 @@
 //! through two channels: requests in, updates out.
 
 use std::path::PathBuf;
+use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use bark::Wallet;
 use bitcoin::Amount;
 use cheerflow_service::wallet;
 use futures_util::StreamExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 pub enum Request {
     Invoice(Amount),
@@ -17,8 +18,10 @@ pub enum Request {
     /// Re-sync with the server and the chain, to load the Bark thread while
     /// the UI is measured.
     Sync,
-    /// Stop Bark's daemon; the sender is answered once it has stopped.
-    Shutdown(oneshot::Sender<Duration>),
+    /// Stop Bark's daemon; the sender is answered once it has stopped. A std
+    /// channel, so the UI thread can wait on it with a timeout outside any
+    /// Dioxus task (those stop while the window is hidden).
+    Shutdown(std_mpsc::Sender<Duration>),
 }
 
 #[derive(Clone, Debug)]
