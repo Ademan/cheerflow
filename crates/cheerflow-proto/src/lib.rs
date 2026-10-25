@@ -3,3 +3,17 @@
 
 pub mod amount;
 pub mod currency;
+pub mod endpoint;
+pub mod error;
+pub mod kind;
+pub mod method;
+pub mod status;
+mod tags;
+
+pub use error::Error;
+
+/// Keys with secret key `n`, for tests.
+#[cfg(test)]
+pub(crate) fn test_keys(n: u8) -> nostr::key::Keys {
+    nostr::key::Keys::parse(&format!("{n:064x}")).unwrap()
+}

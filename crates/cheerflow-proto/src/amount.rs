@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 use std::fmt;
 
 use crate::currency::Currency;
+use crate::method::Method;
 
 /// Satoshis per bitcoin.
 pub const SATS_PER_BTC: u64 = 100_000_000;
@@ -267,12 +268,12 @@ pub struct Limit {
     pub kind: LimitKind,
     pub amount: Amount,
     /// The method the limit applies to; `None` for every method.
-    pub method: Option<String>,
+    pub method: Option<Method>,
 }
 
 impl Limit {
-    pub fn applies_to(&self, method: &str) -> bool {
-        self.method.as_deref().is_none_or(|m| m == method)
+    pub fn applies_to(&self, method: Method) -> bool {
+        self.method.is_none_or(|m| m == method)
     }
 
     /// Whether a request for `requested`, worth `sats`, passes this limit,
@@ -619,9 +620,9 @@ mod tests {
     #[test]
     fn limit_methods() {
         let mut max = limit(LimitKind::Max, "0.01000000", "BTC");
-        assert!(max.applies_to("lightning") && max.applies_to("ark"));
-        max.method = Some("lightning".to_owned());
-        assert!(max.applies_to("lightning") && !max.applies_to("ark"));
+        assert!(max.applies_to(Method::Lightning) && max.applies_to(Method::Ark));
+        max.method = Some(Method::Lightning);
+        assert!(max.applies_to(Method::Lightning) && !max.applies_to(Method::Ark));
     }
 
     #[test]

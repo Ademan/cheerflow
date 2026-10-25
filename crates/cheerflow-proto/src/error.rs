@@ -1,0 +1,50 @@
+//! Why an event isn't valid.
+
+use std::fmt;
+
+use crate::amount::ParseError;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The event isn't of the expected kind; holds the kind found.
+    WrongKind(u16),
+    /// The event's id or signature doesn't verify.
+    BadSignature,
+    /// A required tag is missing.
+    MissingTag(&'static str),
+    /// A tag that may appear only once appears more than once.
+    DuplicateTag(&'static str),
+    /// A tag's values don't have the required form.
+    MalformedTag(&'static str),
+    /// An amount is in a well-formed currency code this crate doesn't know.
+    /// A service replies `unsupported_currency`.
+    UnknownCurrency,
+    /// Breaks some other rule, described.
+    Invalid(&'static str),
+}
+
+impl Error {
+    /// The error for a tag whose amount didn't parse.
+    pub(crate) fn amount(tag: &'static str, error: ParseError) -> Error {
+        match error {
+            ParseError::UnknownCurrency => Error::UnknownCurrency,
+            ParseError::Malformed | ParseError::OutOfRange => Error::MalformedTag(tag),
+        }
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::WrongKind(kind) => write!(f, "unexpected kind {kind}"),
+            Error::BadSignature => f.write_str("bad id or signature"),
+            Error::MissingTag(tag) => write!(f, "missing `{tag}` tag"),
+            Error::DuplicateTag(tag) => write!(f, "more than one `{tag}` tag"),
+            Error::MalformedTag(tag) => write!(f, "malformed `{tag}` tag"),
+            Error::UnknownCurrency => f.write_str("unknown currency"),
+            Error::Invalid(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
