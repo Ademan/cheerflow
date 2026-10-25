@@ -1091,11 +1091,14 @@ version = "0.1.0"
 name = "cheerflow-service"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "ark-lib",
  "bark-wallet",
+ "bip39",
  "bitcoin",
  "cheerflow-proto",
  "cheerflow-rates",
+ "dirs 7.0.0",
  "lightning-invoice",
  "nostr-sdk",
  "tokio",
@@ -1126,8 +1129,15 @@ dependencies = [
 name = "cheerflow-wallet"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "bark-wallet",
+ "bitcoin",
  "cheerflow-service",
+ "clap",
  "dioxus",
+ "futures-util",
+ "qrcode",
+ "rustls",
  "tokio",
 ]
 
@@ -1138,11 +1148,9 @@ dependencies = [
  "anyhow",
  "ark-lib",
  "bark-wallet",
- "bip39",
  "bitcoin",
  "cheerflow-service",
  "clap",
- "dirs 7.0.0",
  "env_logger",
  "futures-util",
  "nostr-sdk",

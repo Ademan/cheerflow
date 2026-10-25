@@ -5,8 +5,15 @@ edition = "2024"
 
 [dependencies]
 cheerflow-service = { workspace = true }
+anyhow = { workspace = true }
+bark-wallet = { workspace = true }
+bitcoin = { workspace = true }
+clap = { workspace = true }
 dioxus = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+futures-util = { workspace = true }
+qrcode = { workspace = true }
+rustls = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 
 [features]
 default = ["desktop"]
