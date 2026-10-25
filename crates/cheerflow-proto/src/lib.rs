@@ -1,14 +1,5 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! The Cheerflow protocol (nip-XX): event kinds, amounts, and building and
+//! checking each event. No I/O; callers pass in the time.
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub mod amount;
+pub mod currency;
