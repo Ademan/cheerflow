@@ -141,7 +141,7 @@
       "value": "garbage"
     }
   ],
-  "description": "Amount spellings, rates, sats from fiat and limit checks. minor_units, scaled rates and sats are decimal strings or numbers. A limit's rate is the rate for the limit's own currency; passes is null when that rate is needed but not given.",
+  "description": "Amount spellings, rates, sats from fiat and limit checks. minor_units, scaled rates and sats are decimal strings or numbers. In sats_from_fiat, sats is null when the result is more than 21 million BTC. A limit's rate is the rate for the limit's own currency; passes is null when that rate is needed but not given.",
   "limits": [
     {
       "limit": [
@@ -382,14 +382,14 @@
     {
       "amount": "0.01",
       "currency": "USD",
-      "error": "zero",
-      "rate": "2000000.00000001"
+      "rate": "2000000.00000001",
+      "sats": 0
     },
     {
       "amount": "0.00",
       "currency": "USD",
-      "error": "zero",
-      "rate": "105000"
+      "rate": "105000",
+      "sats": 0
     },
     {
       "amount": "21000000.00",
@@ -400,8 +400,8 @@
     {
       "amount": "21000000.01",
       "currency": "USD",
-      "error": "too_large",
-      "rate": "1"
+      "rate": "1",
+      "sats": null
     },
     {
       "amount": "12.34",

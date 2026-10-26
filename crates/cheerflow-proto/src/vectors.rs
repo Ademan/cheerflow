@@ -17,8 +17,7 @@ use nostr::types::{RelayUrl, Timestamp};
 use serde_json::{Value, json};
 
 use crate::amount::{
-    Amount, Denomination, FiatAmount, Limit, LimitKind, ParseError, Rate, Sats, SatsError,
-    sats_from_fiat,
+    Amount, Denomination, FiatAmount, Limit, LimitKind, ParseError, Rate, Sats, sats_from_fiat,
 };
 use crate::currency::Currency;
 use crate::endpoint::Endpoint;
@@ -155,11 +154,8 @@ fn amounts() {
         let currency = Currency::from_code(code).unwrap();
         let amount = FiatAmount::parse(value, currency).unwrap();
         let mut case = json!({ "amount": value, "currency": code, "rate": rate });
-        match sats_from_fiat(&amount, Rate::parse(rate).unwrap()) {
-            Ok(sats) => case["sats"] = json!(sats.get()),
-            Err(SatsError::Zero) => case["error"] = json!("zero"),
-            Err(SatsError::TooLarge) => case["error"] = json!("too_large"),
-        }
+        let sats = sats_from_fiat(&amount, Rate::parse(rate).unwrap());
+        case["sats"] = json!(sats.map(Sats::get));
         case
     });
 
@@ -239,7 +235,7 @@ fn amounts() {
     check(
         "amounts.json",
         &json!({
-            "description": "Amount spellings, rates, sats from fiat and limit checks. minor_units, scaled rates and sats are decimal strings or numbers. A limit's rate is the rate for the limit's own currency; passes is null when that rate is needed but not given.",
+            "description": "Amount spellings, rates, sats from fiat and limit checks. minor_units, scaled rates and sats are decimal strings or numbers. In sats_from_fiat, sats is null when the result is more than 21 million BTC. A limit's rate is the rate for the limit's own currency; passes is null when that rate is needed but not given.",
             "amounts": amounts,
             "rates": rates,
             "sats_from_fiat": sats,

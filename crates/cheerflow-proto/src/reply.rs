@@ -371,7 +371,7 @@ impl Invoice {
             Amount::Btc(_) => {}
             Amount::Fiat(fiat) => match &self.quote {
                 Some(quote) if quote.currency == fiat.currency() => {
-                    if sats_from_fiat(fiat, quote.rate) != Ok(self.amount) {
+                    if sats_from_fiat(fiat, quote.rate) != Some(self.amount) {
                         problems.push(Problem::SatsMismatch);
                     }
                 }

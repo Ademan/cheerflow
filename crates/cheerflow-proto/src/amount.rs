@@ -242,31 +242,20 @@ impl Rate {
     }
 }
 
-/// Why [`sats_from_fiat`] has no amount to invoice. A service replies
-/// `amount_out_of_range` to either.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SatsError {
-    /// The amount rounds to 0 sats.
-    Zero,
-    /// The amount is worth more than 21 million BTC.
-    TooLarge,
-}
-
 /// The NIP's "Sats from fiat": `sats = ⌊(2N + R) / (2R)⌋`, where
 /// `N = f × 10^(16 − x)`, i.e. the fiat amount divided by the rate, in sats,
-/// rounded half up.
-pub fn sats_from_fiat(amount: &FiatAmount, rate: Rate) -> Result<Sats, SatsError> {
-    let n = amount.scaled().ok_or(SatsError::TooLarge)?;
+/// rounded half up. `None` if that is more than 21 million BTC.
+///
+/// The result can be 0 sats, which a service can't invoice; it replies
+/// `amount_out_of_range`.
+pub fn sats_from_fiat(amount: &FiatAmount, rate: Rate) -> Option<Sats> {
+    let n = amount.scaled()?;
     let r = rate.0;
     // The same, without overflow: ⌊N / R⌋, plus one if the remainder is at
     // least half of R.
     let remainder = n % r;
     let sats = n / r + u128::from(remainder >= r - remainder);
-    match u64::try_from(sats).ok().and_then(Sats::new) {
-        Some(Sats(0)) => Err(SatsError::Zero),
-        Some(sats) => Ok(sats),
-        None => Err(SatsError::TooLarge),
-    }
+    u64::try_from(sats).ok().and_then(Sats::new)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -538,47 +527,47 @@ mod tests {
         // The NIP's invoice example: 5.00 USD at 105000 USD/BTC.
         assert_eq!(
             sats_from_fiat(&fiat("5.00", "USD"), rate("105000")),
-            Ok(Sats(4762))
+            Some(Sats(4762))
         );
         assert_eq!(
             sats_from_fiat(&fiat("500", "JPY"), rate("15000000")),
-            Ok(Sats(3333))
+            Some(Sats(3333))
         );
         assert_eq!(
             sats_from_fiat(&fiat("1.000", "KWD"), rate("30000")),
-            Ok(Sats(3333))
+            Some(Sats(3333))
         );
         // 1 USD at 1 USD/BTC is exactly 1 BTC.
         assert_eq!(
             sats_from_fiat(&fiat("1.00", "USD"), rate("1")),
-            Ok(Sats(SATS_PER_BTC))
+            Some(Sats(SATS_PER_BTC))
         );
         // Exactly half a sat rounds up; just under half rounds down.
         assert_eq!(
             sats_from_fiat(&fiat("0.01", "USD"), rate("2000000")),
-            Ok(Sats(1))
+            Some(Sats(1))
         );
         assert_eq!(
             sats_from_fiat(&fiat("0.01", "USD"), rate("2000000.00000001")),
-            Err(SatsError::Zero)
+            Some(Sats(0))
         );
         assert_eq!(
             sats_from_fiat(&fiat("0.00", "USD"), rate("1")),
-            Err(SatsError::Zero)
+            Some(Sats(0))
         );
         // 21 million BTC is allowed; a sat more is not.
         assert_eq!(
             sats_from_fiat(&fiat("21000000.00", "USD"), rate("1")),
-            Ok(Sats(MAX_SATS))
+            Some(Sats(MAX_SATS))
         );
         assert_eq!(
             sats_from_fiat(&fiat("2100000000.00", "USD"), rate("99.99999999")),
-            Err(SatsError::TooLarge)
+            None
         );
         let huge = FiatAmount::new(usd(), u128::MAX);
-        assert_eq!(sats_from_fiat(&huge, rate("1")), Err(SatsError::TooLarge));
+        assert_eq!(sats_from_fiat(&huge, rate("1")), None);
         let tiny = FiatAmount::new(usd(), 1);
-        assert_eq!(sats_from_fiat(&tiny, Rate(u128::MAX)), Err(SatsError::Zero));
+        assert_eq!(sats_from_fiat(&tiny, Rate(u128::MAX)), Some(Sats(0)));
     }
 
     fn limit(kind: LimitKind, value: &str, denomination: &str) -> Limit {
@@ -707,22 +696,14 @@ mod tests {
             let amount = FiatAmount::new(currency, minor);
             let n = amount.scaled().unwrap();
             let expected = (2 * n + scaled) / (2 * scaled);
-            let result = sats_from_fiat(&amount, Rate(scaled));
-            match u64::try_from(expected).ok().and_then(Sats::new) {
-                Some(Sats(0)) => prop_assert_eq!(result, Err(SatsError::Zero)),
-                Some(sats) => prop_assert_eq!(result, Ok(sats)),
-                None => prop_assert_eq!(result, Err(SatsError::TooLarge)),
-            }
+            let expected = u64::try_from(expected).ok().and_then(Sats::new);
+            prop_assert_eq!(sats_from_fiat(&amount, Rate(scaled)), expected);
         }
 
         #[test]
         fn sats_is_monotonic(currency in currency(), a in 0..10u128.pow(18), b in 0..10u128.pow(18), scaled in 1..10u128.pow(16)) {
             let (low, high) = (a.min(b), a.max(b));
-            let sats = |minor| match sats_from_fiat(&FiatAmount::new(currency, minor), Rate(scaled)) {
-                Ok(sats) => sats.get(),
-                Err(SatsError::Zero) => 0,
-                Err(SatsError::TooLarge) => u64::MAX,
-            };
+            let sats = |minor| sats_from_fiat(&FiatAmount::new(currency, minor), Rate(scaled)).map_or(u64::MAX, Sats::get);
             prop_assert!(sats(low) <= sats(high));
         }
 
