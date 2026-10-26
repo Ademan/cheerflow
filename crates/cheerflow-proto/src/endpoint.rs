@@ -5,7 +5,7 @@ use nostr::key::PublicKey;
 use nostr::nips::nip01::Coordinate;
 use nostr::types::{RelayUrl, Timestamp};
 
-use crate::amount::{Amount, Denomination, Limit, LimitKind, ParseError, Rate, Sats};
+use crate::amount::{Amount, Denomination, Limit, LimitKind, Rate, Sats};
 use crate::currency::Currency;
 use crate::error::Error;
 use crate::kind;
@@ -86,12 +86,7 @@ impl Endpoint {
         let mut limits: Vec<Limit> = Vec::new();
         for (name, kind) in [("min", LimitKind::Min), ("max", LimitKind::Max)] {
             for values in tags.all(name) {
-                let amount = match values.amount(1) {
-                    Ok(amount) => amount,
-                    // A limit in a currency we don't know can't be applied.
-                    Err(Error::UnknownCurrency) => continue,
-                    Err(error) => return Err(error),
-                };
+                let amount = values.amount(1)?;
                 let method = match values.get_optional(3) {
                     None => None,
                     Some(name) => match Method::from_name(name) {
@@ -120,10 +115,7 @@ impl Endpoint {
             None => None,
             Some(values) => match Denomination::parse(values.get(1)?) {
                 Ok(Denomination::Fiat(currency)) => Some(currency),
-                Ok(Denomination::Btc) => return Err(values.malformed()),
-                // A preferred currency we don't know is no use; ignore it.
-                Err(ParseError::UnknownCurrency) => None,
-                Err(_) => return Err(values.malformed()),
+                Ok(Denomination::Btc) | Err(_) => return Err(values.malformed()),
             },
         };
 
@@ -250,10 +242,10 @@ fn limit_tag(limit: &Limit) -> Tag {
         LimitKind::Max => "max",
     };
     let value = limit.amount.to_value_string();
-    let denomination = limit.amount.denomination().code();
+    let denomination = limit.amount.denomination();
     match limit.method {
-        Some(method) => tag([name, &value, denomination, method.name()]),
-        None => tag([name, &value, denomination]),
+        Some(method) => tag([name, &value, denomination.code(), method.name()]),
+        None => tag([name, &value, denomination.code()]),
     }
 }
 
@@ -278,7 +270,7 @@ mod tests {
             limits: vec![
                 Limit {
                     kind: LimitKind::Min,
-                    amount: Amount::Fiat(FiatAmount::new(usd, 100)),
+                    amount: Amount::Fiat(FiatAmount::parse("1.00", usd).unwrap()),
                     method: None,
                 },
                 Limit {
@@ -395,17 +387,14 @@ mod tests {
         let mut tags = base_tags(&service_hex);
         tags.extend([
             vec!["method", "bolt12"],
-            vec!["min", "1.00", "ABC"],
             vec!["max", "0.01000000", "BTC", "bolt12"],
             vec!["max_len", "comment", "10"],
-            vec!["currency", "ABC"],
             vec!["unknown", "tag"],
             vec!["relay", "wss://relay2.example.com", "extra"],
         ]);
         let parsed = parse(tags).unwrap();
         assert_eq!(parsed.methods, [Method::Lightning]);
         assert!(parsed.limits.is_empty());
-        assert_eq!(parsed.currency, None);
         assert_eq!((parsed.max_len_message, parsed.max_len_name), (None, None));
         assert_eq!(parsed.relays.len(), 2);
 
@@ -449,9 +438,14 @@ mod tests {
             Err(Error::DuplicateTag("min"))
         );
         assert_eq!(
-            parse(vec![vec!["min", "1.0", "USD"]]),
+            parse(vec![vec!["min", "1.", "USD"]]),
             Err(Error::MalformedTag("min"))
         );
+        // Any three upper-case letters are a currency, listed in ISO 4217
+        // or not.
+        let parsed = parse(vec![vec!["min", "1.00", "ABC"], vec!["currency", "ABC"]]).unwrap();
+        assert_eq!(parsed.limits.len(), 1);
+        assert_eq!(parsed.currency, Currency::from_code("ABC"));
         assert_eq!(
             parse(vec![vec!["min", "1.00"]]),
             Err(Error::MalformedTag("min"))
@@ -510,7 +504,7 @@ mod tests {
     fn method_limits() {
         let endpoint = sample(&test_keys(1), &test_keys(2));
         let usd = Currency::from_code("USD").unwrap();
-        let five_usd = Amount::Fiat(FiatAmount::new(usd, 500));
+        let five_usd = Amount::Fiat(FiatAmount::parse("5.00", usd).unwrap());
         let no_rates = |_| None;
         let sats = |n| Sats::new(n).unwrap();
         // Min 1.00 USD for both; max 0.01 BTC for Lightning only.
@@ -526,7 +520,7 @@ mod tests {
             endpoint.passes_limits(Method::Ark, &five_usd, sats(1_000_001), no_rates),
             Some(true)
         );
-        let point_five = Amount::Fiat(FiatAmount::new(usd, 50));
+        let point_five = Amount::Fiat(FiatAmount::parse("0.50", usd).unwrap());
         assert_eq!(
             endpoint.passes_limits(Method::Ark, &point_five, sats(476), no_rates),
             Some(false)

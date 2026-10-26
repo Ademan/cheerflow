@@ -1,180 +1,193 @@
 {
-  "amounts": [
+  "btc": [
     {
-      "denomination": "USD",
-      "minor_units": "500",
-      "value": "5.00"
-    },
-    {
-      "denomination": "USD",
-      "minor_units": "0",
-      "value": "0.00"
-    },
-    {
-      "denomination": "JPY",
-      "minor_units": "500",
-      "value": "500"
-    },
-    {
-      "denomination": "KWD",
-      "minor_units": "1234",
-      "value": "1.234"
-    },
-    {
-      "denomination": "CLF",
-      "minor_units": "1",
-      "value": "0.0001"
-    },
-    {
-      "denomination": "BTC",
-      "minor_units": "21000",
+      "outcome": "ok",
+      "sats": 21000,
       "value": "0.00021000"
     },
     {
-      "denomination": "BTC",
-      "minor_units": "2100000000000000",
-      "value": "21000000.00000000"
+      "outcome": "ok",
+      "sats": 21000,
+      "value": "0.00021"
     },
     {
-      "denomination": "USD",
-      "error": "malformed",
-      "value": ".50"
-    },
-    {
-      "denomination": "USD",
-      "error": "malformed",
-      "value": "5."
-    },
-    {
-      "denomination": "USD",
-      "error": "malformed",
-      "value": "05.00"
-    },
-    {
-      "denomination": "USD",
-      "error": "malformed",
-      "value": "5,00"
-    },
-    {
-      "denomination": "USD",
-      "error": "malformed",
-      "value": "5.0"
-    },
-    {
-      "denomination": "USD",
-      "error": "malformed",
-      "value": "5.000"
-    },
-    {
-      "denomination": "USD",
-      "error": "malformed",
-      "value": "+5.00"
-    },
-    {
-      "denomination": "USD",
-      "error": "malformed",
-      "value": "-5.00"
-    },
-    {
-      "denomination": "USD",
-      "error": "malformed",
-      "value": "5e0"
-    },
-    {
-      "denomination": "USD",
-      "error": "malformed",
-      "value": "1,000.00"
-    },
-    {
-      "denomination": "USD",
-      "error": "malformed",
-      "value": " 5.00"
-    },
-    {
-      "denomination": "JPY",
-      "error": "malformed",
-      "value": "500.0"
-    },
-    {
-      "denomination": "BTC",
-      "error": "malformed",
-      "value": "0.0002100"
-    },
-    {
-      "denomination": "BTC",
-      "error": "malformed",
+      "outcome": "ok",
+      "sats": 100000000,
       "value": "1"
     },
     {
-      "denomination": "BTC",
-      "error": "out_of_range",
+      "outcome": "ok",
+      "sats": 100000000,
+      "value": "1.000000000"
+    },
+    {
+      "outcome": "ok",
+      "sats": 2100000000000000,
+      "value": "21000000"
+    },
+    {
+      "outcome": "ok",
+      "sats": 2100000000000000,
+      "value": "21000000.00000000"
+    },
+    {
+      "outcome": "ok",
+      "sats": 1,
+      "value": "0.00000001"
+    },
+    {
+      "outcome": "invalid",
+      "value": "0.000000001"
+    },
+    {
+      "outcome": "invalid",
+      "value": "0.0000000010"
+    },
+    {
+      "outcome": "invalid",
+      "value": "0.123456789"
+    },
+    {
+      "outcome": "out_of_range",
       "value": "21000000.00000001"
     },
     {
-      "denomination": "usd",
-      "error": "malformed",
-      "value": "5.00"
+      "outcome": "out_of_range",
+      "value": "92233720368.54775808"
+    }
+  ],
+  "comparisons": [
+    {
+      "a": "5",
+      "b": "5.00",
+      "order": 0
     },
     {
-      "denomination": "US",
-      "error": "malformed",
-      "value": "5.00"
+      "a": "0.999",
+      "b": "1",
+      "order": -1
     },
     {
-      "denomination": "ABC",
-      "error": "unknown_currency",
-      "value": "5.00"
+      "a": "10",
+      "b": "9.99999",
+      "order": 1
+    },
+    {
+      "a": "1.1",
+      "b": "1.09",
+      "order": 1
+    },
+    {
+      "a": "100",
+      "b": "99.9999999999999999",
+      "order": 1
+    },
+    {
+      "a": "0.000000000000000001",
+      "b": "9223372036854775807",
+      "order": -1
+    },
+    {
+      "a": "0",
+      "b": "0.0",
+      "order": 0
+    }
+  ],
+  "denominations": [
+    {
+      "denomination": "BTC",
+      "valid": true
+    },
+    {
+      "denomination": "USD",
+      "valid": true
+    },
+    {
+      "denomination": "JPY",
+      "valid": true
     },
     {
       "denomination": "XAU",
-      "error": "unknown_currency",
-      "value": "5.00"
+      "valid": true
     },
     {
-      "denomination": "XBT",
-      "error": "unknown_currency",
-      "value": "5.00"
+      "denomination": "XYZ",
+      "valid": true
     },
     {
-      "denomination": "ABC",
-      "error": "unknown_currency",
-      "value": "garbage"
+      "denomination": "usd",
+      "valid": false
+    },
+    {
+      "denomination": "Usd",
+      "valid": false
+    },
+    {
+      "denomination": "US",
+      "valid": false
+    },
+    {
+      "denomination": "USDT",
+      "valid": false
+    },
+    {
+      "denomination": "U5D",
+      "valid": false
+    },
+    {
+      "denomination": "",
+      "valid": false
     }
   ],
-  "description": "Amount spellings, rates, sats from fiat and limit checks. minor_units, scaled rates and sats are decimal strings or numbers. In sats_from_fiat, sats is null when the result is more than 21 million BTC. A limit's rate is the rate for the limit's own currency; passes is null when that rate is needed but not given.",
+  "description": "Amounts, rates, sats from fiat and limits, as in the NIP's Amounts, Limits and Sats from fiat. outcome is ok, invalid or out_of_range. mantissa and decimals are the value with trailing fractional zeros removed. In sats_from_fiat, N and D are null when they don't fit in a signed 64-bit integer, and sats is null when the result is out of range. order is -1, 0 or 1 for a compared with b. A limit's rate is the rate for the limit's own currency; passes is null when that rate is needed but not given.",
   "limits": [
     {
+      "kind": "min",
       "limit": [
-        "min",
         "1.00",
         "USD"
       ],
+      "note": "Same currency: compared directly, so equal passes.",
       "passes": true,
       "rate": null,
       "requested": [
-        "5.00",
+        "1",
         "USD"
       ],
-      "sats": 4762
+      "sats": 952
     },
     {
+      "kind": "min",
       "limit": [
-        "min",
-        "5.01",
+        "1",
         "USD"
       ],
       "passes": false,
       "rate": null,
       "requested": [
-        "5.00",
+        "0.999",
         "USD"
       ],
-      "sats": 4762
+      "sats": 951
     },
     {
+      "kind": "max",
       "limit": [
-        "max",
-        "0.01000000",
+        "5",
+        "USD"
+      ],
+      "passes": false,
+      "rate": null,
+      "requested": [
+        "5.001",
+        "USD"
+      ],
+      "sats": 4763
+    },
+    {
+      "kind": "max",
+      "limit": [
+        "0.00004762",
         "BTC"
       ],
       "passes": true,
@@ -183,12 +196,12 @@
         "5.00",
         "USD"
       ],
-      "sats": 1000000
+      "sats": 4762
     },
     {
+      "kind": "min",
       "limit": [
-        "max",
-        "0.01000000",
+        "0.00004763",
         "BTC"
       ],
       "passes": false,
@@ -197,30 +210,17 @@
         "5.00",
         "USD"
       ],
-      "sats": 1000001
-    },
-    {
-      "limit": [
-        "min",
-        "1.00",
-        "EUR"
-      ],
-      "passes": true,
-      "rate": "21000",
-      "requested": [
-        "5.00",
-        "USD"
-      ],
       "sats": 4762
     },
     {
+      "kind": "min",
       "limit": [
-        "min",
-        "1.00",
+        "4.50",
         "EUR"
       ],
+      "note": "4.50 EUR is 5000 sats.",
       "passes": false,
-      "rate": "20999.5",
+      "rate": "90000",
       "requested": [
         "5.00",
         "USD"
@@ -228,11 +228,102 @@
       "sats": 4762
     },
     {
+      "kind": "max",
       "limit": [
-        "min",
-        "1.00",
+        "4.29",
         "EUR"
       ],
+      "note": "4.29 EUR rounds to 4767 sats.",
+      "passes": true,
+      "rate": "90000",
+      "requested": [
+        "5.00",
+        "USD"
+      ],
+      "sats": 4762
+    },
+    {
+      "kind": "max",
+      "limit": [
+        "4.2858",
+        "EUR"
+      ],
+      "note": "4.2858 EUR is exactly 4762 sats: equal passes.",
+      "passes": true,
+      "rate": "90000",
+      "requested": [
+        "5.00",
+        "USD"
+      ],
+      "sats": 4762
+    },
+    {
+      "kind": "max",
+      "limit": [
+        "4.2853",
+        "EUR"
+      ],
+      "note": "4.2853 EUR rounds to 4761 sats.",
+      "passes": false,
+      "rate": "90000",
+      "requested": [
+        "5.00",
+        "USD"
+      ],
+      "sats": 4762
+    },
+    {
+      "kind": "min",
+      "limit": [
+        "20",
+        "USD"
+      ],
+      "note": "20 USD is 19048 sats.",
+      "passes": true,
+      "rate": "105000",
+      "requested": [
+        "0.00021",
+        "BTC"
+      ],
+      "sats": 21000
+    },
+    {
+      "kind": "max",
+      "limit": [
+        "100000000000",
+        "VND"
+      ],
+      "note": "The limit is out of range: it fails.",
+      "passes": false,
+      "rate": "2700000000.5",
+      "requested": [
+        "5.00",
+        "USD"
+      ],
+      "sats": 4762
+    },
+    {
+      "kind": "min",
+      "limit": [
+        "100000000000",
+        "VND"
+      ],
+      "note": "The limit is out of range: it fails.",
+      "passes": false,
+      "rate": "2700000000.5",
+      "requested": [
+        "5.00",
+        "USD"
+      ],
+      "sats": 4762
+    },
+    {
+      "kind": "min",
+      "limit": [
+        "4.50",
+        "EUR"
+      ],
+      "note": "No rate for EUR: the service fails the limit; a client can't tell.",
       "passes": null,
       "rate": null,
       "requested": [
@@ -240,174 +331,412 @@
         "USD"
       ],
       "sats": 4762
-    },
-    {
-      "limit": [
-        "min",
-        "1.00",
-        "USD"
-      ],
-      "passes": true,
-      "rate": "100000",
-      "requested": [
-        "0.00001000",
-        "BTC"
-      ],
-      "sats": 1000
-    },
-    {
-      "limit": [
-        "min",
-        "1.00",
-        "USD"
-      ],
-      "passes": false,
-      "rate": "100000",
-      "requested": [
-        "0.00000999",
-        "BTC"
-      ],
-      "sats": 999
-    },
-    {
-      "limit": [
-        "max",
-        "1.00",
-        "USD"
-      ],
-      "passes": true,
-      "rate": "100000",
-      "requested": [
-        "0.00001000",
-        "BTC"
-      ],
-      "sats": 1000
-    },
-    {
-      "limit": [
-        "max",
-        "1.00",
-        "USD"
-      ],
-      "passes": false,
-      "rate": "100000",
-      "requested": [
-        "0.00001001",
-        "BTC"
-      ],
-      "sats": 1001
-    }
-  ],
-  "rates": [
-    {
-      "rate": "105000",
-      "scaled": "10500000000000"
-    },
-    {
-      "rate": "105000.00",
-      "scaled": "10500000000000"
-    },
-    {
-      "rate": "65432.1",
-      "scaled": "6543210000000"
-    },
-    {
-      "rate": "0.00000001",
-      "scaled": "1"
-    },
-    {
-      "rate": "0.5",
-      "scaled": "50000000"
-    },
-    {
-      "error": "malformed",
-      "rate": "0"
-    },
-    {
-      "error": "malformed",
-      "rate": "0.00"
-    },
-    {
-      "error": "malformed",
-      "rate": "1.000000001"
-    },
-    {
-      "error": "malformed",
-      "rate": "01"
-    },
-    {
-      "error": "malformed",
-      "rate": ".5"
-    },
-    {
-      "error": "malformed",
-      "rate": "1."
-    },
-    {
-      "error": "malformed",
-      "rate": "-1"
     }
   ],
   "sats_from_fiat": [
     {
+      "D": "105000",
+      "N": "500000000",
       "amount": "5.00",
       "currency": "USD",
+      "note": "The NIP's invoice example.",
       "rate": "105000",
       "sats": 4762
     },
     {
+      "D": "105000",
+      "N": "500000000",
+      "amount": "5",
+      "currency": "USD",
+      "note": "Same value as 5.00.",
+      "rate": "105000",
+      "sats": 4762
+    },
+    {
+      "D": "105000",
+      "N": "500000000",
+      "amount": "5.00",
+      "currency": "USD",
+      "note": "Trailing zeros in the rate change nothing.",
+      "rate": "105000.00000000",
+      "sats": 4762
+    },
+    {
+      "D": "15000000",
+      "N": "50000000000",
       "amount": "500",
       "currency": "JPY",
       "rate": "15000000",
       "sats": 3333
     },
     {
+      "D": "30000",
+      "N": "100000000",
       "amount": "1.000",
       "currency": "KWD",
       "rate": "30000",
       "sats": 3333
     },
     {
-      "amount": "1.00",
+      "D": "1",
+      "N": "100000000",
+      "amount": "1",
       "currency": "USD",
+      "note": "Exactly 1 BTC.",
       "rate": "1",
       "sats": 100000000
     },
     {
+      "D": "200000000",
+      "N": "100000000",
       "amount": "0.01",
       "currency": "USD",
+      "note": "Exactly half a sat rounds up.",
       "rate": "2000000",
       "sats": 1
     },
     {
+      "D": "20000000000000100",
+      "N": "10000000000000000",
       "amount": "0.01",
       "currency": "USD",
+      "note": "Just under half a sat rounds down, to 0.",
       "rate": "2000000.00000001",
       "sats": 0
     },
     {
-      "amount": "0.00",
+      "D": "200000000",
+      "N": "300000000",
+      "amount": "0.03",
       "currency": "USD",
-      "rate": "105000",
-      "sats": 0
+      "note": "1.5 sats rounds up.",
+      "rate": "2000000",
+      "sats": 2
     },
     {
-      "amount": "21000000.00",
+      "D": "80000000",
+      "N": "100000000",
+      "amount": "1",
       "currency": "USD",
-      "rate": "1",
-      "sats": 2100000000000000
+      "note": "1.25 sats rounds down.",
+      "rate": "80000000",
+      "sats": 1
     },
     {
-      "amount": "21000000.01",
+      "D": "200000000",
+      "N": "300000000",
+      "amount": "3",
       "currency": "USD",
-      "rate": "1",
-      "sats": null
+      "note": "1.5 sats, with no decimals anywhere.",
+      "rate": "200000000",
+      "sats": 2
     },
     {
+      "D": "100000000",
+      "N": "100000000",
+      "amount": "0.001",
+      "currency": "USD",
+      "note": "Finer than the currency's minor unit.",
+      "rate": "100000",
+      "sats": 1
+    },
+    {
+      "D": "2700000000",
+      "N": "10000000000000",
+      "amount": "100000",
+      "currency": "VND",
+      "rate": "2700000000",
+      "sats": 3704
+    },
+    {
+      "D": "2700000000000",
+      "N": "10000000000000",
+      "amount": "100000",
+      "currency": "VND",
+      "note": "A coarse rate, as a hyperinflated currency might use.",
+      "rate": "2700000000000",
+      "sats": 4
+    },
+    {
+      "D": "98765432100",
+      "N": "1234000000000000",
       "amount": "12.34",
       "currency": "EUR",
       "rate": "98765.4321",
       "sats": 12494
+    },
+    {
+      "D": "105000",
+      "N": "0",
+      "amount": "0",
+      "currency": "USD",
+      "note": "Zero converts to zero; a service doesn't invoice it.",
+      "rate": "105000",
+      "sats": 0
+    },
+    {
+      "D": "1050001234567891",
+      "N": "5000000000000000000",
+      "amount": "5.00",
+      "currency": "USD",
+      "note": "A rate with 10 decimals: N = 5 x 10^18 fits.",
+      "rate": "105000.1234567891",
+      "sats": 4762
+    },
+    {
+      "D": "1050001234567891",
+      "N": "9000000000000000000",
+      "amount": "9",
+      "currency": "USD",
+      "note": "N = 9 x 10^18, the largest that fits with this rate.",
+      "rate": "105000.1234567891",
+      "sats": 8571
+    },
+    {
+      "D": "1050001234567891",
+      "N": null,
+      "amount": "10",
+      "currency": "USD",
+      "note": "N = 10^19 doesn't fit: out of range.",
+      "rate": "105000.1234567891",
+      "sats": null
+    },
+    {
+      "D": null,
+      "N": null,
+      "amount": "1",
+      "currency": "USD",
+      "note": "11 decimals in the rate: the rate is out of range.",
+      "rate": "105000.12345678901",
+      "sats": null
+    },
+    {
+      "D": "1050000000000000000",
+      "N": "100000000",
+      "amount": "0.0000000000001",
+      "currency": "USD",
+      "note": "13 decimals in the amount: D = 1.05 x 10^18 fits.",
+      "rate": "105000",
+      "sats": 0
+    },
+    {
+      "D": null,
+      "N": "100000000",
+      "amount": "0.00000000000001",
+      "currency": "USD",
+      "note": "14 decimals: D doesn't fit, out of range.",
+      "rate": "105000",
+      "sats": null
+    },
+    {
+      "D": "1",
+      "N": "2100000000000000",
+      "amount": "21000000",
+      "currency": "USD",
+      "note": "Exactly 21 million BTC.",
+      "rate": "1",
+      "sats": 2100000000000000
+    },
+    {
+      "D": "100",
+      "N": "210000000100000000",
+      "amount": "21000000.01",
+      "currency": "USD",
+      "note": "More than 21 million BTC: out of range.",
+      "rate": "1",
+      "sats": null
+    },
+    {
+      "D": "1",
+      "N": "9223372036800000000",
+      "amount": "92233720368",
+      "currency": "USD",
+      "note": "N fits but the result is over 21 million BTC.",
+      "rate": "1",
+      "sats": null
+    },
+    {
+      "D": "1",
+      "N": null,
+      "amount": "92233720369",
+      "currency": "USD",
+      "note": "N doesn't fit.",
+      "rate": "1",
+      "sats": null
+    }
+  ],
+  "values": [
+    {
+      "decimals": 0,
+      "mantissa": "5",
+      "outcome": "ok",
+      "value": "5.00"
+    },
+    {
+      "decimals": 0,
+      "mantissa": "5",
+      "outcome": "ok",
+      "value": "5"
+    },
+    {
+      "decimals": 1,
+      "mantissa": "51",
+      "outcome": "ok",
+      "value": "5.10"
+    },
+    {
+      "decimals": 0,
+      "mantissa": "0",
+      "outcome": "ok",
+      "value": "0"
+    },
+    {
+      "decimals": 0,
+      "mantissa": "0",
+      "outcome": "ok",
+      "value": "0.0"
+    },
+    {
+      "decimals": 0,
+      "mantissa": "100",
+      "outcome": "ok",
+      "value": "100"
+    },
+    {
+      "decimals": 0,
+      "mantissa": "85000",
+      "outcome": "ok",
+      "value": "85000.000000"
+    },
+    {
+      "decimals": 0,
+      "mantissa": "5",
+      "outcome": "ok",
+      "value": "5.0000000000000000000000"
+    },
+    {
+      "decimals": 18,
+      "mantissa": "1",
+      "outcome": "ok",
+      "value": "0.000000000000000001"
+    },
+    {
+      "decimals": 0,
+      "mantissa": "9223372036854775807",
+      "outcome": "ok",
+      "value": "9223372036854775807"
+    },
+    {
+      "decimals": 1,
+      "mantissa": "9223372036854775807",
+      "outcome": "ok",
+      "value": "922337203685477580.7"
+    },
+    {
+      "decimals": 0,
+      "mantissa": "1",
+      "outcome": "ok",
+      "value": "1.00000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "outcome": "out_of_range",
+      "value": "1.00000000000000000000000000000000000000000000000000000000000001"
+    },
+    {
+      "outcome": "out_of_range",
+      "value": "9223372036854775808"
+    },
+    {
+      "outcome": "out_of_range",
+      "value": "92233720368547758.080"
+    },
+    {
+      "outcome": "out_of_range",
+      "value": "0.0000000000000000001"
+    },
+    {
+      "outcome": "invalid",
+      "value": "1.000000000000000000000000000000000000000000000000000000000000000"
+    },
+    {
+      "outcome": "invalid",
+      "value": "0.000000000000000000000000000000000000000000000000000000000000001"
+    },
+    {
+      "outcome": "invalid",
+      "value": ""
+    },
+    {
+      "outcome": "invalid",
+      "value": ".5"
+    },
+    {
+      "outcome": "invalid",
+      "value": "5."
+    },
+    {
+      "outcome": "invalid",
+      "value": "05"
+    },
+    {
+      "outcome": "invalid",
+      "value": "00"
+    },
+    {
+      "outcome": "invalid",
+      "value": "00.5"
+    },
+    {
+      "outcome": "invalid",
+      "value": "+5"
+    },
+    {
+      "outcome": "invalid",
+      "value": "-5"
+    },
+    {
+      "outcome": "invalid",
+      "value": "5e0"
+    },
+    {
+      "outcome": "invalid",
+      "value": "5E0"
+    },
+    {
+      "outcome": "invalid",
+      "value": "5,00"
+    },
+    {
+      "outcome": "invalid",
+      "value": " 5"
+    },
+    {
+      "outcome": "invalid",
+      "value": "5 "
+    },
+    {
+      "outcome": "invalid",
+      "value": "1_000"
+    },
+    {
+      "outcome": "invalid",
+      "value": "0x10"
+    },
+    {
+      "outcome": "invalid",
+      "value": "٥"
+    },
+    {
+      "outcome": "invalid",
+      "value": "5..0"
+    },
+    {
+      "outcome": "invalid",
+      "value": "Infinity"
+    },
+    {
+      "outcome": "invalid",
+      "value": "NaN"
     }
   ]
 }

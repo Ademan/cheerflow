@@ -1,28 +1,31 @@
-//! ISO 4217 currencies and their minor units.
+//! Fiat currency codes, and ISO 4217 minor units for display.
 
-/// A fiat currency: an active ISO 4217 code with a number of minor units.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Currency {
-    code: &'static str,
-    minor_units: u8,
-}
+/// A fiat currency: three upper-case ASCII letters, normally an ISO 4217
+/// alphabetic code. Any such code is a currency; whether a service supports
+/// it depends only on whether it has a rate for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Currency([u8; 3]);
 
 impl Currency {
-    /// Looks up an ISO 4217 code. Codes are upper case; anything not in the
-    /// table, including `BTC`, gives `None`.
+    /// `None` unless `code` is three upper-case ASCII letters. `BTC` is a
+    /// denomination, not a fiat currency, so it gives `None` too.
     pub fn from_code(code: &str) -> Option<Currency> {
-        let index = CURRENCIES.binary_search_by(|(c, _)| (*c).cmp(code)).ok()?;
-        let (code, minor_units) = CURRENCIES[index];
-        Some(Currency { code, minor_units })
+        let bytes: [u8; 3] = code.as_bytes().try_into().ok()?;
+        (bytes.iter().all(u8::is_ascii_uppercase) && code != "BTC").then_some(Currency(bytes))
     }
 
-    pub fn code(self) -> &'static str {
-        self.code
+    pub fn code(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("ASCII")
     }
 
-    /// The number of decimal places ISO 4217 assigns to the currency.
-    pub fn minor_units(self) -> u8 {
-        self.minor_units
+    /// The number of decimal places ISO 4217 assigns to the currency, for
+    /// display. `None` for a code not in the table. Amounts don't depend on
+    /// it: a value may have any number of decimals.
+    pub fn minor_units(self) -> Option<u8> {
+        let index = CURRENCIES
+            .binary_search_by(|(code, _)| (*code).cmp(self.code()))
+            .ok()?;
+        Some(CURRENCIES[index].1)
     }
 }
 
@@ -219,13 +222,18 @@ mod tests {
     }
 
     #[test]
-    fn lookup() {
+    fn codes() {
         let usd = Currency::from_code("USD").unwrap();
-        assert_eq!((usd.code(), usd.minor_units()), ("USD", 2));
-        assert_eq!(Currency::from_code("JPY").unwrap().minor_units(), 0);
-        assert_eq!(Currency::from_code("KWD").unwrap().minor_units(), 3);
-        assert_eq!(Currency::from_code("CLF").unwrap().minor_units(), 4);
-        for code in ["BTC", "XBT", "usd", "XAU", "XTS", "", "USDT"] {
+        assert_eq!((usd.code(), usd.minor_units()), ("USD", Some(2)));
+        assert_eq!(Currency::from_code("JPY").unwrap().minor_units(), Some(0));
+        assert_eq!(Currency::from_code("KWD").unwrap().minor_units(), Some(3));
+        assert_eq!(Currency::from_code("CLF").unwrap().minor_units(), Some(4));
+        // Any three upper-case letters are a currency, listed or not.
+        for code in ["XBT", "XAU", "XTS", "ABC"] {
+            let currency = Currency::from_code(code).unwrap();
+            assert_eq!((currency.code(), currency.minor_units()), (code, None));
+        }
+        for code in ["BTC", "usd", "Usd", "", "US", "USDT", "U5D", "ÜSD"] {
             assert_eq!(Currency::from_code(code), None, "{code}");
         }
     }

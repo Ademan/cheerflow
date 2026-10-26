@@ -17,7 +17,8 @@ use nostr::types::{RelayUrl, Timestamp};
 use serde_json::{Value, json};
 
 use crate::amount::{
-    Amount, Denomination, FiatAmount, Limit, LimitKind, ParseError, Rate, Sats, sats_from_fiat,
+    Amount, Decimal, Denomination, FiatAmount, Limit, LimitKind, ParseError, Rate, Sats,
+    sats_from_fiat,
 };
 use crate::currency::Currency;
 use crate::endpoint::Endpoint;
@@ -64,158 +65,361 @@ fn error_code(error: &Error) -> String {
         Error::MissingTag(tag) => format!("missing_tag:{tag}"),
         Error::DuplicateTag(tag) => format!("duplicate_tag:{tag}"),
         Error::MalformedTag(tag) => format!("malformed_tag:{tag}"),
-        Error::UnknownCurrency => "unknown_currency".to_owned(),
+        Error::AmountOutOfRange(tag) => format!("amount_out_of_range:{tag}"),
         Error::Invalid(_) => "invalid".to_owned(),
     }
 }
 
-fn parse_error_code(error: ParseError) -> &'static str {
-    match error {
-        ParseError::Malformed => "malformed",
-        ParseError::UnknownCurrency => "unknown_currency",
-        ParseError::OutOfRange => "out_of_range",
+fn outcome<T>(result: &Result<T, ParseError>) -> &'static str {
+    match result {
+        Ok(_) => "ok",
+        Err(ParseError::Malformed) => "invalid",
+        Err(ParseError::OutOfRange) => "out_of_range",
     }
+}
+
+/// The formula's `N` and `D`, or `None` for either that doesn't fit in a
+/// signed 64-bit integer. Both `None` if the rate itself is out of range.
+fn n_and_d(amount: Decimal, rate: &str) -> (Option<u64>, Option<u64>) {
+    let Ok(rate) = Rate::parse(rate) else {
+        return (None, None);
+    };
+    let fits = |x: u128| u64::try_from(x).ok().filter(|&x| x <= i64::MAX as u64);
+    let rate = rate.value();
+    let n = u128::from(amount.mantissa()) * 10u128.pow(8 + u32::from(rate.decimals()));
+    let d = u128::from(rate.mantissa()) * 10u128.pow(amount.decimals().into());
+    (fits(n), fits(d))
 }
 
 #[test]
 fn amounts() {
-    let amounts = [
-        ("5.00", "USD"),
-        ("0.00", "USD"),
-        ("500", "JPY"),
-        ("1.234", "KWD"),
-        ("0.0001", "CLF"),
-        ("0.00021000", "BTC"),
-        ("21000000.00000000", "BTC"),
-        (".50", "USD"),
-        ("5.", "USD"),
-        ("05.00", "USD"),
-        ("5,00", "USD"),
-        ("5.0", "USD"),
-        ("5.000", "USD"),
-        ("+5.00", "USD"),
-        ("-5.00", "USD"),
-        ("5e0", "USD"),
-        ("1,000.00", "USD"),
-        (" 5.00", "USD"),
-        ("500.0", "JPY"),
-        ("0.0002100", "BTC"),
-        ("1", "BTC"),
-        ("21000000.00000001", "BTC"),
-        ("5.00", "usd"),
-        ("5.00", "US"),
-        ("5.00", "ABC"),
-        ("5.00", "XAU"),
-        ("5.00", "XBT"),
-        ("garbage", "ABC"),
-    ]
-    .map(|(value, denomination)| {
-        let mut case = json!({ "value": value, "denomination": denomination });
-        match Amount::parse(value, denomination) {
-            Ok(Amount::Btc(sats)) => case["minor_units"] = json!(sats.get().to_string()),
-            Ok(Amount::Fiat(fiat)) => case["minor_units"] = json!(fiat.minor().to_string()),
-            Err(error) => case["error"] = json!(parse_error_code(error)),
+    let values = [
+        "5.00",
+        "5",
+        "5.10",
+        "0",
+        "0.0",
+        "100",
+        "85000.000000",
+        "5.0000000000000000000000",
+        "0.000000000000000001",
+        "9223372036854775807",
+        "922337203685477580.7",
+        "1.00000000000000000000000000000000000000000000000000000000000000",
+        "1.00000000000000000000000000000000000000000000000000000000000001",
+        "9223372036854775808",
+        "92233720368547758.080",
+        "0.0000000000000000001",
+        "1.000000000000000000000000000000000000000000000000000000000000000",
+        "0.000000000000000000000000000000000000000000000000000000000000001",
+        "",
+        ".5",
+        "5.",
+        "05",
+        "00",
+        "00.5",
+        "+5",
+        "-5",
+        "5e0",
+        "5E0",
+        "5,00",
+        " 5",
+        "5 ",
+        "1_000",
+        "0x10",
+        "٥",
+        "5..0",
+        "Infinity",
+        "NaN",
+    ];
+    let btc = [
+        "0.00021000",
+        "0.00021",
+        "1",
+        "1.000000000",
+        "21000000",
+        "21000000.00000000",
+        "0.00000001",
+        "0.000000001",
+        "0.0000000010",
+        "0.123456789",
+        "21000000.00000001",
+        "92233720368.54775808",
+    ];
+    let denominations = [
+        "BTC", "USD", "JPY", "XAU", "XYZ", "usd", "Usd", "US", "USDT", "U5D", "",
+    ];
+    let sats = [
+        ("5.00", "USD", "105000", Some("The NIP's invoice example.")),
+        ("5", "USD", "105000", Some("Same value as 5.00.")),
+        (
+            "5.00",
+            "USD",
+            "105000.00000000",
+            Some("Trailing zeros in the rate change nothing."),
+        ),
+        ("500", "JPY", "15000000", None),
+        ("1.000", "KWD", "30000", None),
+        ("1", "USD", "1", Some("Exactly 1 BTC.")),
+        (
+            "0.01",
+            "USD",
+            "2000000",
+            Some("Exactly half a sat rounds up."),
+        ),
+        (
+            "0.01",
+            "USD",
+            "2000000.00000001",
+            Some("Just under half a sat rounds down, to 0."),
+        ),
+        ("0.03", "USD", "2000000", Some("1.5 sats rounds up.")),
+        ("1", "USD", "80000000", Some("1.25 sats rounds down.")),
+        (
+            "3",
+            "USD",
+            "200000000",
+            Some("1.5 sats, with no decimals anywhere."),
+        ),
+        (
+            "0.001",
+            "USD",
+            "100000",
+            Some("Finer than the currency's minor unit."),
+        ),
+        ("100000", "VND", "2700000000", None),
+        (
+            "100000",
+            "VND",
+            "2700000000000",
+            Some("A coarse rate, as a hyperinflated currency might use."),
+        ),
+        ("12.34", "EUR", "98765.4321", None),
+        (
+            "0",
+            "USD",
+            "105000",
+            Some("Zero converts to zero; a service doesn't invoice it."),
+        ),
+        (
+            "5.00",
+            "USD",
+            "105000.1234567891",
+            Some("A rate with 10 decimals: N = 5 x 10^18 fits."),
+        ),
+        (
+            "9",
+            "USD",
+            "105000.1234567891",
+            Some("N = 9 x 10^18, the largest that fits with this rate."),
+        ),
+        (
+            "10",
+            "USD",
+            "105000.1234567891",
+            Some("N = 10^19 doesn't fit: out of range."),
+        ),
+        (
+            "1",
+            "USD",
+            "105000.12345678901",
+            Some("11 decimals in the rate: the rate is out of range."),
+        ),
+        (
+            "0.0000000000001",
+            "USD",
+            "105000",
+            Some("13 decimals in the amount: D = 1.05 x 10^18 fits."),
+        ),
+        (
+            "0.00000000000001",
+            "USD",
+            "105000",
+            Some("14 decimals: D doesn't fit, out of range."),
+        ),
+        ("21000000", "USD", "1", Some("Exactly 21 million BTC.")),
+        (
+            "21000000.01",
+            "USD",
+            "1",
+            Some("More than 21 million BTC: out of range."),
+        ),
+        (
+            "92233720368",
+            "USD",
+            "1",
+            Some("N fits but the result is over 21 million BTC."),
+        ),
+        ("92233720369", "USD", "1", Some("N doesn't fit.")),
+    ];
+    let comparisons = [
+        ("5", "5.00"),
+        ("0.999", "1"),
+        ("10", "9.99999"),
+        ("1.1", "1.09"),
+        ("100", "99.9999999999999999"),
+        ("0.000000000000000001", "9223372036854775807"),
+        ("0", "0.0"),
+    ];
+    let limits = [
+        (
+            LimitKind::Min,
+            ["1.00", "USD"],
+            ["1", "USD"],
+            952,
+            None,
+            Some("Same currency: compared directly, so equal passes."),
+        ),
+        (
+            LimitKind::Min,
+            ["1", "USD"],
+            ["0.999", "USD"],
+            951,
+            None,
+            None,
+        ),
+        (
+            LimitKind::Max,
+            ["5", "USD"],
+            ["5.001", "USD"],
+            4763,
+            None,
+            None,
+        ),
+        (
+            LimitKind::Max,
+            ["0.00004762", "BTC"],
+            ["5.00", "USD"],
+            4762,
+            None,
+            None,
+        ),
+        (
+            LimitKind::Min,
+            ["0.00004763", "BTC"],
+            ["5.00", "USD"],
+            4762,
+            None,
+            None,
+        ),
+        (
+            LimitKind::Min,
+            ["4.50", "EUR"],
+            ["5.00", "USD"],
+            4762,
+            Some("90000"),
+            Some("4.50 EUR is 5000 sats."),
+        ),
+        (
+            LimitKind::Max,
+            ["4.29", "EUR"],
+            ["5.00", "USD"],
+            4762,
+            Some("90000"),
+            Some("4.29 EUR rounds to 4767 sats."),
+        ),
+        (
+            LimitKind::Max,
+            ["4.2858", "EUR"],
+            ["5.00", "USD"],
+            4762,
+            Some("90000"),
+            Some("4.2858 EUR is exactly 4762 sats: equal passes."),
+        ),
+        (
+            LimitKind::Max,
+            ["4.2853", "EUR"],
+            ["5.00", "USD"],
+            4762,
+            Some("90000"),
+            Some("4.2853 EUR rounds to 4761 sats."),
+        ),
+        (
+            LimitKind::Min,
+            ["20", "USD"],
+            ["0.00021", "BTC"],
+            21000,
+            Some("105000"),
+            Some("20 USD is 19048 sats."),
+        ),
+        (
+            LimitKind::Max,
+            ["100000000000", "VND"],
+            ["5.00", "USD"],
+            4762,
+            Some("2700000000.5"),
+            Some("The limit is out of range: it fails."),
+        ),
+        (
+            LimitKind::Min,
+            ["100000000000", "VND"],
+            ["5.00", "USD"],
+            4762,
+            Some("2700000000.5"),
+            Some("The limit is out of range: it fails."),
+        ),
+        (
+            LimitKind::Min,
+            ["4.50", "EUR"],
+            ["5.00", "USD"],
+            4762,
+            None,
+            Some("No rate for EUR: the service fails the limit; a client can't tell."),
+        ),
+    ];
+
+    let values = values.map(|value| {
+        let parsed = Decimal::parse(value);
+        let mut case = json!({ "value": value, "outcome": outcome(&parsed) });
+        if let Ok(parsed) = parsed {
+            case["mantissa"] = json!(parsed.mantissa().to_string());
+            case["decimals"] = json!(parsed.decimals());
         }
         case
     });
 
-    let rates = [
-        "105000",
-        "105000.00",
-        "65432.1",
-        "0.00000001",
-        "0.5",
-        "0",
-        "0.00",
-        "1.000000001",
-        "01",
-        ".5",
-        "1.",
-        "-1",
-    ]
-    .map(|rate| match Rate::parse(rate) {
-        Ok(parsed) => json!({ "rate": rate, "scaled": parsed.scaled().to_string() }),
-        Err(error) => json!({ "rate": rate, "error": parse_error_code(error) }),
-    });
-
-    let sats = [
-        ("5.00", "USD", "105000"),
-        ("500", "JPY", "15000000"),
-        ("1.000", "KWD", "30000"),
-        ("1.00", "USD", "1"),
-        ("0.01", "USD", "2000000"),
-        ("0.01", "USD", "2000000.00000001"),
-        ("0.00", "USD", "105000"),
-        ("21000000.00", "USD", "1"),
-        ("21000000.01", "USD", "1"),
-        ("12.34", "EUR", "98765.4321"),
-    ]
-    .map(|(value, code, rate)| {
-        let currency = Currency::from_code(code).unwrap();
-        let amount = FiatAmount::parse(value, currency).unwrap();
-        let mut case = json!({ "amount": value, "currency": code, "rate": rate });
-        let sats = sats_from_fiat(&amount, Rate::parse(rate).unwrap());
-        case["sats"] = json!(sats.map(Sats::get));
+    let btc = btc.map(|value| {
+        let parsed = Sats::parse_btc(value);
+        let mut case = json!({ "value": value, "outcome": outcome(&parsed) });
+        if let Ok(sats) = parsed {
+            case["sats"] = json!(sats.get());
+        }
         case
     });
 
-    let limits = [
-        (["min", "1.00", "USD"], ["5.00", "USD"], 4762, None),
-        (["min", "5.01", "USD"], ["5.00", "USD"], 4762, None),
-        (
-            ["max", "0.01000000", "BTC"],
-            ["5.00", "USD"],
-            1_000_000,
-            None,
-        ),
-        (
-            ["max", "0.01000000", "BTC"],
-            ["5.00", "USD"],
-            1_000_001,
-            None,
-        ),
-        (["min", "1.00", "EUR"], ["5.00", "USD"], 4762, Some("21000")),
-        (
-            ["min", "1.00", "EUR"],
-            ["5.00", "USD"],
-            4762,
-            Some("20999.5"),
-        ),
-        (["min", "1.00", "EUR"], ["5.00", "USD"], 4762, None),
-        (
-            ["min", "1.00", "USD"],
-            ["0.00001000", "BTC"],
-            1000,
-            Some("100000"),
-        ),
-        (
-            ["min", "1.00", "USD"],
-            ["0.00000999", "BTC"],
-            999,
-            Some("100000"),
-        ),
-        (
-            ["max", "1.00", "USD"],
-            ["0.00001000", "BTC"],
-            1000,
-            Some("100000"),
-        ),
-        (
-            ["max", "1.00", "USD"],
-            ["0.00001001", "BTC"],
-            1001,
-            Some("100000"),
-        ),
-    ]
-    .map(|(limit, requested, sats, rate)| {
-        let kind = if limit[0] == "min" {
-            LimitKind::Min
-        } else {
-            LimitKind::Max
-        };
-        let checked = Limit {
+    let denominations = denominations
+        .map(|code| json!({ "denomination": code, "valid": Denomination::parse(code).is_ok() }));
+
+    let sats = sats.map(|(amount, code, rate, note)| {
+        let currency = Currency::from_code(code).unwrap();
+        let parsed = FiatAmount::parse(amount, currency).unwrap();
+        let (n, d) = n_and_d(parsed.value(), rate);
+        let sats = Rate::parse(rate)
+            .ok()
+            .and_then(|rate| sats_from_fiat(&parsed, rate));
+        let mut case = json!({
+            "amount": amount,
+            "currency": code,
+            "rate": rate,
+            "N": n.map(|n| n.to_string()),
+            "D": d.map(|d| d.to_string()),
+            "sats": sats.map(Sats::get),
+        });
+        if let Some(note) = note {
+            case["note"] = json!(note);
+        }
+        case
+    });
+
+    let comparisons = comparisons.map(|(a, b)| {
+        let order = Decimal::parse(a).unwrap().cmp(&Decimal::parse(b).unwrap());
+        json!({ "a": a, "b": b, "order": order as i8 })
+    });
+
+    let limits = limits.map(|(kind, limit, requested, sats, rate, note)| {
+        let passes = Limit {
             kind,
-            amount: Amount::parse(limit[1], limit[2]).unwrap(),
+            amount: Amount::parse(limit[0], limit[1]).unwrap(),
             method: None,
         }
         .check(
@@ -223,22 +427,33 @@ fn amounts() {
             Sats::new(sats).unwrap(),
             rate.map(|rate| Rate::parse(rate).unwrap()),
         );
-        json!({
+        let kind = match kind {
+            LimitKind::Min => "min",
+            LimitKind::Max => "max",
+        };
+        let mut case = json!({
+            "kind": kind,
             "limit": limit,
             "requested": requested,
             "sats": sats,
             "rate": rate,
-            "passes": checked,
-        })
+            "passes": passes,
+        });
+        if let Some(note) = note {
+            case["note"] = json!(note);
+        }
+        case
     });
 
     check(
         "amounts.json",
         &json!({
-            "description": "Amount spellings, rates, sats from fiat and limit checks. minor_units, scaled rates and sats are decimal strings or numbers. In sats_from_fiat, sats is null when the result is more than 21 million BTC. A limit's rate is the rate for the limit's own currency; passes is null when that rate is needed but not given.",
-            "amounts": amounts,
-            "rates": rates,
+            "description": "Amounts, rates, sats from fiat and limits, as in the NIP's Amounts, Limits and Sats from fiat. outcome is ok, invalid or out_of_range. mantissa and decimals are the value with trailing fractional zeros removed. In sats_from_fiat, N and D are null when they don't fit in a signed 64-bit integer, and sats is null when the result is out of range. order is -1, 0 or 1 for a compared with b. A limit's rate is the rate for the limit's own currency; passes is null when that rate is needed but not given.",
+            "values": values.to_vec(),
+            "btc": btc,
+            "denominations": denominations,
             "sats_from_fiat": sats,
+            "comparisons": comparisons,
             "limits": limits,
         }),
     );
@@ -320,7 +535,7 @@ fn endpoint(cast: &Cast) -> Endpoint {
         limits: vec![
             Limit {
                 kind: LimitKind::Min,
-                amount: Amount::Fiat(FiatAmount::new(usd, 100)),
+                amount: Amount::Fiat(FiatAmount::parse("1.00", usd).unwrap()),
                 method: None,
             },
             Limit {
@@ -521,12 +736,12 @@ fn invalid() {
             ),
         ),
         (
-            "a USD amount with no decimals",
-            request_tags(&["amount", "5", "USD"], &[], &reply_key),
+            "an amount ending in a point",
+            request_tags(&["amount", "5.", "USD"], &[], &reply_key),
         ),
         (
-            "an unknown currency: reply unsupported_currency",
-            request_tags(&["amount", "5.00", "ABC"], &[], &reply_key),
+            "more than 21 million BTC: reply amount_out_of_range",
+            request_tags(&["amount", "21000000.00000001", "BTC"], &[], &reply_key),
         ),
         (
             "a lower-case currency",
@@ -793,7 +1008,7 @@ fn invalid() {
     check(
         "invalid.json",
         &json!({
-            "description": "Events and rumors that must be rejected, with the reason this implementation gives. Keys are those in events.json; a wrap's recipient names the key that opens it. error is wrong_kind, bad_signature, decryption, unknown_currency, invalid, or missing_tag:, duplicate_tag: or malformed_tag: followed by the tag name.",
+            "description": "Events and rumors that must be rejected, with the reason this implementation gives. Keys are those in events.json; a wrap's recipient names the key that opens it. error is wrong_kind, bad_signature, decryption, invalid, or missing_tag:, duplicate_tag:, malformed_tag: or amount_out_of_range: followed by the tag name.",
             "cases": cases,
             "wrong_rumor_id": {
                 "description": "Valid: the rumor inside carries a wrong id, which the recipient ignores, computing the request id instead.",

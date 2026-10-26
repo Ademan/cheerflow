@@ -58,12 +58,12 @@
       "type": "request_rumor"
     },
     {
-      "description": "a USD amount with no decimals",
+      "description": "an amount ending in a point",
       "error": "malformed_tag:amount",
       "event": {
         "content": "Great stream!",
         "created_at": 1761068700,
-        "id": "eda4a8cfedfc9c084fe919e22bc1d926655e25210e1711f3f05a3a391eb88dfd",
+        "id": "c909faa0f9473c91ab13fa3cc15c785abe23dfa3233ec35d4ef940abdd640d01",
         "kind": 2842,
         "pubkey": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
         "tags": [
@@ -81,7 +81,7 @@
           ],
           [
             "amount",
-            "5",
+            "5.",
             "USD"
           ]
         ]
@@ -89,12 +89,12 @@
       "type": "request_rumor"
     },
     {
-      "description": "an unknown currency: reply unsupported_currency",
-      "error": "unknown_currency",
+      "description": "more than 21 million BTC: reply amount_out_of_range",
+      "error": "amount_out_of_range:amount",
       "event": {
         "content": "Great stream!",
         "created_at": 1761068700,
-        "id": "5cb152665f5f0a810a5c35a5944e1a0dc4c679b1a37150da23fff0c5a7cccbe5",
+        "id": "7b3fdfc1984f2451bd2b730febe156014c569eb704093ffbf02a25886ebfb333",
         "kind": 2842,
         "pubkey": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
         "tags": [
@@ -112,8 +112,8 @@
           ],
           [
             "amount",
-            "5.00",
-            "ABC"
+            "21000000.00000001",
+            "BTC"
           ]
         ]
       },
@@ -807,7 +807,7 @@
       "type": "wrap"
     }
   ],
-  "description": "Events and rumors that must be rejected, with the reason this implementation gives. Keys are those in events.json; a wrap's recipient names the key that opens it. error is wrong_kind, bad_signature, decryption, unknown_currency, invalid, or missing_tag:, duplicate_tag: or malformed_tag: followed by the tag name.",
+  "description": "Events and rumors that must be rejected, with the reason this implementation gives. Keys are those in events.json; a wrap's recipient names the key that opens it. error is wrong_kind, bad_signature, decryption, invalid, or missing_tag:, duplicate_tag:, malformed_tag: or amount_out_of_range: followed by the tag name.",
   "wrong_rumor_id": {
     "description": "Valid: the rumor inside carries a wrong id, which the recipient ignores, computing the request id instead.",
     "request_id": "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086",

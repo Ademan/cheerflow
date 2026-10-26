@@ -8,7 +8,7 @@ use nostr::event::{EventId, Tag, UnsignedEvent};
 use nostr::key::PublicKey;
 use nostr::types::Timestamp;
 
-use crate::amount::{Amount, Denomination, ParseError, Rate, Sats, sats_from_fiat};
+use crate::amount::{Amount, Denomination, Rate, Sats, sats_from_fiat};
 use crate::currency::Currency;
 use crate::error::Error;
 use crate::kind;
@@ -38,7 +38,6 @@ pub struct Invoice {
     pub amount: Sats,
     pub bolt11: Option<Bolt11>,
     pub ark: Vec<ArkDestination>,
-    /// The quote, if there is one in a currency this crate knows.
     pub quote: Option<Quote>,
     pub expiration: Timestamp,
 }
@@ -251,11 +250,7 @@ fn parse_invoice(tags: TagList<'_>) -> Result<Invoice, Error> {
         return Err(Error::Invalid("no payment destination"));
     }
 
-    let quote = tags
-        .optional("quote")?
-        .map(parse_quote)
-        .transpose()?
-        .flatten();
+    let quote = tags.optional("quote")?.map(parse_quote).transpose()?;
     let expiration = tags.one("expiration")?.timestamp(1)?;
     Ok(Invoice {
         amount,
@@ -266,20 +261,18 @@ fn parse_invoice(tags: TagList<'_>) -> Result<Invoice, Error> {
     })
 }
 
-/// `None` for a quote in a currency this crate doesn't know.
-fn parse_quote(values: Values<'_>) -> Result<Option<Quote>, Error> {
+fn parse_quote(values: Values<'_>) -> Result<Quote, Error> {
     let rate = Rate::parse(values.get(1)?).map_err(|_| values.malformed())?;
     let currency = match Denomination::parse(values.get(2)?) {
         Ok(Denomination::Fiat(currency)) => currency,
-        Err(ParseError::UnknownCurrency) => return Ok(None),
         Ok(Denomination::Btc) | Err(_) => return Err(values.malformed()),
     };
-    Ok(Some(Quote {
+    Ok(Quote {
         rate,
         currency,
         timestamp: values.timestamp(3)?,
         sources: values.get(4)?.to_owned(),
-    }))
+    })
 }
 
 fn parse_error(tags: TagList<'_>, error: Values<'_>, content: &str) -> Result<ErrorReply, Error> {
@@ -290,11 +283,9 @@ fn parse_error(tags: TagList<'_>, error: Values<'_>, content: &str) -> Result<Er
         "unsupported_currency" => {
             let mut accepted = Vec::new();
             for values in tags.all("currency") {
-                match Denomination::parse(values.get(1)?) {
-                    Ok(denomination) => accepted.push(denomination),
-                    Err(ParseError::UnknownCurrency) => {}
-                    Err(_) => return Err(values.malformed()),
-                }
+                let denomination =
+                    Denomination::parse(values.get(1)?).map_err(|_| values.malformed())?;
+                accepted.push(denomination);
             }
             if tags.all("currency").next().is_none() {
                 return Err(Error::MissingTag("currency"));
@@ -626,7 +617,8 @@ pub(crate) mod tests {
         else {
             panic!("not an invoice");
         };
-        assert_eq!(invoice.quote, None);
+        // A currency outside ISO 4217 is still a currency.
+        assert_eq!(invoice.quote.unwrap().currency.code(), "ABC");
     }
 
     #[test]
@@ -662,7 +654,10 @@ pub(crate) mod tests {
             ])
             .unwrap()
             .code,
-            ErrorCode::UnsupportedCurrency(vec![Denomination::Btc])
+            ErrorCode::UnsupportedCurrency(vec![
+                Denomination::parse("ABC").unwrap(),
+                Denomination::Btc
+            ])
         );
         assert_eq!(
             error(&[&["error", "unsupported_currency"], &["currency", "btc"]]),
@@ -702,7 +697,7 @@ pub(crate) mod tests {
     #[test]
     fn problems() {
         let usd = Currency::from_code("USD").unwrap();
-        let five_usd = Amount::Fiat(FiatAmount::new(usd, 500));
+        let five_usd = Amount::Fiat(FiatAmount::parse("5.00", usd).unwrap());
         let invoice = sample_invoice();
         assert_eq!(invoice.problems(CREATED, &five_usd), []);
 
@@ -740,7 +735,8 @@ pub(crate) mod tests {
             no_quote.problems(CREATED, &five_usd),
             [Problem::MissingQuote]
         );
-        let eur = Amount::Fiat(FiatAmount::new(Currency::from_code("EUR").unwrap(), 500));
+        let eur =
+            Amount::Fiat(FiatAmount::parse("5.00", Currency::from_code("EUR").unwrap()).unwrap());
         assert_eq!(invoice.problems(CREATED, &eur), [Problem::MissingQuote]);
 
         let btc = |sats| Amount::Btc(Sats::new(sats).unwrap());

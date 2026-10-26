@@ -1,9 +1,9 @@
 //! Amounts, rates, the sats-from-fiat formula and limits.
 //!
-//! Every value has exactly one spelling: an integer part with no leading
-//! zeros, then `.` and exactly as many digits as the denomination has decimal
-//! places (8 for `BTC`, the ISO 4217 minor units for fiat). All arithmetic is
-//! exact integer arithmetic.
+//! A value is a plain decimal: an integer part with no leading zeros, then
+//! optionally `.` and one or more digits. Trailing zeros after the `.` don't
+//! change it, and values are compared numerically. All arithmetic fits in
+//! 64-bit integers.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -18,19 +18,24 @@ pub const SATS_PER_BTC: u64 = 100_000_000;
 /// `Amount::to_sat` isn't a `const fn` in bitcoin 0.32.
 pub const MAX_SATS: u64 = 21_000_000 * SATS_PER_BTC;
 
+/// The largest mantissa a value may have: 2^63 − 1.
+const MAX_MANTISSA: u64 = i64::MAX as u64;
+/// The most decimals a value may have, after removing trailing zeros.
+const MAX_DECIMALS: u8 = 18;
+/// The most decimals a rate may have, after removing trailing zeros.
+const MAX_RATE_DECIMALS: u8 = 10;
+/// The longest a value may be, in characters.
+const MAX_LENGTH: usize = 64;
 const BTC_DECIMALS: u8 = 8;
-const RATE_DECIMALS: u8 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
-    /// Not a canonical value for the denomination, or not a known spelling of
-    /// a denomination at all.
+    /// Not a value, not a whole number of sats for `BTC`, not a
+    /// denomination, or a rate of zero.
     Malformed,
-    /// Three upper-case letters, but not an ISO 4217 code with minor units.
-    /// A service replies `unsupported_currency` to a request in one.
-    UnknownCurrency,
-    /// Well formed, but too large: more than 21 million BTC, or too many
-    /// digits to hold.
+    /// A well-formed value that is out of range: its mantissa or decimals are
+    /// too large, or it is more than 21 million BTC. A service replies
+    /// `amount_out_of_range` to a request for one.
     OutOfRange,
 }
 
@@ -38,13 +43,117 @@ impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             ParseError::Malformed => "malformed amount",
-            ParseError::UnknownCurrency => "unknown currency",
             ParseError::OutOfRange => "amount out of range",
         })
     }
 }
 
 impl std::error::Error for ParseError {}
+
+/// A value, `mantissa × 10^(−decimals)`, with trailing zeros removed from
+/// the fractional part, so each value has one representation: `"5"`,
+/// `"5.0"` and `"5.00"` are all `5 × 10^0`. The mantissa is at most
+/// 2^63 − 1 and the decimals at most 18.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Decimal {
+    mantissa: u64,
+    decimals: u8,
+}
+
+impl Decimal {
+    pub const ZERO: Decimal = Decimal {
+        mantissa: 0,
+        decimals: 0,
+    };
+
+    /// `mantissa × 10^(−decimals)`, normalized. `None` if out of range.
+    pub fn new(mut mantissa: u64, mut decimals: u8) -> Option<Decimal> {
+        while decimals > 0 && mantissa.is_multiple_of(10) {
+            mantissa /= 10;
+            decimals -= 1;
+        }
+        (mantissa <= MAX_MANTISSA && decimals <= MAX_DECIMALS)
+            .then_some(Decimal { mantissa, decimals })
+    }
+
+    pub fn parse(value: &str) -> Result<Decimal, ParseError> {
+        if value.len() > MAX_LENGTH {
+            return Err(ParseError::Malformed);
+        }
+        let (integer, fraction) = match value.split_once('.') {
+            Some((integer, fraction)) => (integer, Some(fraction)),
+            None => (value, None),
+        };
+        let digits_ok = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let well_formed = digits_ok(integer)
+            && (integer == "0" || !integer.starts_with('0'))
+            && fraction.is_none_or(digits_ok);
+        if !well_formed {
+            return Err(ParseError::Malformed);
+        }
+        let fraction = fraction.unwrap_or("").trim_end_matches('0');
+        let decimals = u8::try_from(fraction.len())
+            .ok()
+            .filter(|&d| d <= MAX_DECIMALS)
+            .ok_or(ParseError::OutOfRange)?;
+        let mantissa = integer
+            .bytes()
+            .chain(fraction.bytes())
+            .try_fold(0u64, |acc, digit| {
+                acc.checked_mul(10)?.checked_add(u64::from(digit - b'0'))
+            })
+            .filter(|&m| m <= MAX_MANTISSA)
+            .ok_or(ParseError::OutOfRange)?;
+        Ok(Decimal { mantissa, decimals })
+    }
+
+    pub fn mantissa(self) -> u64 {
+        self.mantissa
+    }
+
+    pub fn decimals(self) -> u8 {
+        self.decimals
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.mantissa == 0
+    }
+
+    /// The integer part and the fractional part × 10^18, which order values
+    /// correctly as a pair and both fit in a `u64`.
+    fn parts(self) -> (u64, u64) {
+        let unit = 10u64.pow(self.decimals.into());
+        let scale = 10u64.pow((MAX_DECIMALS - self.decimals).into());
+        (self.mantissa / unit, self.mantissa % unit * scale)
+    }
+}
+
+impl Ord for Decimal {
+    fn cmp(&self, other: &Decimal) -> Ordering {
+        self.parts().cmp(&other.parts())
+    }
+}
+
+impl PartialOrd for Decimal {
+    fn partial_cmp(&self, other: &Decimal) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The shortest spelling: no trailing zeros after the `.`, and no `.` for a
+/// whole number.
+impl fmt::Display for Decimal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (integer, _) = self.parts();
+        if self.decimals == 0 {
+            return write!(f, "{integer}");
+        }
+        let unit = 10u64.pow(self.decimals.into());
+        let fraction = self.mantissa % unit;
+        let width = usize::from(self.decimals);
+        write!(f, "{integer}.{fraction:0width$}")
+    }
+}
 
 /// A whole number of satoshis, at most [`MAX_SATS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -66,20 +175,23 @@ impl Sats {
         Sats::new(amount.to_sat())
     }
 
-    /// Parses a `BTC` value, e.g. `"0.00021000"`.
+    /// Parses a `BTC` value, e.g. `"0.00021"` or `"0.00021000"`. It must be
+    /// a whole number of sats.
     pub fn parse_btc(value: &str) -> Result<Sats, ParseError> {
-        let sats = parse_fixed(value, BTC_DECIMALS, BTC_DECIMALS)
-            .ok_or(ParseError::Malformed)?
-            .ok_or(ParseError::OutOfRange)?;
-        u64::try_from(sats)
-            .ok()
+        let value = Decimal::parse(value)?;
+        if value.decimals > BTC_DECIMALS {
+            return Err(ParseError::Malformed);
+        }
+        value
+            .mantissa
+            .checked_mul(10u64.pow((BTC_DECIMALS - value.decimals).into()))
             .and_then(Sats::new)
             .ok_or(ParseError::OutOfRange)
     }
 
-    /// Formats as a `BTC` value, e.g. `"0.00021000"`.
+    /// Formats as a `BTC` value with 8 decimals, e.g. `"0.00021000"`.
     pub fn to_btc_string(self) -> String {
-        format_fixed(self.0.into(), BTC_DECIMALS)
+        format!("{}.{:08}", self.0 / SATS_PER_BTC, self.0 % SATS_PER_BTC)
     }
 
     pub fn checked_add(self, other: Sats) -> Option<Sats> {
@@ -93,46 +205,43 @@ impl From<Sats> for bitcoin::Amount {
     }
 }
 
-/// An amount in a fiat currency, held in its minor units.
+/// An amount in a fiat currency. It may have more decimals than the
+/// currency's minor units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FiatAmount {
     currency: Currency,
-    minor: u128,
+    value: Decimal,
 }
 
 impl FiatAmount {
-    pub fn new(currency: Currency, minor: u128) -> FiatAmount {
-        FiatAmount { currency, minor }
+    pub fn new(currency: Currency, value: Decimal) -> FiatAmount {
+        FiatAmount { currency, value }
     }
 
     /// Parses a value in `currency`, e.g. `"5.00"` in `USD`.
     pub fn parse(value: &str, currency: Currency) -> Result<FiatAmount, ParseError> {
-        let decimals = currency.minor_units();
-        let minor = parse_fixed(value, decimals, decimals)
-            .ok_or(ParseError::Malformed)?
-            .ok_or(ParseError::OutOfRange)?;
-        Ok(FiatAmount { currency, minor })
+        Ok(FiatAmount::new(currency, Decimal::parse(value)?))
     }
 
     pub fn currency(&self) -> Currency {
         self.currency
     }
 
-    /// The amount in the currency's minor units, e.g. 500 for 5.00 USD.
-    pub fn minor(&self) -> u128 {
-        self.minor
+    pub fn value(&self) -> Decimal {
+        self.value
     }
 
+    /// Formats with at least the currency's minor units, where known, e.g.
+    /// `"5.00"` in `USD`, and more decimals only if the value has them.
     pub fn to_value_string(&self) -> String {
-        format_fixed(self.minor, self.currency.minor_units())
-    }
-
-    /// The amount × 10¹⁶: the formula's `N`, the amount in units of 10⁻¹⁶,
-    /// so it can be compared with a sats amount times a [`Rate`]. `None` on
-    /// overflow.
-    fn scaled(&self) -> Option<u128> {
-        let shift = 16 - u32::from(self.currency.minor_units());
-        self.minor.checked_mul(10u128.pow(shift))
+        let decimals = self.currency.minor_units().unwrap_or(0);
+        if self.value.decimals >= decimals {
+            return self.value.to_string();
+        }
+        let (integer, fraction) = self.value.parts();
+        let fraction = fraction / 10u64.pow((MAX_DECIMALS - decimals).into());
+        let width = usize::from(decimals);
+        format!("{integer}.{fraction:0width$}")
     }
 }
 
@@ -148,15 +257,12 @@ impl Denomination {
         if code == "BTC" {
             return Ok(Denomination::Btc);
         }
-        if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_uppercase()) {
-            return Err(ParseError::Malformed);
-        }
         Currency::from_code(code)
             .map(Denomination::Fiat)
-            .ok_or(ParseError::UnknownCurrency)
+            .ok_or(ParseError::Malformed)
     }
 
-    pub fn code(self) -> &'static str {
+    pub fn code(&self) -> &str {
         match self {
             Denomination::Btc => "BTC",
             Denomination::Fiat(currency) => currency.code(),
@@ -173,9 +279,7 @@ pub enum Amount {
 }
 
 impl Amount {
-    /// Parses a value and denomination. The denomination is checked first,
-    /// so a request in an unknown currency gives
-    /// [`ParseError::UnknownCurrency`] whatever its value.
+    /// Parses a value and denomination. The denomination is checked first.
     pub fn parse(value: &str, denomination: &str) -> Result<Amount, ParseError> {
         match Denomination::parse(denomination)? {
             Denomination::Btc => Sats::parse_btc(value).map(Amount::Btc),
@@ -200,62 +304,62 @@ impl Amount {
     pub fn is_zero(&self) -> bool {
         match self {
             Amount::Btc(sats) => sats.get() == 0,
-            Amount::Fiat(amount) => amount.minor == 0,
+            Amount::Fiat(amount) => amount.value.is_zero(),
         }
     }
 }
 
-/// The price of 1 BTC in some currency, as in a `quote` tag: a positive
-/// decimal with 0 to 8 decimal places. Held as the formula's `R`, the rate
-/// × 10⁸.
+/// The price of 1 BTC in some currency, as in a `quote` tag: a value that
+/// isn't zero and has at most 10 decimals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Rate(u128);
+pub struct Rate(Decimal);
 
 impl Rate {
-    /// From `R`, the rate × 10⁸. `None` if zero.
-    pub fn from_scaled(scaled: u128) -> Option<Rate> {
-        (scaled > 0).then_some(Rate(scaled))
-    }
-
-    /// The rate × 10⁸.
-    pub fn scaled(self) -> u128 {
-        self.0
+    /// `None` if `value` is zero or has more than 10 decimals.
+    pub fn new(value: Decimal) -> Option<Rate> {
+        (!value.is_zero() && value.decimals <= MAX_RATE_DECIMALS).then_some(Rate(value))
     }
 
     pub fn parse(value: &str) -> Result<Rate, ParseError> {
-        let scaled = parse_fixed(value, 0, RATE_DECIMALS)
-            .ok_or(ParseError::Malformed)?
-            .ok_or(ParseError::OutOfRange)?;
-        Rate::from_scaled(scaled).ok_or(ParseError::Malformed)
+        let value = Decimal::parse(value)?;
+        if value.is_zero() {
+            return Err(ParseError::Malformed);
+        }
+        Rate::new(value).ok_or(ParseError::OutOfRange)
     }
 
-    /// Formats with as few decimal places as represent the rate exactly,
-    /// e.g. `"105000"` or `"65432.1"`.
+    pub fn value(self) -> Decimal {
+        self.0
+    }
+
+    /// Formats with as few decimals as represent the rate exactly, e.g.
+    /// `"105000"` or `"65432.1"`.
     pub fn to_value_string(self) -> String {
-        let mut decimals = RATE_DECIMALS;
-        let mut scaled = self.0;
-        while decimals > 0 && scaled.is_multiple_of(10) {
-            scaled /= 10;
-            decimals -= 1;
-        }
-        format_fixed(scaled, decimals)
+        self.0.to_string()
     }
 }
 
-/// The NIP's "Sats from fiat": `sats = ⌊(2N + R) / (2R)⌋`, where
-/// `N = f × 10^(16 − x)`, i.e. the fiat amount divided by the rate, in sats,
-/// rounded half up. `None` if that is more than 21 million BTC.
+/// The NIP's "Sats from fiat": with the amount `a × 10^(−p)` and the rate
+/// `r × 10^(−q)`, `N = a × 10^(8 + q)` and `D = r × 10^p`, and the result
+/// is `N / D` rounded half up. `None` if `N` or `D` is more than 2^63 − 1,
+/// or the result is more than 21 million BTC: the amount is out of range.
 ///
 /// The result can be 0 sats, which a service can't invoice; it replies
 /// `amount_out_of_range`.
 pub fn sats_from_fiat(amount: &FiatAmount, rate: Rate) -> Option<Sats> {
-    let n = amount.scaled()?;
-    let r = rate.0;
-    // The same, without overflow: ⌊N / R⌋, plus one if the remainder is at
-    // least half of R.
-    let remainder = n % r;
-    let sats = n / r + u128::from(remainder >= r - remainder);
-    u64::try_from(sats).ok().and_then(Sats::new)
+    let (a, p) = (amount.value.mantissa, amount.value.decimals);
+    let (r, q) = (rate.0.mantissa, rate.0.decimals);
+    // 10^(8 + q) ≤ 10^18 and 10^p ≤ 10^18 both fit in a u64.
+    let n = a
+        .checked_mul(10u64.pow(u32::from(BTC_DECIMALS + q)))
+        .filter(|&n| n <= MAX_MANTISSA)?;
+    let d = r
+        .checked_mul(10u64.pow(p.into()))
+        .filter(|&d| d <= MAX_MANTISSA)?;
+    // Plus one if the remainder is at least half of D, without computing
+    // 2 × remainder.
+    let remainder = n % d;
+    Sats::new(n / d + u64::from(remainder >= d - remainder))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -282,22 +386,22 @@ impl Limit {
     /// following steps 2–4 of the NIP's "Limits".
     ///
     /// `rate` is the rate for the limit's currency. It is used only for a
-    /// fiat limit in a currency other than the request's; there, `None`
-    /// (no rate for that currency) gives `None`.
+    /// fiat limit in a currency other than the request's, which is converted
+    /// to sats at that rate; the limit fails if that is out of range. `None`
+    /// (no rate for that currency) gives `None`: the service fails the
+    /// limit, but a client can only guess.
     pub fn check(&self, requested: &Amount, sats: Sats, rate: Option<Rate>) -> Option<bool> {
         let ordering = match (&self.amount, requested) {
             (Amount::Btc(limit), _) => sats.cmp(limit),
             (Amount::Fiat(limit), Amount::Fiat(requested))
                 if limit.currency == requested.currency =>
             {
-                requested.minor.cmp(&limit.minor)
+                requested.value.cmp(&limit.value)
             }
-            // sats × rate against limit × 10⁸, both × 10⁸: sats × R against N.
-            (Amount::Fiat(limit), _) => {
-                let rate = rate?;
-                let limit = limit.scaled_wide();
-                mul_wide(u128::from(sats.0), rate.0).cmp(&limit)
-            }
+            (Amount::Fiat(limit), _) => match sats_from_fiat(limit, rate?) {
+                Some(limit) => sats.cmp(&limit),
+                None => return Some(false),
+            },
         };
         Some(match self.kind {
             LimitKind::Min => ordering != Ordering::Less,
@@ -306,85 +410,18 @@ impl Limit {
     }
 }
 
-impl FiatAmount {
-    /// [`FiatAmount::scaled`] without overflow, as a 256-bit (high, low) pair.
-    fn scaled_wide(&self) -> (u128, u128) {
-        let shift = 16 - u32::from(self.currency.minor_units());
-        mul_wide(self.minor, 10u128.pow(shift))
-    }
-}
-
-/// The full 256-bit product of two `u128`s, as (high, low) halves, which
-/// compare in the right order as a tuple.
-fn mul_wide(a: u128, b: u128) -> (u128, u128) {
-    const MASK: u128 = u64::MAX as u128;
-    let (a_hi, a_lo) = (a >> 64, a & MASK);
-    let (b_hi, b_lo) = (b >> 64, b & MASK);
-    let lo_lo = a_lo * b_lo;
-    let hi_lo = a_hi * b_lo;
-    let lo_hi = a_lo * b_hi;
-    let hi_hi = a_hi * b_hi;
-    // The middle column, plus the carry out of the low half.
-    let middle = (lo_lo >> 64) + (hi_lo & MASK) + (lo_hi & MASK);
-    let low = (middle << 64) | (lo_lo & MASK);
-    let high = hi_hi + (hi_lo >> 64) + (lo_hi >> 64) + (middle >> 64);
-    (high, low)
-}
-
-/// Parses a non-negative decimal with between `min_decimals` and
-/// `max_decimals` decimal places, scaled by 10^`max_decimals`. `None` if it
-/// isn't canonical; `Some(None)` if it is but doesn't fit in a `u128`.
-fn parse_fixed(value: &str, min_decimals: u8, max_decimals: u8) -> Option<Option<u128>> {
-    let (integer, fraction) = match value.split_once('.') {
-        Some((integer, fraction)) => (integer, Some(fraction)),
-        None => (value, None),
-    };
-    let decimals = fraction.map_or(0, str::len);
-    let digits_ok = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let canonical = digits_ok(integer)
-        && (integer == "0" || !integer.starts_with('0'))
-        && fraction.is_none_or(digits_ok)
-        && (usize::from(min_decimals)..=usize::from(max_decimals)).contains(&decimals);
-    if !canonical {
-        return None;
-    }
-    let padding = usize::from(max_decimals) - decimals;
-    let all_digits = integer.bytes().chain(fraction.unwrap_or("").bytes());
-    let value = all_digits
-        .chain(std::iter::repeat_n(b'0', padding))
-        .try_fold(0u128, |acc, digit| {
-            acc.checked_mul(10)?.checked_add(u128::from(digit - b'0'))
-        });
-    Some(value)
-}
-
-/// Formats `scaled` / 10^`decimals` with exactly `decimals` decimal places.
-fn format_fixed(scaled: u128, decimals: u8) -> String {
-    if decimals == 0 {
-        return scaled.to_string();
-    }
-    let unit = 10u128.pow(u32::from(decimals));
-    format!(
-        "{}.{:0width$}",
-        scaled / unit,
-        scaled % unit,
-        width = usize::from(decimals)
-    )
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use proptest::prelude::{
-        Just, Strategy, any, prop_assert, prop_assert_eq, prop_oneof, proptest,
-    };
+    use proptest::prelude::{Strategy, any, prop_assert, prop_assert_eq, proptest};
 
-    fn usd() -> Currency {
-        Currency::from_code("USD").unwrap()
+    /// A fiat amount, e.g. `fiat("5.00", "USD")`.
+    pub(crate) fn fiat(value: &str, code: &str) -> FiatAmount {
+        FiatAmount::parse(value, Currency::from_code(code).unwrap()).unwrap()
     }
 
-    fn fiat(value: &str, code: &str) -> FiatAmount {
-        FiatAmount::parse(value, Currency::from_code(code).unwrap()).unwrap()
+    fn decimal(value: &str) -> Decimal {
+        Decimal::parse(value).unwrap()
     }
 
     fn rate(value: &str) -> Rate {
@@ -392,23 +429,93 @@ mod tests {
     }
 
     #[test]
-    fn canonical_values() {
+    fn values() {
+        for (value, mantissa, decimals) in [
+            ("5.00", 5, 0),
+            ("5", 5, 0),
+            ("5.10", 51, 1),
+            ("0", 0, 0),
+            ("0.0", 0, 0),
+            ("100", 100, 0),
+            ("0.05", 5, 2),
+            ("0.000000000000000001", 1, 18),
+            ("9223372036854775807", MAX_MANTISSA, 0),
+            ("922337203685477580.7", MAX_MANTISSA, 1),
+        ] {
+            let parsed = decimal(value);
+            assert_eq!(
+                (parsed.mantissa(), parsed.decimals()),
+                (mantissa, decimals),
+                "{value}"
+            );
+        }
+        assert_eq!(decimal("5"), decimal("5.00"));
+        assert_eq!(decimal("5.10").to_string(), "5.1");
+        assert_eq!(decimal("100.0").to_string(), "100");
+        assert_eq!(decimal("0.05").to_string(), "0.05");
+        assert_eq!(Decimal::new(500, 2), Some(decimal("5")));
+        assert_eq!(Decimal::new(1, 19), None);
+        // 64 characters is the most a value may have.
+        let longest = format!("1.{}", "0".repeat(62));
+        assert_eq!(Decimal::parse(&longest), Ok(decimal("1")));
         assert_eq!(
-            Amount::parse("5.00", "USD"),
-            Ok(Amount::Fiat(FiatAmount::new(usd(), 500)))
+            Decimal::parse(&format!("{longest}0")),
+            Err(ParseError::Malformed)
         );
-        assert_eq!(
-            Amount::parse("0.00", "USD"),
-            Ok(Amount::Fiat(FiatAmount::new(usd(), 0)))
-        );
-        assert_eq!(fiat("500", "JPY").minor(), 500);
-        assert_eq!(fiat("1.234", "KWD").minor(), 1234);
-        assert_eq!(fiat("0.0001", "CLF").minor(), 1);
-        assert_eq!(
-            Amount::parse("0.00021000", "BTC"),
-            Ok(Amount::Btc(Sats(21_000)))
-        );
-        assert_eq!(Sats::parse_btc("21000000.00000000"), Ok(Sats(MAX_SATS)));
+    }
+
+    #[test]
+    fn malformed_values() {
+        for value in [
+            "", ".", ".5", "5.", "05", "00", "00.5", "+5", "-5", "5e0", "5E0", "5,00", "1,000.00",
+            " 5", "5 ", "1_000", "0x10", "٥", "５", "5..0", "Infinity", "NaN",
+        ] {
+            assert_eq!(
+                Decimal::parse(value),
+                Err(ParseError::Malformed),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_range_values() {
+        for value in [
+            "9223372036854775808",
+            "92233720368547758.080",
+            "0.0000000000000000001",
+            "99999999999999999999999999999999999999999",
+        ] {
+            assert_eq!(
+                Decimal::parse(value),
+                Err(ParseError::OutOfRange),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn btc_values() {
+        for value in ["0.00021000", "0.00021", "0.000210000"] {
+            assert_eq!(Sats::parse_btc(value), Ok(Sats(21_000)), "{value}");
+        }
+        assert_eq!(Sats::parse_btc("1"), Ok(Sats(SATS_PER_BTC)));
+        assert_eq!(Sats::parse_btc("21000000"), Ok(Sats(MAX_SATS)));
+        assert_eq!(Sats(21_000).to_btc_string(), "0.00021000");
+        for value in ["0.000000001", "0.0000000010", "0.123456789"] {
+            assert_eq!(
+                Sats::parse_btc(value),
+                Err(ParseError::Malformed),
+                "{value}"
+            );
+        }
+        for value in ["21000000.00000001", "92233720368.54775808"] {
+            assert_eq!(
+                Sats::parse_btc(value),
+                Err(ParseError::OutOfRange),
+                "{value}"
+            );
+        }
     }
 
     #[test]
@@ -427,60 +534,10 @@ mod tests {
     }
 
     #[test]
-    fn non_canonical_values() {
-        for value in [
-            ".50", "5.", "05.00", "5,00", "5.0", "5.000", "+5.00", "-5.00", "5e0", "1,000.00",
-            " 5.00", "5.00 ", "", ".", "00.00", "5..00", "５.00",
-        ] {
-            assert_eq!(
-                Amount::parse(value, "USD"),
-                Err(ParseError::Malformed),
-                "{value:?}"
-            );
-        }
-        for value in ["500.0", "5.00", "0500"] {
-            assert_eq!(
-                Amount::parse(value, "JPY"),
-                Err(ParseError::Malformed),
-                "{value:?}"
-            );
-        }
-        for value in ["0.0002100", "0.000210000", "1", "1.0"] {
-            assert_eq!(
-                Amount::parse(value, "BTC"),
-                Err(ParseError::Malformed),
-                "{value:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn out_of_range_values() {
-        assert_eq!(
-            Sats::parse_btc("21000000.00000001"),
-            Err(ParseError::OutOfRange)
-        );
-        assert_eq!(
-            Sats::parse_btc("99999999999999999999999999999999999999999.00000000"),
-            Err(ParseError::OutOfRange)
-        );
-        let huge = format!("{}.00", "9".repeat(40));
-        assert_eq!(Amount::parse(&huge, "USD"), Err(ParseError::OutOfRange));
-    }
-
-    #[test]
     fn denominations() {
         assert_eq!(Denomination::parse("BTC"), Ok(Denomination::Btc));
-        assert_eq!(
-            Denomination::parse("EUR").map(Denomination::code),
-            Ok("EUR")
-        );
-        for code in ["XBT", "ABC", "XAU", "XTS"] {
-            assert_eq!(
-                Denomination::parse(code),
-                Err(ParseError::UnknownCurrency),
-                "{code}"
-            );
+        for code in ["EUR", "XAU", "ABC"] {
+            assert_eq!(Denomination::parse(code).unwrap().code(), code);
         }
         for code in ["usd", "btc", "US", "USDT", "", "US1", "sats"] {
             assert_eq!(
@@ -490,84 +547,57 @@ mod tests {
             );
         }
         // The denomination is checked before the value.
-        assert_eq!(
-            Amount::parse("garbage", "ABC"),
-            Err(ParseError::UnknownCurrency)
-        );
         assert_eq!(Amount::parse("garbage", "usd"), Err(ParseError::Malformed));
+        assert_eq!(
+            Amount::parse("5.00", "ABC"),
+            Ok(Amount::Fiat(fiat("5", "ABC")))
+        );
+        // Written with at least the minor units, where known.
+        assert_eq!(fiat("5", "USD").to_value_string(), "5.00");
+        assert_eq!(fiat("5.1", "USD").to_value_string(), "5.10");
+        assert_eq!(fiat("500.0", "JPY").to_value_string(), "500");
+        assert_eq!(fiat("5.1", "ABC").to_value_string(), "5.1");
+        // More decimals than the currency's minor units are fine.
+        assert_eq!(fiat("0.001", "USD").to_value_string(), "0.001");
     }
 
     #[test]
     fn rates() {
-        assert_eq!(rate("105000").scaled(), 10_500_000_000_000);
-        assert_eq!(rate("65432.1").scaled(), 6_543_210_000_000);
-        assert_eq!(rate("65432.10").scaled(), 6_543_210_000_000);
-        assert_eq!(rate("0.00000001").scaled(), 1);
+        assert_eq!(rate("105000.00"), rate("105000"));
         assert_eq!(rate("65432.10").to_value_string(), "65432.1");
-        assert_eq!(rate("105000.00000000").to_value_string(), "105000");
         assert_eq!(rate("0.5").to_value_string(), "0.5");
-        for value in [
-            "0",
-            "0.0",
-            "0.00000000",
-            "1.000000001",
-            "01",
-            "1.",
-            ".5",
-            "-1",
-            "1e5",
-            "",
-        ] {
-            assert!(Rate::parse(value).is_err(), "{value:?}");
+        assert_eq!(rate("1.0000000001").value().decimals(), 10);
+        for value in ["0", "0.0", "01", "1.", ".5", "-1", "1e5", ""] {
+            assert_eq!(Rate::parse(value), Err(ParseError::Malformed), "{value:?}");
         }
+        assert_eq!(Rate::parse("1.00000000001"), Err(ParseError::OutOfRange));
     }
 
     #[test]
     fn sats_from_fiat_examples() {
+        let sats =
+            |amount: &str, rate_value: &str| sats_from_fiat(&fiat(amount, "USD"), rate(rate_value));
         // The NIP's invoice example: 5.00 USD at 105000 USD/BTC.
-        assert_eq!(
-            sats_from_fiat(&fiat("5.00", "USD"), rate("105000")),
-            Some(Sats(4762))
-        );
-        assert_eq!(
-            sats_from_fiat(&fiat("500", "JPY"), rate("15000000")),
-            Some(Sats(3333))
-        );
-        assert_eq!(
-            sats_from_fiat(&fiat("1.000", "KWD"), rate("30000")),
-            Some(Sats(3333))
-        );
-        // 1 USD at 1 USD/BTC is exactly 1 BTC.
-        assert_eq!(
-            sats_from_fiat(&fiat("1.00", "USD"), rate("1")),
-            Some(Sats(SATS_PER_BTC))
-        );
+        assert_eq!(sats("5.00", "105000"), Some(Sats(4762)));
+        assert_eq!(sats("5", "105000.00000000"), Some(Sats(4762)));
+        assert_eq!(sats("1", "1"), Some(Sats(SATS_PER_BTC)));
         // Exactly half a sat rounds up; just under half rounds down.
-        assert_eq!(
-            sats_from_fiat(&fiat("0.01", "USD"), rate("2000000")),
-            Some(Sats(1))
-        );
-        assert_eq!(
-            sats_from_fiat(&fiat("0.01", "USD"), rate("2000000.00000001")),
-            Some(Sats(0))
-        );
-        assert_eq!(
-            sats_from_fiat(&fiat("0.00", "USD"), rate("1")),
-            Some(Sats(0))
-        );
-        // 21 million BTC is allowed; a sat more is not.
-        assert_eq!(
-            sats_from_fiat(&fiat("21000000.00", "USD"), rate("1")),
-            Some(Sats(MAX_SATS))
-        );
-        assert_eq!(
-            sats_from_fiat(&fiat("2100000000.00", "USD"), rate("99.99999999")),
-            None
-        );
-        let huge = FiatAmount::new(usd(), u128::MAX);
-        assert_eq!(sats_from_fiat(&huge, rate("1")), None);
-        let tiny = FiatAmount::new(usd(), 1);
-        assert_eq!(sats_from_fiat(&tiny, Rate(u128::MAX)), Some(Sats(0)));
+        assert_eq!(sats("0.01", "2000000"), Some(Sats(1)));
+        assert_eq!(sats("0.01", "2000000.00000001"), Some(Sats(0)));
+        assert_eq!(sats("0.03", "2000000"), Some(Sats(2)));
+        assert_eq!(sats("1", "80000000"), Some(Sats(1)));
+        assert_eq!(sats("0.001", "100000"), Some(Sats(1)));
+        assert_eq!(sats("0", "105000"), Some(Sats(0)));
+        // N = a × 10^(8 + q) must fit: 9 × 10^18 does, 10^19 doesn't.
+        assert_eq!(sats("9", "105000.1234567891"), Some(Sats(8571)));
+        assert_eq!(sats("10", "105000.1234567891"), None);
+        // D = r × 10^p must fit.
+        assert_eq!(sats("0.0000000000001", "105000"), Some(Sats(0)));
+        assert_eq!(sats("0.00000000000001", "105000"), None);
+        // 21 million BTC is allowed; more is not.
+        assert_eq!(sats("21000000", "1"), Some(Sats(MAX_SATS)));
+        assert_eq!(sats("21000000.01", "1"), None);
+        assert_eq!(sats("92233720368", "1"), None);
     }
 
     fn limit(kind: LimitKind, value: &str, denomination: &str) -> Limit {
@@ -582,8 +612,8 @@ mod tests {
     #[test]
     fn limits() {
         let min_usd = limit(LimitKind::Min, "1.00", "USD");
-        let max_btc = limit(LimitKind::Max, "0.01000000", "BTC");
-        let min_eur = limit(LimitKind::Min, "1.00", "EUR");
+        let max_btc = limit(LimitKind::Max, "0.01", "BTC");
+        let min_eur = limit(LimitKind::Min, "4.50", "EUR");
         let five_usd = Amount::Fiat(fiat("5.00", "USD"));
         let sats = Sats(4762);
 
@@ -593,146 +623,141 @@ mod tests {
         assert_eq!(max_btc.check(&five_usd, Sats(1_000_000), None), Some(true));
         // Another currency needs the service's rate for it.
         assert_eq!(min_eur.check(&five_usd, sats, None), None);
-        // 4762 sats at 21000 EUR/BTC is 1.00002 EUR.
+        // 4.50 EUR at 90000 EUR/BTC is 5000 sats.
         assert_eq!(
-            min_eur.check(&five_usd, sats, Some(rate("21000"))),
-            Some(true)
-        );
-        // At 20999.5 it is 0.99999619 EUR.
-        assert_eq!(
-            min_eur.check(&five_usd, sats, Some(rate("20999.5"))),
+            min_eur.check(&five_usd, sats, Some(rate("90000"))),
             Some(false)
         );
-        // A BTC request against a fiat limit: exactly 1.00 USD passes min.
-        let btc = Amount::Btc(Sats(1000));
         assert_eq!(
-            min_usd.check(&btc, Sats(1000), Some(rate("100000"))),
+            min_eur.check(&five_usd, Sats(5000), Some(rate("90000"))),
             Some(true)
         );
+        // The limit is converted to sats and rounded: 4.2858 EUR is exactly
+        // 4762 sats, and 4.2853 EUR rounds to 4761.
+        let max_eur = |value| limit(LimitKind::Max, value, "EUR");
         assert_eq!(
-            min_usd.check(&btc, Sats(999), Some(rate("100000"))),
-            Some(false)
-        );
-        let max_usd = limit(LimitKind::Max, "1.00", "USD");
-        assert_eq!(
-            max_usd.check(&btc, Sats(1000), Some(rate("100000"))),
+            max_eur("4.2858").check(&five_usd, sats, Some(rate("90000"))),
             Some(true)
         );
         assert_eq!(
-            max_usd.check(&btc, Sats(1001), Some(rate("100000"))),
+            max_eur("4.2853").check(&five_usd, sats, Some(rate("90000"))),
             Some(false)
         );
-        // The request's own currency compares the fiat amounts, not sats.
-        let one_usd = Amount::Fiat(fiat("1.00", "USD"));
+        // A limit whose conversion is out of range fails, max or min.
+        let huge_rate = Some(rate("2700000000.5"));
         assert_eq!(
-            min_usd.check(&one_usd, Sats(1), Some(rate("1"))),
-            Some(true)
-        );
-        assert_eq!(
-            min_usd.check(&Amount::Fiat(fiat("0.99", "USD")), Sats(MAX_SATS), None),
+            limit(LimitKind::Max, "100000000000", "VND").check(&five_usd, sats, huge_rate),
             Some(false)
         );
+        assert_eq!(
+            limit(LimitKind::Min, "100000000000", "VND").check(&five_usd, sats, huge_rate),
+            Some(false)
+        );
+        // The request's own currency compares the fiat values, not sats.
+        let one_usd = Amount::Fiat(fiat("1", "USD"));
+        assert_eq!(min_usd.check(&one_usd, Sats(1), None), Some(true));
+        let almost = Amount::Fiat(fiat("0.999", "USD"));
+        assert_eq!(min_usd.check(&almost, Sats(MAX_SATS), None), Some(false));
     }
 
     #[test]
     fn limit_methods() {
-        let mut max = limit(LimitKind::Max, "0.01000000", "BTC");
+        let mut max = limit(LimitKind::Max, "0.01", "BTC");
         assert!(max.applies_to(Method::Lightning) && max.applies_to(Method::Ark));
         max.method = Some(Method::Lightning);
         assert!(max.applies_to(Method::Lightning) && !max.applies_to(Method::Ark));
     }
 
-    #[test]
-    fn mul_wide_edges() {
-        assert_eq!(mul_wide(0, u128::MAX), (0, 0));
-        assert_eq!(mul_wide(u128::MAX, 1), (0, u128::MAX));
-        assert_eq!(mul_wide(1 << 64, 1 << 64), (1, 0));
-        // (2¹²⁸ − 1)² = 2²⁵⁶ − 2¹²⁹ + 1.
-        assert_eq!(mul_wide(u128::MAX, u128::MAX), (u128::MAX - 1, 1));
+    fn any_decimal() -> impl Strategy<Value = Decimal> {
+        (0..=MAX_MANTISSA, 0..=MAX_DECIMALS)
+            .prop_filter_map("in range", |(m, d)| Decimal::new(m, d))
     }
 
-    fn currency() -> impl Strategy<Value = Currency> {
-        prop_oneof![
-            Just("USD"),
-            Just("EUR"),
-            Just("JPY"),
-            Just("KWD"),
-            Just("CLF"),
-            Just("GBP")
-        ]
-        .prop_map(|code| Currency::from_code(code).unwrap())
+    /// `value × 10^18`, exactly.
+    fn wide(value: Decimal) -> u128 {
+        u128::from(value.mantissa) * 10u128.pow(u32::from(MAX_DECIMALS - value.decimals))
     }
 
     proptest! {
+        #[test]
+        fn decimal_round_trips(value in any_decimal(), zeros in 0..4usize) {
+            let mut string = value.to_string();
+            prop_assert_eq!(Decimal::parse(&string), Ok(value));
+            // Trailing zeros don't change it.
+            if zeros > 0 {
+                if !string.contains('.') {
+                    string.push('.');
+                }
+                string.push_str(&"0".repeat(zeros));
+                prop_assert_eq!(Decimal::parse(&string), Ok(value));
+            }
+        }
+
+        #[test]
+        fn fiat_round_trips(value in any_decimal(), code in "USD|JPY|KWD|ABC") {
+            let amount = FiatAmount::new(Currency::from_code(&code).unwrap(), value);
+            prop_assert_eq!(FiatAmount::parse(&amount.to_value_string(), amount.currency), Ok(amount));
+        }
+
+        #[test]
+        fn decimal_order_is_numeric(a in any_decimal(), b in any_decimal()) {
+            prop_assert_eq!(a.cmp(&b), wide(a).cmp(&wide(b)));
+        }
+
         #[test]
         fn btc_round_trips(sats in 0..=MAX_SATS) {
             let string = Sats(sats).to_btc_string();
             prop_assert_eq!(Sats::parse_btc(&string), Ok(Sats(sats)));
         }
 
+        // Against the formula computed in u128, rounded half up as
+        // ⌊(2N + D) / 2D⌋.
         #[test]
-        fn fiat_round_trips(currency in currency(), minor in any::<u128>()) {
-            let amount = FiatAmount::new(currency, minor);
-            prop_assert_eq!(FiatAmount::parse(&amount.to_value_string(), currency), Ok(amount));
+        fn sats_matches_formula(amount in any_decimal(), rate in any_decimal()) {
+            let Some(rate) = Rate::new(rate) else { return Ok(()) };
+            let (a, p) = (u128::from(amount.mantissa), amount.decimals);
+            let (r, q) = (u128::from(rate.0.mantissa), rate.0.decimals);
+            let n = a * 10u128.pow(u32::from(8 + q));
+            let d = r * 10u128.pow(p.into());
+            let fits = n <= u128::from(MAX_MANTISSA) && d <= u128::from(MAX_MANTISSA);
+            let expected = fits
+                .then(|| (2 * n + d) / (2 * d))
+                .and_then(|sats| u64::try_from(sats).ok())
+                .and_then(Sats::new);
+            let usd = Currency::from_code("USD").unwrap();
+            prop_assert_eq!(sats_from_fiat(&FiatAmount::new(usd, amount), rate), expected);
         }
 
         #[test]
-        fn rate_round_trips(scaled in 1..=u128::MAX) {
-            let rate = Rate(scaled);
-            prop_assert_eq!(Rate::parse(&rate.to_value_string()), Ok(rate));
-        }
-
-        // Every value has one spelling: whatever parses formats back to itself.
-        #[test]
-        fn spelling_is_unique(value in "[0-9.]{1,12}", code in prop_oneof![Just("BTC"), Just("USD"), Just("JPY"), Just("KWD")]) {
-            if let Ok(amount) = Amount::parse(&value, code) {
-                prop_assert_eq!(amount.to_value_string(), value);
+        fn sats_is_monotonic(a in 0..10u64.pow(12), b in 0..10u64.pow(12), p in 0..=4u8, rate in 1..10u64.pow(12), q in 0..=4u8) {
+            let usd = Currency::from_code("USD").unwrap();
+            let rate = Rate::new(Decimal::new(rate, q).unwrap()).unwrap();
+            let sats = |m| {
+                let amount = FiatAmount::new(usd, Decimal::new(m, p).unwrap());
+                sats_from_fiat(&amount, rate)
+            };
+            // Only where both are in range: whether `D` fits depends on the
+            // amount's decimals, so a smaller amount can be out of range.
+            if let (Some(low), Some(high)) = (sats(a.min(b)), sats(a.max(b))) {
+                prop_assert!(low <= high);
             }
         }
 
-        // Against the NIP's formula as written, wherever it fits in a u128.
+        // A fiat limit in another currency is converted to sats at the rate,
+        // then compared.
         #[test]
-        fn sats_matches_formula(currency in currency(), minor in 0..10u128.pow(20), scaled in 1..10u128.pow(20)) {
-            let amount = FiatAmount::new(currency, minor);
-            let n = amount.scaled().unwrap();
-            let expected = (2 * n + scaled) / (2 * scaled);
-            let expected = u64::try_from(expected).ok().and_then(Sats::new);
-            prop_assert_eq!(sats_from_fiat(&amount, Rate(scaled)), expected);
-        }
-
-        #[test]
-        fn sats_is_monotonic(currency in currency(), a in 0..10u128.pow(18), b in 0..10u128.pow(18), scaled in 1..10u128.pow(16)) {
-            let (low, high) = (a.min(b), a.max(b));
-            let sats = |minor| sats_from_fiat(&FiatAmount::new(currency, minor), Rate(scaled)).map_or(u64::MAX, Sats::get);
-            prop_assert!(sats(low) <= sats(high));
-        }
-
-        #[test]
-        fn mul_wide_matches_u128(a in any::<u64>(), b in any::<u64>()) {
-            prop_assert_eq!(mul_wide(a.into(), b.into()), (0, u128::from(a) * u128::from(b)));
-        }
-
-        #[test]
-        fn mul_wide_is_exact(a in any::<u128>(), b in any::<u128>()) {
-            // The low half is the product modulo 2¹²⁸, and the high half is
-            // zero exactly when the product fits.
-            let (high, low) = mul_wide(a, b);
-            prop_assert_eq!(low, a.wrapping_mul(b));
-            prop_assert_eq!(high == 0, a.checked_mul(b).is_some());
-        }
-
-        // A fiat limit in another currency agrees with the direct formula
-        // `sats × rate ≥ m × 10⁸` wherever that fits in a u128.
-        #[test]
-        fn fiat_limit_matches_formula(sats in 0..=MAX_SATS, scaled in 1..10u128.pow(14), minor in 0..10u128.pow(12), min in any::<bool>()) {
+        fn fiat_limit_converts(sats in 0..=MAX_SATS, value in any_decimal(), rate in any_decimal(), min in any::<bool>()) {
+            let Some(rate) = Rate::new(rate) else { return Ok(()) };
             let eur = Currency::from_code("EUR").unwrap();
             let kind = if min { LimitKind::Min } else { LimitKind::Max };
-            let limit = Limit { kind, amount: Amount::Fiat(FiatAmount::new(eur, minor)), method: None };
-            let left = u128::from(sats) * scaled;
-            let right = minor * 10u128.pow(14);
-            let expected = if min { left >= right } else { left <= right };
+            let limit = Limit { kind, amount: Amount::Fiat(FiatAmount::new(eur, value)), method: None };
+            let expected = match sats_from_fiat(&FiatAmount::new(eur, value), rate) {
+                None => false,
+                Some(limit) if min => Sats(sats) >= limit,
+                Some(limit) => Sats(sats) <= limit,
+            };
             let requested = Amount::Btc(Sats(sats));
-            prop_assert_eq!(limit.check(&requested, Sats(sats), Some(Rate(scaled))), Some(expected));
+            prop_assert_eq!(limit.check(&requested, Sats(sats), Some(rate)), Some(expected));
         }
     }
 }

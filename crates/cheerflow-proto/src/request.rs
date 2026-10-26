@@ -97,8 +97,10 @@ impl Request {
     /// the rumor; any `id` field it carries is ignored.
     ///
     /// A service reads the [`ReplyTarget`] first. If that succeeds and this
-    /// fails, [`Error::UnknownCurrency`] means replying
-    /// `unsupported_currency`, and any other error means replying `invalid`.
+    /// fails, [`Error::AmountOutOfRange`] means replying
+    /// `amount_out_of_range`, and any other error means replying `invalid`.
+    /// Whether the currency is supported is the service's decision: it
+    /// replies `unsupported_currency` to one it has no rate for.
     pub fn from_rumor(rumor: &UnsignedEvent) -> Result<ReceivedRequest, Error> {
         let target = ReplyTarget::from_rumor(rumor)?;
         let tags = TagList::new(&rumor.tags);
@@ -211,7 +213,7 @@ mod tests {
             service: test_keys(2).public_key(),
             endpoint: Coordinate::new(kind::ENDPOINT, test_keys(1).public_key()),
             reply_key: test_keys(4).public_key(),
-            amount: Amount::Fiat(FiatAmount::new(usd, 500)),
+            amount: Amount::Fiat(FiatAmount::parse("5.00", usd).unwrap()),
             name: Some("SuchAndSuch".to_owned()),
             live_event: Some(
                 Coordinate::new(kind::LIVE_EVENT, test_keys(1).public_key()).identifier("live"),
@@ -279,10 +281,14 @@ mod tests {
 
         let mut tags = base_tags();
         tags[3] = vec!["amount".into(), "5.00".into(), "ABC".into()];
-        assert_eq!(with_tags(tags), Err(Error::UnknownCurrency));
+        assert!(with_tags(tags).is_ok());
 
         let mut tags = base_tags();
-        tags[3][1] = "5".to_owned();
+        tags[3] = vec!["amount".into(), "21000000.00000001".into(), "BTC".into()];
+        assert_eq!(with_tags(tags), Err(Error::AmountOutOfRange("amount")));
+
+        let mut tags = base_tags();
+        tags[3][1] = "5.".to_owned();
         assert_eq!(with_tags(tags), Err(Error::MalformedTag("amount")));
 
         // A second endpoint, or a second live event, is a duplicate; other
@@ -316,7 +322,7 @@ mod tests {
     #[test]
     fn reply_target_survives_other_errors() {
         let mut tags = base_tags();
-        tags[3][1] = "5".to_owned();
+        tags[3][1] = "5.".to_owned();
         let mut rumor = sample().to_rumor();
         rumor.tags = Tags::from_list(tags.into_iter().map(tag).collect());
         assert!(Request::from_rumor(&rumor).is_err());
