@@ -157,7 +157,7 @@
     },
     {
       "description": "a zero amount",
-      "error": "invalid",
+      "error": "amount_out_of_range:amount",
       "event": {
         "content": "Great stream!",
         "created_at": 1761068700,
@@ -184,7 +184,7 @@
           ]
         ]
       },
-      "outcome": "reply_invalid",
+      "outcome": "reply_amount_out_of_range",
       "type": "request_rumor"
     },
     {

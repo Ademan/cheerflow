@@ -18,8 +18,9 @@ pub enum Error {
     DuplicateTag(&'static str),
     /// A tag's values don't have the required form.
     MalformedTag(&'static str),
-    /// A tag's amount is well formed but out of range. On a request, a
-    /// service replies `amount_out_of_range`.
+    /// A tag's amount is well formed but out of range, or a request's
+    /// amount is zero. On a request, a service replies
+    /// `amount_out_of_range`.
     AmountOutOfRange(&'static str),
     /// Breaks some other rule, described.
     Invalid(&'static str),

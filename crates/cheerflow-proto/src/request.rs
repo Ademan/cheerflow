@@ -115,7 +115,7 @@ impl Request {
 
         let amount = tags.one("amount")?.amount(1)?;
         if amount.is_zero() {
-            return Err(Error::Invalid("the amount is zero"));
+            return Err(Error::AmountOutOfRange("amount"));
         }
         let name = tags.optional("name")?.map(|name| name.get(1)).transpose()?;
 
@@ -277,7 +277,7 @@ mod tests {
 
         let mut tags = base_tags();
         tags[3][1] = "0.00".to_owned();
-        assert_eq!(with_tags(tags), Err(Error::Invalid("the amount is zero")));
+        assert_eq!(with_tags(tags), Err(Error::AmountOutOfRange("amount")));
 
         let mut tags = base_tags();
         tags[3] = vec!["amount".into(), "5.00".into(), "ABC".into()];
