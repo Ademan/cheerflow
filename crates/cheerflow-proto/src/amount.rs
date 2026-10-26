@@ -14,6 +14,8 @@ use crate::method::Method;
 /// Satoshis per bitcoin.
 pub const SATS_PER_BTC: u64 = 100_000_000;
 /// The largest amount of bitcoin there can be: 21 million BTC, in sats.
+/// The same as rust-bitcoin's `Amount::MAX_MONEY`, written out because
+/// `Amount::to_sat` isn't a `const fn` in bitcoin 0.32.
 pub const MAX_SATS: u64 = 21_000_000 * SATS_PER_BTC;
 
 const BTC_DECIMALS: u8 = 8;
@@ -59,6 +61,11 @@ impl Sats {
         self.0
     }
 
+    /// `None` if `amount` is more than [`MAX_SATS`].
+    pub fn from_amount(amount: bitcoin::Amount) -> Option<Sats> {
+        Sats::new(amount.to_sat())
+    }
+
     /// Parses a `BTC` value, e.g. `"0.00021000"`.
     pub fn parse_btc(value: &str) -> Result<Sats, ParseError> {
         let sats = parse_fixed(value, BTC_DECIMALS, BTC_DECIMALS)
@@ -77,6 +84,12 @@ impl Sats {
 
     pub fn checked_add(self, other: Sats) -> Option<Sats> {
         self.0.checked_add(other.0).and_then(Sats::new)
+    }
+}
+
+impl From<Sats> for bitcoin::Amount {
+    fn from(sats: Sats) -> bitcoin::Amount {
+        bitcoin::Amount::from_sat(sats.0)
     }
 }
 
@@ -407,6 +420,21 @@ mod tests {
             Ok(Amount::Btc(Sats(21_000)))
         );
         assert_eq!(Sats::parse_btc("21000000.00000000"), Ok(Sats(MAX_SATS)));
+    }
+
+    #[test]
+    fn bitcoin_amounts() {
+        assert_eq!(MAX_SATS, bitcoin::Amount::MAX_MONEY.to_sat());
+        let max = Sats::from_amount(bitcoin::Amount::MAX_MONEY);
+        assert_eq!(max, Some(Sats(MAX_SATS)));
+        assert_eq!(
+            max.map(bitcoin::Amount::from),
+            Some(bitcoin::Amount::MAX_MONEY)
+        );
+        assert_eq!(
+            Sats::from_amount(bitcoin::Amount::from_sat(MAX_SATS + 1)),
+            None
+        );
     }
 
     #[test]
