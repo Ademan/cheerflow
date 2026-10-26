@@ -153,14 +153,19 @@ pub struct Opened {
 }
 
 /// Opens a wrap addressed to `recipient`. Checks the wrap's kind, signature
-/// and single `p` tag; the seal's kind, signature and empty tags; and that
-/// the rumor's `pubkey` is the seal's author. Doesn't check timestamps.
+/// and that one of its `p` tags is `recipient` (others, such as decoys, are
+/// ignored and needn't be valid keys); the seal's kind, signature and empty
+/// tags; and that the rumor's `pubkey` is the seal's author. Doesn't check
+/// timestamps.
 pub fn open(recipient: &Keys, wrap: &Event) -> Result<Opened, Error> {
     if wrap.kind != kind::WRAP {
         return Err(Error::WrongKind(wrap.kind.as_u16()));
     }
-    let p = TagList::new(&wrap.tags).one("p")?.public_key(1)?;
-    if p != recipient.public_key() {
+    let recipient_hex = recipient.public_key().to_hex();
+    let addressed = TagList::new(&wrap.tags)
+        .all("p")
+        .any(|p| p.get_optional(1) == Some(recipient_hex.as_str()));
+    if !addressed {
         return Err(Error::Invalid("the wrap isn't addressed to this key"));
     }
     wrap.verify().map_err(|_| Error::BadSignature)?;
@@ -356,10 +361,9 @@ mod tests {
             .event
             .tags
             .push(tag(["p", &author.public_key().to_hex()]));
-        assert_eq!(
-            open(&recipient, &unsigned.sign(&[5; 32])),
-            Err(Error::DuplicateTag("p"))
-        );
+        unsigned.event.tags.push(tag(["p", "decoy"]));
+        // Other `p` tags, even ones that aren't keys, are ignored.
+        assert!(open(&recipient, &unsigned.sign(&[5; 32])).is_ok());
     }
 
     /// Builds a wrap by hand around a seal of our choosing.

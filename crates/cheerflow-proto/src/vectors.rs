@@ -28,7 +28,7 @@ use crate::method::Method;
 use crate::receipt::{Payment, Receipt, ReceiptStatus, receipt_rumor};
 use crate::reply::tests::bolt11;
 use crate::reply::{ArkDestination, Bolt11, ErrorCode, ErrorReply, Invoice, Quote, Reply};
-use crate::request::Request;
+use crate::request::{ReplyTarget, Request};
 use crate::status::Status;
 use crate::tags::{format_coordinate, tag};
 use crate::test_keys;
@@ -544,7 +544,7 @@ fn endpoint(cast: &Cast) -> Endpoint {
                 method: Some(Method::Lightning),
             },
         ],
-        currency: Some(usd),
+        currency: Some(Denomination::Fiat(usd)),
         max_len_message: Some(255),
         max_len_name: Some(25),
         pow: Some(16),
@@ -577,12 +577,12 @@ fn invoice() -> Invoice {
             address: "ark1qexampleexampleexampleexample".to_owned(),
             label: Some("Example Ark server".to_owned()),
         }],
-        quote: Some(Quote {
+        quotes: vec![Quote {
             rate: Rate::parse("105000").unwrap(),
             currency: Currency::from_code("USD").unwrap(),
             timestamp: REQUEST_AT - 10,
             sources: "median:coinbase,kraken,bitstamp".to_owned(),
-        }),
+        }],
         expiration: REPLY_AT + 600,
     }
 }
@@ -637,7 +637,10 @@ fn events() {
     let crate::reply::ReplyBody::Invoice(sent) = &reply.body else {
         unreachable!()
     };
-    assert_eq!(sent.problems(REPLY_AT, &request.amount), []);
+    assert_eq!(
+        sent.problems(REPLY_AT, &request.amount, bitcoin::Network::Bitcoin),
+        []
+    );
 
     let error = Reply::error(
         &target,
@@ -770,7 +773,13 @@ fn invalid() {
     ];
     for (description, rumor) in request_cases {
         let error = Request::from_rumor(&rumor).unwrap_err();
-        cases.push(json!({ "description": description, "type": "request_rumor", "event": to_value(rumor.as_json()), "error": error_code(&error) }));
+        // What the service does: nothing if it can't address a reply.
+        let outcome = match (ReplyTarget::from_rumor(&rumor), &error) {
+            (Err(_), _) => "ignore",
+            (Ok(_), Error::AmountOutOfRange(_)) => "reply_amount_out_of_range",
+            (Ok(_), _) => "reply_invalid",
+        };
+        cases.push(json!({ "description": description, "type": "request_rumor", "event": to_value(rumor.as_json()), "outcome": outcome, "error": error_code(&error) }));
     }
 
     let request_id = request_rumor.id.unwrap().to_hex();
@@ -814,17 +823,23 @@ fn invalid() {
             reply_tags(&[&["amount", "0.00004762", "BTC"], &["ark", "ark1q"]]),
         ),
         (
-            "pow_required without pow",
-            reply_tags(&[&["error", "pow_required"]]),
+            "pow_required with a malformed pow",
+            reply_tags(&[&["error", "pow_required"], &["pow", "twenty"]]),
         ),
         (
-            "unsupported_currency without currency",
-            reply_tags(&[&["error", "unsupported_currency"]]),
+            "two quotes in one currency",
+            reply_tags(&[
+                &["amount", "0.00004762", "BTC"],
+                &["ark", "ark1q"],
+                &["quote", "105000", "USD", "1761068690", "x"],
+                &["quote", "106000", "USD", "1761068690", "x"],
+                &["expiration", "1761069302"],
+            ]),
         ),
     ];
     for (description, rumor) in reply_cases {
         let error = Reply::from_rumor(&rumor).unwrap_err();
-        cases.push(json!({ "description": description, "type": "reply_rumor", "event": to_value(rumor.as_json()), "error": error_code(&error) }));
+        cases.push(json!({ "description": description, "type": "reply_rumor", "outcome": "reject", "event": to_value(rumor.as_json()), "error": error_code(&error) }));
     }
 
     let endpoint_unsigned = endpoint(&cast).to_unsigned();
@@ -865,7 +880,7 @@ fn invalid() {
     ];
     for (description, event) in endpoint_cases {
         let error = Endpoint::from_event(&event).unwrap_err();
-        cases.push(json!({ "description": description, "type": "endpoint", "event": to_value(event.as_json()), "error": error_code(&error) }));
+        cases.push(json!({ "description": description, "type": "endpoint", "outcome": "reject", "event": to_value(event.as_json()), "error": error_code(&error) }));
     }
 
     let receipt_unsigned = Receipt::new(
@@ -930,7 +945,7 @@ fn invalid() {
     ];
     for (description, event) in receipt_cases {
         let error = Receipt::from_event(&event).unwrap_err();
-        cases.push(json!({ "description": description, "type": "receipt", "event": to_value(event.as_json()), "error": error_code(&error) }));
+        cases.push(json!({ "description": description, "type": "receipt", "outcome": "reject", "event": to_value(event.as_json()), "error": error_code(&error) }));
     }
 
     // Wraps built by hand around a seal of our choosing, to the service.
@@ -977,8 +992,7 @@ fn invalid() {
     forged.ensure_id();
     let mut wrong_id = request_rumor.clone();
     wrong_id.id = Some(EventId::from_byte_array([0; 32]));
-    let mut two_p = p_service();
-    two_p.push(tag(["p", payer.as_str()]));
+    let not_addressed = vec![tag(["p", payer.as_str()])];
     let wrap_cases = [
         (
             "the rumor's pubkey isn't the seal's author",
@@ -989,13 +1003,13 @@ fn invalid() {
             wrap_seal(&seal_of(&request_rumor, p_service()), p_service()),
         ),
         (
-            "two p tags on the wrap",
-            wrap_seal(&seal_of(&request_rumor, vec![]), two_p),
+            "no p tag names the recipient",
+            wrap_seal(&seal_of(&request_rumor, vec![]), not_addressed),
         ),
     ];
     for (description, event) in wrap_cases {
         let error = open(&cast.service, &event).unwrap_err();
-        cases.push(json!({ "description": description, "type": "wrap", "recipient": "service", "event": to_value(event.as_json()), "error": error_code(&error) }));
+        cases.push(json!({ "description": description, "type": "wrap", "recipient": "service", "outcome": "reject", "event": to_value(event.as_json()), "error": error_code(&error) }));
     }
     // Not an error: a rumor with a wrong id field is opened, and its id
     // computed.
@@ -1008,7 +1022,7 @@ fn invalid() {
     check(
         "invalid.json",
         &json!({
-            "description": "Events and rumors that must be rejected, with the reason this implementation gives. Keys are those in events.json; a wrap's recipient names the key that opens it. error is wrong_kind, bad_signature, decryption, invalid, or missing_tag:, duplicate_tag:, malformed_tag: or amount_out_of_range: followed by the tag name.",
+            "description": "Events and rumors that must be rejected. outcome is what every implementation does: reject; or, for a request, what the service does: ignore (no reply is possible), reply_invalid or reply_amount_out_of_range. error is the reason this implementation gives. Keys are those in events.json; a wrap's recipient names the key that opens it. error is wrong_kind, bad_signature, decryption, invalid, or missing_tag:, duplicate_tag:, malformed_tag: or amount_out_of_range: followed by the tag name.",
             "cases": cases,
             "wrong_rumor_id": {
                 "description": "Valid: the rumor inside carries a wrong id, which the recipient ignores, computing the request id instead.",

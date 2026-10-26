@@ -38,7 +38,8 @@ pub struct Invoice {
     pub amount: Sats,
     pub bolt11: Option<Bolt11>,
     pub ark: Vec<ArkDestination>,
-    pub quote: Option<Quote>,
+    /// At most one per currency.
+    pub quotes: Vec<Quote>,
     pub expiration: Timestamp,
 }
 
@@ -107,8 +108,9 @@ pub struct ErrorReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ErrorCode {
     Busy,
-    /// With the difficulty required, in bits.
-    PowRequired(u8),
+    /// With the difficulty required, in bits, or `None` if the reply didn't
+    /// say (it MUST): the client chooses a difficulty to retry with.
+    PowRequired(Option<u8>),
     AmountOutOfRange,
     /// With the accepted denominations this crate knows.
     UnsupportedCurrency(Vec<Denomination>),
@@ -146,10 +148,12 @@ pub enum Problem {
     /// The destinations are for different networks, as far as their formats
     /// show.
     NetworkMismatch,
-    /// Some destination is for a test network.
-    NotMainnet,
-    /// `expiration − created_at` is outside 5 to 60 minutes.
-    ValidityPeriod,
+    /// Some destination isn't for the network the client expects, as far as
+    /// its format shows.
+    UnexpectedNetwork,
+    /// `expiration − created_at` is under 5 minutes: too short to pay
+    /// comfortably.
+    ShortValidity,
 }
 
 impl Reply {
@@ -250,13 +254,20 @@ fn parse_invoice(tags: TagList<'_>) -> Result<Invoice, Error> {
         return Err(Error::Invalid("no payment destination"));
     }
 
-    let quote = tags.optional("quote")?.map(parse_quote).transpose()?;
+    let mut quotes: Vec<Quote> = Vec::new();
+    for values in tags.all("quote") {
+        let quote = parse_quote(values)?;
+        if quotes.iter().any(|q| q.currency == quote.currency) {
+            return Err(Error::DuplicateTag("quote"));
+        }
+        quotes.push(quote);
+    }
     let expiration = tags.one("expiration")?.timestamp(1)?;
     Ok(Invoice {
         amount,
         bolt11,
         ark,
-        quote,
+        quotes,
         expiration,
     })
 }
@@ -278,7 +289,9 @@ fn parse_quote(values: Values<'_>) -> Result<Quote, Error> {
 fn parse_error(tags: TagList<'_>, error: Values<'_>, content: &str) -> Result<ErrorReply, Error> {
     let code = match error.get(1)? {
         "busy" => ErrorCode::Busy,
-        "pow_required" => ErrorCode::PowRequired(tags.one("pow")?.uint(1)?),
+        "pow_required" => {
+            ErrorCode::PowRequired(tags.optional("pow")?.map(|pow| pow.uint(1)).transpose()?)
+        }
         "amount_out_of_range" => ErrorCode::AmountOutOfRange,
         "unsupported_currency" => {
             let mut accepted = Vec::new();
@@ -286,9 +299,6 @@ fn parse_error(tags: TagList<'_>, error: Values<'_>, content: &str) -> Result<Er
                 let denomination =
                     Denomination::parse(values.get(1)?).map_err(|_| values.malformed())?;
                 accepted.push(denomination);
-            }
-            if tags.all("currency").next().is_none() {
-                return Err(Error::MissingTag("currency"));
             }
             ErrorCode::UnsupportedCurrency(accepted)
         }
@@ -317,7 +327,7 @@ fn invoice_tags(invoice: &Invoice, tags: &mut Vec<Tag>) {
             None => tags.push(tag(["ark", destination.address.as_str()])),
         }
     }
-    if let Some(quote) = &invoice.quote {
+    for quote in &invoice.quotes {
         tags.push(tag([
             "quote",
             &quote.rate.to_value_string(),
@@ -335,7 +345,7 @@ fn invoice_tags(invoice: &Invoice, tags: &mut Vec<Tag>) {
 fn error_tags(error: &ErrorReply, tags: &mut Vec<Tag>) {
     tags.push(tag(["error", error.code.name()]));
     match &error.code {
-        ErrorCode::PowRequired(bits) => tags.push(tag(["pow", &bits.to_string()])),
+        ErrorCode::PowRequired(Some(bits)) => tags.push(tag(["pow", &bits.to_string()])),
         ErrorCode::UnsupportedCurrency(accepted) => {
             tags.extend(accepted.iter().map(|d| tag(["currency", d.code()])));
         }
@@ -348,8 +358,15 @@ fn error_tags(error: &ErrorReply, tags: &mut Vec<Tag>) {
 
 impl Invoice {
     /// The NIP's suggested client checks, for an invoice created at
-    /// `created_at` in reply to a request for `requested`.
-    pub fn problems(&self, created_at: Timestamp, requested: &Amount) -> Vec<Problem> {
+    /// `created_at` in reply to a request for `requested`. `expected` is the
+    /// network the client expects: mainnet unless it is configured for
+    /// testing.
+    pub fn problems(
+        &self,
+        created_at: Timestamp,
+        requested: &Amount,
+        expected: bitcoin::Network,
+    ) -> Vec<Problem> {
         let mut problems = Vec::new();
         if let Some(bolt11) = &self.bolt11 {
             let msat = self.amount.get().checked_mul(1000);
@@ -360,27 +377,51 @@ impl Invoice {
         match requested {
             Amount::Btc(sats) if *sats != self.amount => problems.push(Problem::NotRequestedAmount),
             Amount::Btc(_) => {}
-            Amount::Fiat(fiat) => match &self.quote {
-                Some(quote) if quote.currency == fiat.currency() => {
+            Amount::Fiat(fiat) => match self.quote(fiat.currency()) {
+                Some(quote) => {
                     if sats_from_fiat(fiat, quote.rate) != Some(self.amount) {
                         problems.push(Problem::SatsMismatch);
                     }
                 }
-                _ => problems.push(Problem::MissingQuote),
+                None => problems.push(Problem::MissingQuote),
             },
         }
         let mainnet = self.destination_networks();
         if mainnet.contains(&true) && mainnet.contains(&false) {
             problems.push(Problem::NetworkMismatch);
         }
-        if mainnet.contains(&false) {
-            problems.push(Problem::NotMainnet);
+        if !self.on_network(expected) {
+            problems.push(Problem::UnexpectedNetwork);
         }
         let validity = self.expiration.as_secs().checked_sub(created_at.as_secs());
-        if !validity.is_some_and(|seconds| (5 * 60..=60 * 60).contains(&seconds)) {
-            problems.push(Problem::ValidityPeriod);
+        if !validity.is_some_and(|seconds| seconds >= 5 * 60) {
+            problems.push(Problem::ShortValidity);
         }
         problems
+    }
+
+    /// The quote in `currency`, if there is one.
+    pub fn quote(&self, currency: Currency) -> Option<&Quote> {
+        self.quotes.iter().find(|quote| quote.currency == currency)
+    }
+
+    /// Whether every destination is for `network`, as far as its format
+    /// shows. BOLT11 uses the same prefix for testnet and testnet4, and Ark
+    /// addresses tell only mainnet (`ark1`) from a test network (`tark1`).
+    fn on_network(&self, network: bitcoin::Network) -> bool {
+        use bitcoin::Network as N;
+        use lightning_invoice::Currency as C;
+        let bolt11_ok = self.bolt11.iter().all(|bolt11| {
+            matches!(
+                (network, bolt11.invoice.currency()),
+                (N::Bitcoin, C::Bitcoin)
+                    | (N::Testnet | N::Testnet4, C::BitcoinTestnet)
+                    | (N::Signet, C::Signet)
+                    | (N::Regtest, C::Regtest | C::Simnet)
+            )
+        });
+        let mainnet = network == N::Bitcoin;
+        bolt11_ok && self.ark_mainnet().all(|is_mainnet| is_mainnet == mainnet)
     }
 
     /// For each destination whose format shows it, whether it is for mainnet.
@@ -390,7 +431,12 @@ impl Invoice {
             .bolt11
             .iter()
             .map(|bolt11| bolt11.invoice.currency() == lightning_invoice::Currency::Bitcoin);
-        let ark = self.ark.iter().filter_map(|destination| {
+        bolt11.chain(self.ark_mainnet()).collect()
+    }
+
+    /// For each Ark address with a known prefix, whether it is for mainnet.
+    fn ark_mainnet(&self) -> impl Iterator<Item = bool> + '_ {
+        self.ark.iter().filter_map(|destination| {
             let address = destination.address.to_ascii_lowercase();
             if address.starts_with("ark1") {
                 Some(true)
@@ -399,8 +445,7 @@ impl Invoice {
             } else {
                 None
             }
-        });
-        bolt11.chain(ark).collect()
+        })
     }
 }
 
@@ -455,12 +500,12 @@ pub(crate) mod tests {
                 address: "ark1qexample".to_owned(),
                 label: Some("Second".to_owned()),
             }],
-            quote: Some(Quote {
+            quotes: vec![Quote {
                 rate: Rate::parse("105000").unwrap(),
                 currency: Currency::from_code("USD").unwrap(),
                 timestamp: Timestamp::from_secs(1_761_068_690),
                 sources: "median:coinbase,kraken,bitstamp".to_owned(),
-            }),
+            }],
             expiration: Timestamp::from_secs(1_761_069_302),
         }
     }
@@ -495,7 +540,7 @@ pub(crate) mod tests {
                 CREATED,
                 Invoice {
                     bolt11: None,
-                    quote: None,
+                    quotes: Vec::new(),
                     ..sample_invoice()
                 },
             ),
@@ -515,7 +560,7 @@ pub(crate) mod tests {
                 &target(),
                 CREATED,
                 ErrorReply {
-                    code: ErrorCode::PowRequired(20),
+                    code: ErrorCode::PowRequired(Some(20)),
                     retry_after: Some(30),
                     message: String::new(),
                 },
@@ -618,7 +663,21 @@ pub(crate) mod tests {
             panic!("not an invoice");
         };
         // A currency outside ISO 4217 is still a currency.
-        assert_eq!(invoice.quote.unwrap().currency.code(), "ABC");
+        assert_eq!(invoice.quotes[0].currency.code(), "ABC");
+        // Several quotes, at most one per currency.
+        let mut tags = ok.clone();
+        tags.push(strings(&["quote", "105000", "USD", "1761068690", "x"]));
+        tags.push(strings(&["quote", "90000", "EUR", "1761068690", "x"]));
+        let ReplyBody::Invoice(invoice) = parse_with(tags.clone(), "").unwrap().body else {
+            panic!("not an invoice");
+        };
+        let eur = Currency::from_code("EUR").unwrap();
+        assert_eq!(
+            invoice.quote(eur).unwrap().rate,
+            Rate::parse("90000").unwrap()
+        );
+        tags.push(strings(&["quote", "106000", "USD", "1761068690", "x"]));
+        assert_eq!(parse_with(tags, ""), Err(Error::DuplicateTag("quote")));
     }
 
     #[test]
@@ -632,19 +691,21 @@ pub(crate) mod tests {
             })
         };
         assert_eq!(error(&[&["error", "busy"]]).unwrap().message, "message");
+        // Without `pow` the client chooses a difficulty.
         assert_eq!(
-            error(&[&["error", "pow_required"]]),
-            Err(Error::MissingTag("pow"))
+            error(&[&["error", "pow_required"]]).unwrap().code,
+            ErrorCode::PowRequired(None)
         );
         assert_eq!(
             error(&[&["error", "pow_required"], &["pow", "20"]])
                 .unwrap()
                 .code,
-            ErrorCode::PowRequired(20)
+            ErrorCode::PowRequired(Some(20))
         );
+        // The accepted denominations are a SHOULD.
         assert_eq!(
-            error(&[&["error", "unsupported_currency"]]),
-            Err(Error::MissingTag("currency"))
+            error(&[&["error", "unsupported_currency"]]).unwrap().code,
+            ErrorCode::UnsupportedCurrency(Vec::new())
         );
         assert_eq!(
             error(&[
@@ -694,19 +755,21 @@ pub(crate) mod tests {
         );
     }
 
+    const MAINNET: bitcoin::Network = bitcoin::Network::Bitcoin;
+
     #[test]
     fn problems() {
         let usd = Currency::from_code("USD").unwrap();
         let five_usd = Amount::Fiat(FiatAmount::parse("5.00", usd).unwrap());
         let invoice = sample_invoice();
-        assert_eq!(invoice.problems(CREATED, &five_usd), []);
+        assert_eq!(invoice.problems(CREATED, &five_usd, MAINNET), []);
 
         let wrong_bolt11 = Invoice {
             bolt11: Some(Bolt11::parse(&bolt11(Network::Bitcoin, Some(4761), 1)).unwrap()),
             ..sample_invoice()
         };
         assert_eq!(
-            wrong_bolt11.problems(CREATED, &five_usd),
+            wrong_bolt11.problems(CREATED, &five_usd, MAINNET),
             [Problem::Bolt11Amount]
         );
         let no_amount = Invoice {
@@ -714,7 +777,7 @@ pub(crate) mod tests {
             ..sample_invoice()
         };
         assert_eq!(
-            no_amount.problems(CREATED, &five_usd),
+            no_amount.problems(CREATED, &five_usd, MAINNET),
             [Problem::Bolt11Amount]
         );
 
@@ -724,25 +787,28 @@ pub(crate) mod tests {
             ..sample_invoice()
         };
         assert_eq!(
-            off_by_one.problems(CREATED, &five_usd),
+            off_by_one.problems(CREATED, &five_usd, MAINNET),
             [Problem::SatsMismatch]
         );
         let no_quote = Invoice {
-            quote: None,
+            quotes: Vec::new(),
             ..sample_invoice()
         };
         assert_eq!(
-            no_quote.problems(CREATED, &five_usd),
+            no_quote.problems(CREATED, &five_usd, MAINNET),
             [Problem::MissingQuote]
         );
         let eur =
             Amount::Fiat(FiatAmount::parse("5.00", Currency::from_code("EUR").unwrap()).unwrap());
-        assert_eq!(invoice.problems(CREATED, &eur), [Problem::MissingQuote]);
+        assert_eq!(
+            invoice.problems(CREATED, &eur, MAINNET),
+            [Problem::MissingQuote]
+        );
 
         let btc = |sats| Amount::Btc(Sats::new(sats).unwrap());
-        assert_eq!(invoice.problems(CREATED, &btc(4762)), []);
+        assert_eq!(invoice.problems(CREATED, &btc(4762), MAINNET), []);
         assert_eq!(
-            invoice.problems(CREATED, &btc(4000)),
+            invoice.problems(CREATED, &btc(4000), MAINNET),
             [Problem::NotRequestedAmount]
         );
 
@@ -751,8 +817,8 @@ pub(crate) mod tests {
             ..sample_invoice()
         };
         assert_eq!(
-            signet.problems(CREATED, &five_usd),
-            [Problem::NetworkMismatch, Problem::NotMainnet]
+            signet.problems(CREATED, &five_usd, MAINNET),
+            [Problem::NetworkMismatch, Problem::UnexpectedNetwork]
         );
         let test_ark = Invoice {
             bolt11: Some(Bolt11::parse(&bolt11(Network::Signet, Some(4762), 1)).unwrap()),
@@ -762,25 +828,45 @@ pub(crate) mod tests {
             }],
             ..sample_invoice()
         };
-        assert_eq!(test_ark.problems(CREATED, &five_usd), [Problem::NotMainnet]);
+        assert_eq!(
+            test_ark.problems(CREATED, &five_usd, MAINNET),
+            [Problem::UnexpectedNetwork]
+        );
+        // A client configured for signet expects signet destinations.
+        assert_eq!(
+            test_ark.problems(CREATED, &five_usd, bitcoin::Network::Signet),
+            []
+        );
+        assert_eq!(
+            test_ark.problems(CREATED, &five_usd, bitcoin::Network::Testnet),
+            [Problem::UnexpectedNetwork]
+        );
+        assert_eq!(
+            invoice.problems(CREATED, &five_usd, bitcoin::Network::Signet),
+            [Problem::UnexpectedNetwork]
+        );
 
         let short = Invoice {
             expiration: CREATED + 299,
             ..sample_invoice()
         };
         assert_eq!(
-            short.problems(CREATED, &five_usd),
-            [Problem::ValidityPeriod]
+            short.problems(CREATED, &five_usd, MAINNET),
+            [Problem::ShortValidity]
         );
+        // A long validity period is the service's choice, not a problem.
         let long = Invoice {
-            expiration: CREATED + 3601,
+            expiration: CREATED + 24 * 3600,
             ..sample_invoice()
         };
-        assert_eq!(long.problems(CREATED, &five_usd), [Problem::ValidityPeriod]);
+        assert_eq!(long.problems(CREATED, &five_usd, MAINNET), []);
         let past = Invoice {
             expiration: CREATED - 1,
             ..sample_invoice()
         };
-        assert_eq!(past.problems(CREATED, &five_usd), [Problem::ValidityPeriod]);
+        assert_eq!(
+            past.problems(CREATED, &five_usd, MAINNET),
+            [Problem::ShortValidity]
+        );
     }
 }

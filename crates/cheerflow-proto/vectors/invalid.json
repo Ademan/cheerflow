@@ -29,6 +29,7 @@
           ]
         ]
       },
+      "outcome": "ignore",
       "type": "request_rumor"
     },
     {
@@ -55,6 +56,7 @@
           ]
         ]
       },
+      "outcome": "reply_invalid",
       "type": "request_rumor"
     },
     {
@@ -86,6 +88,7 @@
           ]
         ]
       },
+      "outcome": "reply_invalid",
       "type": "request_rumor"
     },
     {
@@ -117,6 +120,7 @@
           ]
         ]
       },
+      "outcome": "reply_amount_out_of_range",
       "type": "request_rumor"
     },
     {
@@ -148,6 +152,7 @@
           ]
         ]
       },
+      "outcome": "reply_invalid",
       "type": "request_rumor"
     },
     {
@@ -179,6 +184,7 @@
           ]
         ]
       },
+      "outcome": "reply_invalid",
       "type": "request_rumor"
     },
     {
@@ -214,6 +220,7 @@
           ]
         ]
       },
+      "outcome": "reply_invalid",
       "type": "request_rumor"
     },
     {
@@ -253,6 +260,7 @@
           ]
         ]
       },
+      "outcome": "reply_invalid",
       "type": "request_rumor"
     },
     {
@@ -284,6 +292,7 @@
           ]
         ]
       },
+      "outcome": "reject",
       "type": "reply_rumor"
     },
     {
@@ -319,6 +328,7 @@
           ]
         ]
       },
+      "outcome": "reject",
       "type": "reply_rumor"
     },
     {
@@ -354,6 +364,7 @@
           ]
         ]
       },
+      "outcome": "reject",
       "type": "reply_rumor"
     },
     {
@@ -385,15 +396,16 @@
           ]
         ]
       },
+      "outcome": "reject",
       "type": "reply_rumor"
     },
     {
-      "description": "pow_required without pow",
-      "error": "missing_tag:pow",
+      "description": "pow_required with a malformed pow",
+      "error": "malformed_tag:pow",
       "event": {
         "content": "",
         "created_at": 1761068702,
-        "id": "71f01219b48db10b4332b03fbe5788ded51973c41162cc06461fa492b82f33d7",
+        "id": "b2939589e4a897ddc4e5f83b03fe0e6fb445c04657bd36aa3611485a1cad676f",
         "kind": 2843,
         "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
         "tags": [
@@ -408,18 +420,23 @@
           [
             "error",
             "pow_required"
+          ],
+          [
+            "pow",
+            "twenty"
           ]
         ]
       },
+      "outcome": "reject",
       "type": "reply_rumor"
     },
     {
-      "description": "unsupported_currency without currency",
-      "error": "missing_tag:currency",
+      "description": "two quotes in one currency",
+      "error": "duplicate_tag:quote",
       "event": {
         "content": "",
         "created_at": 1761068702,
-        "id": "30bc8eef8359813dde1c58f974c584878f7288a9d148e0201f892b29814f2ada",
+        "id": "788a285324da707e350261e203688c62bf4944e6626341f7ae5adec4f759c647",
         "kind": 2843,
         "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
         "tags": [
@@ -432,11 +449,35 @@
             "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
           ],
           [
-            "error",
-            "unsupported_currency"
+            "amount",
+            "0.00004762",
+            "BTC"
+          ],
+          [
+            "ark",
+            "ark1q"
+          ],
+          [
+            "quote",
+            "105000",
+            "USD",
+            "1761068690",
+            "x"
+          ],
+          [
+            "quote",
+            "106000",
+            "USD",
+            "1761068690",
+            "x"
+          ],
+          [
+            "expiration",
+            "1761069302"
           ]
         ]
       },
+      "outcome": "reject",
       "type": "reply_rumor"
     },
     {
@@ -468,6 +509,7 @@
           ]
         ]
       },
+      "outcome": "reject",
       "type": "endpoint"
     },
     {
@@ -511,6 +553,7 @@
           ]
         ]
       },
+      "outcome": "reject",
       "type": "endpoint"
     },
     {
@@ -540,6 +583,7 @@
           ]
         ]
       },
+      "outcome": "reject",
       "type": "endpoint"
     },
     {
@@ -573,6 +617,7 @@
           ]
         ]
       },
+      "outcome": "reject",
       "type": "endpoint"
     },
     {
@@ -612,6 +657,7 @@
           ]
         ]
       },
+      "outcome": "reject",
       "type": "receipt"
     },
     {
@@ -658,6 +704,7 @@
           ]
         ]
       },
+      "outcome": "reject",
       "type": "receipt"
     },
     {
@@ -701,6 +748,7 @@
           ]
         ]
       },
+      "outcome": "reject",
       "type": "receipt"
     },
     {
@@ -740,6 +788,7 @@
           ]
         ]
       },
+      "outcome": "reject",
       "type": "receipt"
     },
     {
@@ -759,6 +808,7 @@
           ]
         ]
       },
+      "outcome": "reject",
       "recipient": "service",
       "type": "wrap"
     },
@@ -779,35 +829,33 @@
           ]
         ]
       },
+      "outcome": "reject",
       "recipient": "service",
       "type": "wrap"
     },
     {
-      "description": "two p tags on the wrap",
-      "error": "duplicate_tag:p",
+      "description": "no p tag names the recipient",
+      "error": "invalid",
       "event": {
         "content": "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",
         "created_at": 1761068700,
-        "id": "8b3b172d3e98ddbe1bc4f0e05727c91907208436c2da815619dd856f6b9d270e",
+        "id": "04cd7d3dd4005b8d40b10ad863c3faa32ca0554c4dc221fe64dda8a0ef5aaa6f",
         "kind": 21059,
         "pubkey": "35f737927627c4af1e9a39ae02b086c6b31426d0d64f01e5ce3ee8a445bbd667",
-        "sig": "91d4a4863c0913f0f91f24687586685f20cf953f8a851a619c688f6770d21281de729ba75cf247eb70eeb98cddf5848e59191c5e98e68d000bd7fcae0629c11b",
+        "sig": "c095e3e688e40e595e4476ed5b3310d19c2ebfd9b77e6635924a3770452364f3bcf1335a897f5e85bebbf0134c3d763fa1fac546ab638f8a95476672e5a59583",
         "tags": [
-          [
-            "p",
-            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
-          ],
           [
             "p",
             "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
           ]
         ]
       },
+      "outcome": "reject",
       "recipient": "service",
       "type": "wrap"
     }
   ],
-  "description": "Events and rumors that must be rejected, with the reason this implementation gives. Keys are those in events.json; a wrap's recipient names the key that opens it. error is wrong_kind, bad_signature, decryption, invalid, or missing_tag:, duplicate_tag:, malformed_tag: or amount_out_of_range: followed by the tag name.",
+  "description": "Events and rumors that must be rejected. outcome is what every implementation does: reject; or, for a request, what the service does: ignore (no reply is possible), reply_invalid or reply_amount_out_of_range. error is the reason this implementation gives. Keys are those in events.json; a wrap's recipient names the key that opens it. error is wrong_kind, bad_signature, decryption, invalid, or missing_tag:, duplicate_tag:, malformed_tag: or amount_out_of_range: followed by the tag name.",
   "wrong_rumor_id": {
     "description": "Valid: the rumor inside carries a wrong id, which the recipient ignores, computing the request id instead.",
     "request_id": "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086",

@@ -27,8 +27,9 @@ pub struct Endpoint {
     pub methods: Vec<Method>,
     /// Limits in known denominations, for no method or a known one.
     pub limits: Vec<Limit>,
-    /// The preferred fiat currency, if one is given and known.
-    pub currency: Option<Currency>,
+    /// The preferred denomination for quotes and display, if one is given:
+    /// a fiat currency, or `BTC` to show amounts in bitcoin.
+    pub currency: Option<Denomination>,
     pub max_len_message: Option<u32>,
     pub max_len_name: Option<u32>,
     /// The proof of work, in bits, that may get a request prioritised.
@@ -49,7 +50,12 @@ impl Endpoint {
         event.verify().map_err(|_| Error::BadSignature)?;
         let tags = TagList::new(&event.tags);
 
-        let identifier = tags.one("d")?.get(1)?.to_owned();
+        let d = tags.one("d")?;
+        let identifier = d.get(1)?.to_owned();
+        // So that every library's coordinate parser reads it correctly.
+        if identifier.contains(':') {
+            return Err(d.malformed());
+        }
         let service_tags = tags
             .all("p")
             .filter(|p| p.get_optional(3) == Some("service"));
@@ -114,8 +120,8 @@ impl Endpoint {
         let currency = match tags.optional("currency")? {
             None => None,
             Some(values) => match Denomination::parse(values.get(1)?) {
-                Ok(Denomination::Fiat(currency)) => Some(currency),
-                Ok(Denomination::Btc) | Err(_) => return Err(values.malformed()),
+                Ok(denomination) => Some(denomination),
+                Err(_) => return Err(values.malformed()),
             },
         };
 
@@ -279,7 +285,7 @@ mod tests {
                     method: Some(Method::Lightning),
                 },
             ],
-            currency: Some(usd),
+            currency: Some(Denomination::Fiat(usd)),
             max_len_message: Some(255),
             max_len_name: Some(25),
             pow: Some(16),
@@ -359,6 +365,10 @@ mod tests {
         let mut tags = base_tags(&service_hex);
         tags.push(vec!["d", "other"]);
         assert_eq!(parse(tags), Err(Error::DuplicateTag("d")));
+
+        let mut tags = base_tags(&service_hex);
+        tags[0] = vec!["d", "a:b"];
+        assert_eq!(parse(tags), Err(Error::MalformedTag("d")));
 
         let mut tags = base_tags(&service_hex);
         tags.push(vec!["p", &other_hex, "", "service"]);
@@ -445,7 +455,7 @@ mod tests {
         // or not.
         let parsed = parse(vec![vec!["min", "1.00", "ABC"], vec!["currency", "ABC"]]).unwrap();
         assert_eq!(parsed.limits.len(), 1);
-        assert_eq!(parsed.currency, Currency::from_code("ABC"));
+        assert_eq!(parsed.currency, Denomination::parse("ABC").ok());
         assert_eq!(
             parse(vec![vec!["min", "1.00"]]),
             Err(Error::MalformedTag("min"))
@@ -454,10 +464,9 @@ mod tests {
             parse(vec![vec!["method", "lightning"]]),
             Err(Error::Invalid("a method is listed twice"))
         );
-        assert_eq!(
-            parse(vec![vec!["currency", "BTC"]]),
-            Err(Error::MalformedTag("currency"))
-        );
+        // `BTC` asks clients to show amounts in bitcoin.
+        let parsed = parse(vec![vec!["currency", "BTC"]]).unwrap();
+        assert_eq!(parsed.currency, Some(Denomination::Btc));
         assert_eq!(
             parse(vec![vec!["currency", "usd"]]),
             Err(Error::MalformedTag("currency"))
