@@ -101,14 +101,6 @@ impl Endpoint {
                         None => continue,
                     },
                 };
-                let duplicate = limits.iter().any(|limit| {
-                    limit.kind == kind
-                        && limit.method == method
-                        && limit.amount.denomination() == amount.denomination()
-                });
-                if duplicate {
-                    return Err(Error::DuplicateTag(name));
-                }
                 limits.push(Limit {
                     kind,
                     amount,
@@ -425,7 +417,6 @@ mod tests {
             Endpoint::from_event(&with_tags(&identity, &endpoint, tags))
         };
 
-        // One min and one max per denomination and method.
         assert!(
             parse(vec![
                 vec!["min", "1.00", "USD"],
@@ -436,17 +427,24 @@ mod tests {
             ])
             .is_ok()
         );
-        assert_eq!(
-            parse(vec![vec!["min", "1.00", "USD"], vec!["min", "2.00", "USD"]]),
-            Err(Error::DuplicateTag("min"))
-        );
-        assert_eq!(
-            parse(vec![
-                vec!["min", "1.00", "USD", "ark"],
-                vec!["min", "2.00", "USD", "ark"]
-            ]),
-            Err(Error::DuplicateTag("min"))
-        );
+        // Repeated limits are all kept, and each one applies.
+        let parsed = parse(vec![
+            vec!["min", "1.00", "USD"],
+            vec!["min", "2.00", "USD"],
+            vec!["max", "0.00100000", "BTC"],
+            vec!["max", "0.00002000", "BTC"],
+        ])
+        .unwrap();
+        assert_eq!(parsed.limits.len(), 4);
+        let usd = Currency::from_code("USD").unwrap();
+        let requested = |value| Amount::Fiat(FiatAmount::parse(value, usd).unwrap());
+        let sats = |n| Sats::new(n).unwrap();
+        let passes = |value, n| {
+            parsed.passes_limits(Method::Lightning, &requested(value), sats(n), |_| None)
+        };
+        assert_eq!(passes("1.50", 1500), Some(false));
+        assert_eq!(passes("2.00", 2000), Some(true));
+        assert_eq!(passes("2.50", 2001), Some(false));
         assert_eq!(
             parse(vec![vec!["min", "1.", "USD"]]),
             Err(Error::MalformedTag("min"))

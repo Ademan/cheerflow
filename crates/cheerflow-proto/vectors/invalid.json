@@ -513,50 +513,6 @@
       "type": "endpoint"
     },
     {
-      "description": "two min tags for one denomination and method",
-      "error": "duplicate_tag:min",
-      "event": {
-        "content": "Cheers show up on stream!",
-        "created_at": 1761000000,
-        "id": "7d7911eef577d82f4998b6768d3b070649b86e89c119b761ddadb0aca05fc14c",
-        "kind": 32842,
-        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
-        "sig": "badea94b7e0864557bbe424d6f574fa0654a6de5317fab2528787122a32ac9875ae9960767ecdf3ac340603def3351dc6798e6bcc2e3aa81213e23f03f78cd36",
-        "tags": [
-          [
-            "d",
-            ""
-          ],
-          [
-            "p",
-            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
-            "",
-            "service"
-          ],
-          [
-            "relay",
-            "wss://relay.example.com"
-          ],
-          [
-            "method",
-            "ark"
-          ],
-          [
-            "min",
-            "1.00",
-            "USD"
-          ],
-          [
-            "min",
-            "2.00",
-            "USD"
-          ]
-        ]
-      },
-      "outcome": "reject",
-      "type": "endpoint"
-    },
-    {
       "description": "no relay",
       "error": "missing_tag:relay",
       "event": {

@@ -864,17 +864,6 @@ fn invalid() {
             "no service-marked p",
             signed_endpoint(&[base[0], &["p", &service], base[2], base[3]]),
         ),
-        (
-            "two min tags for one denomination and method",
-            signed_endpoint(&[
-                base[0],
-                base[1],
-                base[2],
-                base[3],
-                &["min", "1.00", "USD"],
-                &["min", "2.00", "USD"],
-            ]),
-        ),
         ("no relay", signed_endpoint(&[base[0], base[1], base[3]])),
         ("a bad signature", tampered),
     ];
