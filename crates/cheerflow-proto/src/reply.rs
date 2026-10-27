@@ -242,8 +242,9 @@ fn parse_invoice(tags: TagList<'_>) -> Result<Invoice, Error> {
         if address.is_empty() {
             return Err(values.malformed());
         }
+        // A repeated address adds nothing; the first one's label is kept.
         if ark.iter().any(|destination| destination.address == address) {
-            return Err(Error::Invalid("an ark address is listed twice"));
+            continue;
         }
         ark.push(ArkDestination {
             address: address.to_owned(),
@@ -627,11 +628,18 @@ pub(crate) mod tests {
             Err(Error::MalformedTag("ark"))
         );
 
+        // A repeated address is ignored, keeping the first one's label.
         let mut tags = ok.clone();
-        tags.push(strings(&["ark", "tark1qexample"]));
+        tags.push(strings(&["ark", "tark1qexample", "Second"]));
+        let ReplyBody::Invoice(invoice) = parse_with(tags, "").unwrap().body else {
+            panic!("not an invoice");
+        };
         assert_eq!(
-            parse_with(tags, ""),
-            Err(Error::Invalid("an ark address is listed twice"))
+            invoice.ark,
+            [ArkDestination {
+                address: "tark1qexample".to_owned(),
+                label: None,
+            }]
         );
 
         let mut tags = ok.clone();

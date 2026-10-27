@@ -83,10 +83,10 @@ impl Endpoint {
             .iter()
             .filter_map(|name| Method::from_name(name))
         {
-            if methods.contains(&method) {
-                return Err(Error::Invalid("a method is listed twice"));
+            // A repeated method adds nothing; ignore it.
+            if !methods.contains(&method) {
+                methods.push(method);
             }
-            methods.push(method);
         }
 
         let mut limits: Vec<Limit> = Vec::new();
@@ -460,10 +460,9 @@ mod tests {
             parse(vec![vec!["min", "1.00"]]),
             Err(Error::MalformedTag("min"))
         );
-        assert_eq!(
-            parse(vec![vec!["method", "lightning"]]),
-            Err(Error::Invalid("a method is listed twice"))
-        );
+        // A repeated method is ignored.
+        let parsed = parse(vec![vec!["method", "lightning"]]).unwrap();
+        assert_eq!(parsed.methods, [Method::Lightning]);
         // `BTC` asks clients to show amounts in bitcoin.
         let parsed = parse(vec![vec!["currency", "BTC"]]).unwrap();
         assert_eq!(parsed.currency, Some(Denomination::Btc));
