@@ -68,9 +68,6 @@ impl ReplyTarget {
         }
         let tags = TagList::new(&rumor.tags);
         let reply_key = tags.one("reply")?.public_key(1)?;
-        if reply_key == rumor.pubkey {
-            return Err(Error::Invalid("the reply key is the payer key"));
-        }
         Ok(ReplyTarget {
             request: rumor.compute_id(),
             payer: rumor.pubkey,
@@ -264,12 +261,11 @@ mod tests {
             tags.remove(index);
             assert_eq!(with_tags(tags), Err(Error::MissingTag(name)));
         }
+        // The reply key may be the payer key: with a fresh payer key, that
+        // leaks nothing.
         let mut tags = base_tags();
         tags[2][1] = sample().payer.to_hex();
-        assert_eq!(
-            with_tags(tags),
-            Err(Error::Invalid("the reply key is the payer key"))
-        );
+        assert_eq!(with_tags(tags).unwrap().request.reply_key, sample().payer);
 
         let mut tags = base_tags();
         tags[2][1] = "nonsense".to_owned();

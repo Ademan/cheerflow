@@ -1,38 +1,6 @@
 {
   "cases": [
     {
-      "description": "the reply key is the payer key",
-      "error": "invalid",
-      "event": {
-        "content": "Great stream!",
-        "created_at": 1761068700,
-        "id": "65c50f2f64ed05c0de9b1eada5ca1c3d25a177ea04683827f9791977ddf87389",
-        "kind": 2842,
-        "pubkey": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
-        "tags": [
-          [
-            "p",
-            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5"
-          ],
-          [
-            "a",
-            "32842:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798:"
-          ],
-          [
-            "reply",
-            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
-          ],
-          [
-            "amount",
-            "5.00",
-            "USD"
-          ]
-        ]
-      },
-      "outcome": "ignore",
-      "type": "request_rumor"
-    },
-    {
       "description": "no amount",
       "error": "missing_tag:amount",
       "event": {

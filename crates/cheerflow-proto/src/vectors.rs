@@ -718,10 +718,6 @@ fn invalid() {
     };
     let request_cases = [
         (
-            "the reply key is the payer key",
-            request_tags(&["amount", "5.00", "USD"], &[], &payer),
-        ),
-        (
             "no amount",
             retagged(
                 &request_rumor,
