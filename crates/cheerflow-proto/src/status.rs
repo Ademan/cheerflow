@@ -2,12 +2,11 @@
 
 use nostr::event::{Event, UnsignedEvent};
 use nostr::key::PublicKey;
-use nostr::nips::nip01::Coordinate;
 use nostr::types::Timestamp;
 
 use crate::error::Error;
 use crate::kind;
-use crate::tags::{TagList, format_coordinate, tag};
+use crate::tags::{TagList, tag};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum State {
@@ -21,25 +20,16 @@ pub struct Status {
     pub service: PublicKey,
     pub created_at: Timestamp,
     pub state: State,
-    /// Live events (`kind:30311`) in progress for the recipient. `a` tags of
-    /// other kinds are ignored.
-    pub live_events: Vec<Coordinate>,
     /// Required when accepting.
     pub expiration: Option<Timestamp>,
 }
 
 impl Status {
-    pub fn accepting(
-        service: PublicKey,
-        created_at: Timestamp,
-        live_events: Vec<Coordinate>,
-        expiration: Timestamp,
-    ) -> Status {
+    pub fn accepting(service: PublicKey, created_at: Timestamp, expiration: Timestamp) -> Status {
         Status {
             service,
             created_at,
             state: State::Accepting,
-            live_events,
             expiration: Some(expiration),
         }
     }
@@ -49,7 +39,6 @@ impl Status {
             service,
             created_at,
             state: State::Paused,
-            live_events: Vec::new(),
             expiration: None,
         }
     }
@@ -70,13 +59,6 @@ impl Status {
             "paused" => State::Paused,
             _ => return Err(state.malformed()),
         };
-        let mut live_events = Vec::new();
-        for a in tags.all("a") {
-            let coordinate = a.coordinate(1)?;
-            if coordinate.kind == kind::LIVE_EVENT {
-                live_events.push(coordinate);
-            }
-        }
         let expiration = tags
             .optional("expiration")?
             .map(|expiration| expiration.timestamp(1))
@@ -89,7 +71,6 @@ impl Status {
             service: event.pubkey,
             created_at: event.created_at,
             state,
-            live_events,
             expiration,
         })
     }
@@ -101,11 +82,6 @@ impl Status {
             State::Paused => "paused",
         };
         let mut tags = vec![tag(["state", state])];
-        tags.extend(
-            self.live_events
-                .iter()
-                .map(|coordinate| tag(["a".to_owned(), format_coordinate(coordinate)])),
-        );
         if let Some(expiration) = self.expiration {
             tags.push(tag(["expiration", &expiration.as_secs().to_string()]));
         }
@@ -131,11 +107,9 @@ mod tests {
     #[test]
     fn round_trips() {
         let service = test_keys(2);
-        let live =
-            Coordinate::new(kind::LIVE_EVENT, test_keys(1).public_key()).identifier("stream");
         let now = Timestamp::from_secs(1_761_068_700);
         for status in [
-            Status::accepting(service.public_key(), now, vec![live.clone()], now + 900),
+            Status::accepting(service.public_key(), now, now + 900),
             Status::paused(service.public_key(), now),
         ] {
             let event = service.sign_event(status.to_unsigned()).unwrap();
@@ -169,21 +143,16 @@ mod tests {
         );
         // A paused status may carry an expiration (it SHOULD NOT).
         assert!(parse(vec![t(&["state", "paused"]), t(&["expiration", "1"])]).is_ok());
-        // `a` tags of other kinds are ignored.
-        let other = format!("30023:{}:post", test_keys(1).public_key().to_hex());
-        let parsed = parse(vec![t(&["state", "paused"]), t(&["a", &other])]).unwrap();
-        assert!(parsed.live_events.is_empty());
-        assert_eq!(
-            parse(vec![t(&["state", "paused"]), t(&["a", "nonsense"])]),
-            Err(Error::MalformedTag("a"))
-        );
+        // `a` tags have no meaning here, so they are ignored like any other
+        // unknown tag.
+        assert!(parse(vec![t(&["state", "paused"]), t(&["a", "nonsense"])]).is_ok());
     }
 
     #[test]
     fn accepting() {
         let service = test_keys(2).public_key();
         let now = Timestamp::from_secs(1_761_068_700);
-        let status = Status::accepting(service, now, Vec::new(), now + 900);
+        let status = Status::accepting(service, now, now + 900);
         assert!(status.is_accepting(now));
         assert!(status.is_accepting(now + 900));
         assert!(!status.is_accepting(now + 901));

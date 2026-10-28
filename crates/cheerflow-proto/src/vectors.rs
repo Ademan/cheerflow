@@ -605,13 +605,7 @@ fn events() {
     let endpoint_event = wrap::sign(&cast.identity, endpoint.to_unsigned(), &[0xe1; 32]);
     assert_eq!(Endpoint::from_event(&endpoint_event), Ok(endpoint.clone()));
 
-    let live = Coordinate::new(kind::LIVE_EVENT, cast.identity.public_key()).identifier("stream-1");
-    let status = Status::accepting(
-        cast.service.public_key(),
-        REQUEST_AT - 60,
-        vec![live],
-        REQUEST_AT + 840,
-    );
+    let status = Status::accepting(cast.service.public_key(), REQUEST_AT - 60, REQUEST_AT + 840);
     let status_event = wrap::sign(&cast.service, status.to_unsigned(), &[0xe2; 32]);
     assert_eq!(Status::from_event(&status_event), Ok(status));
 

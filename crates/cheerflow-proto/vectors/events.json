@@ -370,18 +370,14 @@
   "status": {
     "content": "",
     "created_at": 1761068640,
-    "id": "8119db527b2aec6bb6ef517ec6af86433fe6b9aaa22582bd0210e03a38f0896e",
+    "id": "c1546cad5e04a92aa641bb3f56514c731047dcee674713faad7798225a98e61f",
     "kind": 12842,
     "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
-    "sig": "57cc539d54eb4fb091be8c0423f132901bec40b6c6993f94f70dfc21b718365b1d18a997fcbc9aa00be2d7c5adc22fdc427ed02da84dec2ef4ed9cf53cbb65d6",
+    "sig": "d487c179712928effdf698a12dcd06b3bd603eecf71ea7ad5c3f4c31e696427686d267cde3a9a821d6f18b951c082e577b1c37b8c8f2b157e04c3aa02cc2f6ce",
     "tags": [
       [
         "state",
         "accepting"
-      ],
-      [
-        "a",
-        "30311:79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798:stream-1"
       ],
       [
         "expiration",
