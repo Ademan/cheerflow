@@ -250,8 +250,8 @@ impl Opened {
     /// The client's checks on a receipt: the reply checks (sealed by
     /// `service`, for `request`), then a valid receipt inside, signed by the
     /// seal's author. The carrying rumor's tags are ignored.
-    pub fn receipt_for(&self, service: &PublicKey, request: &EventId) -> Result<Receipt, Error> {
-        if self.author != *service {
+    pub fn receipt_for(&self, service: PublicKey, request: EventId) -> Result<Receipt, Error> {
+        if self.author != service {
             return Err(Error::Invalid("not sealed by the endpoint's service key"));
         }
         if self.rumor.kind != kind::RECEIPT {
@@ -265,7 +265,7 @@ impl Opened {
                 "the receipt isn't signed by the seal's author",
             ));
         }
-        if receipt.request != *request {
+        if receipt.request != request {
             return Err(Error::Invalid("a receipt for another request"));
         }
         Ok(receipt)
@@ -570,7 +570,7 @@ mod tests {
         let wrap = seal_and_wrap(
             &service,
             receipt_rumor(&signed),
-            &reply_keys.public_key(),
+            reply_keys.public_key(),
             NOW,
             &randomness,
         )
@@ -580,17 +580,17 @@ mod tests {
         assert_eq!(opened.rumor.tags.len(), 0);
         let request = target().request;
         assert_eq!(
-            opened.receipt_for(&service.public_key(), &request),
+            opened.receipt_for(service.public_key(), request),
             Ok(receipt.clone())
         );
         assert!(
             opened
-                .receipt_for(&service.public_key(), &EventId::from_byte_array([8; 32]))
+                .receipt_for(service.public_key(), EventId::from_byte_array([8; 32]))
                 .is_err()
         );
         assert!(
             opened
-                .receipt_for(&test_keys(1).public_key(), &request)
+                .receipt_for(test_keys(1).public_key(), request)
                 .is_err()
         );
 
@@ -607,13 +607,13 @@ mod tests {
         let mut rumor = receipt_rumor(&forged);
         rumor.pubkey = service.public_key();
         rumor.id = None;
-        let wrap = seal_and_wrap(&service, rumor, &reply_keys.public_key(), NOW, &randomness)
+        let wrap = seal_and_wrap(&service, rumor, reply_keys.public_key(), NOW, &randomness)
             .unwrap()
             .sign(&[0; 32]);
         assert_eq!(
             open(&reply_keys, &wrap)
                 .unwrap()
-                .receipt_for(&service.public_key(), &request),
+                .receipt_for(service.public_key(), request),
             Err(Error::Invalid(
                 "the receipt isn't signed by the seal's author"
             ))

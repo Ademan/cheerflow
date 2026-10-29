@@ -503,7 +503,7 @@ fn wrapped(
     seed: u8,
 ) -> (Event, Value) {
     let r = randomness(seed);
-    let wrap = seal_and_wrap(author, rumor.clone(), &recipient.public_key(), now, &r)
+    let wrap = seal_and_wrap(author, rumor.clone(), recipient.public_key(), now, &r)
         .unwrap()
         .sign(&wrap_aux(seed));
     let opened = open(recipient, &wrap).unwrap();
@@ -625,7 +625,7 @@ fn events() {
         wrapped(&cast.service, reply.to_rumor(), &cast.reply, REPLY_AT, 0x20);
     let opened = open(&cast.reply, &invoice_wrap).unwrap();
     assert_eq!(
-        opened.reply_for(&endpoint.service, &request_id),
+        opened.reply_for(endpoint.service, request_id),
         Ok(reply.clone())
     );
     let crate::reply::ReplyBody::Invoice(sent) = &reply.body else {
@@ -666,7 +666,7 @@ fn events() {
     );
     let opened = open(&cast.reply, &receipt_wrap).unwrap();
     assert_eq!(
-        opened.receipt_for(&endpoint.service, &request_id),
+        opened.receipt_for(endpoint.service, request_id),
         Ok(receipt)
     );
 
@@ -933,7 +933,7 @@ fn invalid() {
         let wrap_keys = Keys::new(r.wrap_key.clone());
         let content = wrap::encrypt(
             wrap_keys.secret_key(),
-            &cast.service.public_key(),
+            cast.service.public_key(),
             &seal.as_json(),
             r.wrap_nonce,
         )
@@ -950,7 +950,7 @@ fn invalid() {
     let seal_of = |rumor: &UnsignedEvent, tags: Vec<Tag>| {
         let content = wrap::encrypt(
             cast.payer.secret_key(),
-            &cast.service.public_key(),
+            cast.service.public_key(),
             &rumor.as_json(),
             [0x51; 32],
         )

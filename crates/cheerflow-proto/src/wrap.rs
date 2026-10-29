@@ -79,7 +79,7 @@ impl UnsignedWrap {
 pub fn seal_and_wrap(
     author: &Keys,
     mut rumor: UnsignedEvent,
-    recipient: &PublicKey,
+    recipient: PublicKey,
     now: Timestamp,
     randomness: &Randomness,
 ) -> Result<UnsignedWrap, Error> {
@@ -122,11 +122,11 @@ pub fn seal_and_wrap(
 
 pub(crate) fn encrypt(
     secret_key: &SecretKey,
-    recipient: &PublicKey,
+    recipient: PublicKey,
     plaintext: &str,
     nonce: [u8; 32],
 ) -> Result<String, Error> {
-    nip44::encrypt_with_nonce(secret_key, recipient, plaintext, Nonce::V2(nonce))
+    nip44::encrypt_with_nonce(secret_key, &recipient, plaintext, Nonce::V2(nonce))
         .map_err(|_| Error::Invalid("NIP-44 encryption failed"))
 }
 
@@ -175,7 +175,7 @@ pub fn open(recipient: &Keys, wrap: &Event) -> Result<Opened, Error> {
     }
     wrap.verify().map_err(|_| Error::BadSignature)?;
 
-    let seal = decrypt(recipient, &wrap.pubkey, &wrap.content)?;
+    let seal = decrypt(recipient, wrap.pubkey, &wrap.content)?;
     let seal = Event::from_json(seal).map_err(|_| Error::Invalid("the seal isn't an event"))?;
     if seal.kind != kind::SEAL {
         return Err(Error::WrongKind(seal.kind.as_u16()));
@@ -185,7 +185,7 @@ pub fn open(recipient: &Keys, wrap: &Event) -> Result<Opened, Error> {
         return Err(Error::Invalid("the seal has tags"));
     }
 
-    let rumor = decrypt(recipient, &seal.pubkey, &seal.content)?;
+    let rumor = decrypt(recipient, seal.pubkey, &seal.content)?;
     let mut rumor =
         UnsignedEvent::from_json(rumor).map_err(|_| Error::Invalid("the rumor isn't an event"))?;
     if rumor.pubkey != seal.pubkey {
@@ -199,8 +199,8 @@ pub fn open(recipient: &Keys, wrap: &Event) -> Result<Opened, Error> {
     })
 }
 
-fn decrypt(recipient: &Keys, sender: &PublicKey, payload: &str) -> Result<String, Error> {
-    nip44::decrypt(recipient.secret_key(), sender, payload).map_err(|_| Error::Decryption)
+fn decrypt(recipient: &Keys, sender: PublicKey, payload: &str) -> Result<String, Error> {
+    nip44::decrypt(recipient.secret_key(), &sender, payload).map_err(|_| Error::Decryption)
 }
 
 impl Opened {
@@ -212,12 +212,12 @@ impl Opened {
     /// The client's checks on a reply (the NIP's Verification steps 2 and 3,
     /// step 1 being the endpoint's own signature): sealed by `service`, the
     /// key the endpoint names, of kind 2843, and for `request`.
-    pub fn reply_for(&self, service: &PublicKey, request: &EventId) -> Result<Reply, Error> {
-        if self.author != *service {
+    pub fn reply_for(&self, service: PublicKey, request: EventId) -> Result<Reply, Error> {
+        if self.author != service {
             return Err(Error::Invalid("not sealed by the endpoint's service key"));
         }
         let reply = Reply::from_rumor(&self.rumor)?;
-        if reply.request != *request {
+        if reply.request != request {
             return Err(Error::Invalid("a reply to another request"));
         }
         Ok(reply)
@@ -259,7 +259,7 @@ mod tests {
         let wrap = seal_and_wrap(
             &author,
             rumor(&author),
-            &recipient.public_key(),
+            recipient.public_key(),
             NOW,
             &randomness(9),
         )
@@ -287,7 +287,7 @@ mod tests {
             seal_and_wrap(
                 &author,
                 rumor(&author),
-                &recipient.public_key(),
+                recipient.public_key(),
                 NOW,
                 &randomness(9),
             )
@@ -296,7 +296,7 @@ mod tests {
         };
         assert_eq!(make(), make());
         let generated = |r: &Randomness| {
-            seal_and_wrap(&author, rumor(&author), &recipient.public_key(), NOW, r)
+            seal_and_wrap(&author, rumor(&author), recipient.public_key(), NOW, r)
                 .unwrap()
                 .sign(&random_bytes())
         };
@@ -311,7 +311,7 @@ mod tests {
         let wrap = seal_and_wrap(
             &author,
             rumor(&author),
-            &recipient.public_key(),
+            recipient.public_key(),
             NOW,
             &randomness(9),
         )
@@ -334,7 +334,7 @@ mod tests {
         let mut unsigned = seal_and_wrap(
             &author,
             rumor(&author),
-            &recipient.public_key(),
+            recipient.public_key(),
             NOW,
             &randomness(9),
         )
@@ -349,7 +349,7 @@ mod tests {
         let mut unsigned = seal_and_wrap(
             &author,
             rumor(&author),
-            &recipient.public_key(),
+            recipient.public_key(),
             NOW,
             &randomness(9),
         )
@@ -362,7 +362,7 @@ mod tests {
         let mut unsigned = seal_and_wrap(
             &author,
             rumor(&author),
-            &recipient.public_key(),
+            recipient.public_key(),
             NOW,
             &randomness(9),
         )
@@ -377,7 +377,7 @@ mod tests {
     }
 
     /// Builds a wrap by hand around a seal of our choosing.
-    fn wrap_seal(seal: &Event, recipient: &PublicKey) -> Event {
+    fn wrap_seal(seal: &Event, recipient: PublicKey) -> Event {
         let r = randomness(9);
         let keys = Keys::new(r.wrap_key.clone());
         let content = encrypt(keys.secret_key(), recipient, &seal.as_json(), r.wrap_nonce).unwrap();
@@ -397,7 +397,7 @@ mod tests {
         let seal_of = |rumor: &UnsignedEvent, tags: Vec<nostr::event::Tag>, kind| {
             let content = encrypt(
                 author.secret_key(),
-                &recipient.public_key(),
+                recipient.public_key(),
                 &rumor.as_json(),
                 [1; 32],
             )
@@ -413,7 +413,7 @@ mod tests {
         let forged = rumor(&impostor);
         let wrap = wrap_seal(
             &seal_of(&forged, vec![], kind::SEAL),
-            &recipient.public_key(),
+            recipient.public_key(),
         );
         assert_eq!(
             open(&recipient, &wrap),
@@ -423,7 +423,7 @@ mod tests {
         let good = rumor(&author);
         let wrap = wrap_seal(
             &seal_of(&good, vec![tag(["p", "x"])], kind::SEAL),
-            &recipient.public_key(),
+            recipient.public_key(),
         );
         assert_eq!(
             open(&recipient, &wrap),
@@ -432,22 +432,19 @@ mod tests {
 
         let wrap = wrap_seal(
             &seal_of(&good, vec![], nostr::event::Kind::TextNote),
-            &recipient.public_key(),
+            recipient.public_key(),
         );
         assert_eq!(open(&recipient, &wrap), Err(Error::WrongKind(1)));
 
         let mut bad_sig = seal_of(&good, vec![], kind::SEAL);
         bad_sig.created_at = bad_sig.created_at + 1;
-        let wrap = wrap_seal(&bad_sig, &recipient.public_key());
+        let wrap = wrap_seal(&bad_sig, recipient.public_key());
         assert_eq!(open(&recipient, &wrap), Err(Error::BadSignature));
 
         // A rumor carrying a wrong id: the computed one is used.
         let mut lying = rumor(&author);
         lying.id = Some(EventId::from_byte_array([0; 32]));
-        let wrap = wrap_seal(
-            &seal_of(&lying, vec![], kind::SEAL),
-            &recipient.public_key(),
-        );
+        let wrap = wrap_seal(&seal_of(&lying, vec![], kind::SEAL), recipient.public_key());
         assert_eq!(
             open(&recipient, &wrap).unwrap().id(),
             rumor(&author).compute_id()
@@ -458,7 +455,7 @@ mod tests {
             seal_and_wrap(
                 &author,
                 rumor(&impostor),
-                &recipient.public_key(),
+                recipient.public_key(),
                 NOW,
                 &randomness(9)
             )
@@ -483,7 +480,7 @@ mod tests {
         };
         let rumor = request.to_rumor();
         let request_id = rumor.id.unwrap();
-        let wrap = seal_and_wrap(&payer, rumor, &service.public_key(), NOW, &randomness(9))
+        let wrap = seal_and_wrap(&payer, rumor, service.public_key(), NOW, &randomness(9))
             .unwrap()
             .sign(&[5; 32]);
 
@@ -503,7 +500,7 @@ mod tests {
         let wrap = seal_and_wrap(
             &service,
             reply.to_rumor(),
-            &target.reply_key,
+            target.reply_key,
             NOW + 1,
             &randomness(10),
         )
@@ -513,15 +510,15 @@ mod tests {
         // The client checks it.
         let opened = open(&reply_keys, &wrap).unwrap();
         assert_eq!(
-            opened.reply_for(&service.public_key(), &request_id),
+            opened.reply_for(service.public_key(), request_id),
             Ok(reply)
         );
         assert_eq!(
-            opened.reply_for(&identity.public_key(), &request_id),
+            opened.reply_for(identity.public_key(), request_id),
             Err(Error::Invalid("not sealed by the endpoint's service key"))
         );
         assert_eq!(
-            opened.reply_for(&service.public_key(), &EventId::from_byte_array([1; 32])),
+            opened.reply_for(service.public_key(), EventId::from_byte_array([1; 32])),
             Err(Error::Invalid("a reply to another request"))
         );
     }
