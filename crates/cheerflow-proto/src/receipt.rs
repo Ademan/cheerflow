@@ -201,16 +201,41 @@ impl Receipt {
     }
 }
 
-/// Of several receipts for one request, the one listing the most payments,
-/// after checking that each can follow the one before it in that order.
-/// `None` for no receipts.
-pub fn latest(receipts: &[Receipt]) -> Result<Option<&Receipt>, Error> {
+/// The best of several receipts for one request, and anything wrong with
+/// the set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Latest<'a> {
+    pub receipt: &'a Receipt,
+    /// Where one receipt can't follow another (see [`Receipt::follows`]).
+    /// The receipts still stand as the service's signed statements, and the
+    /// inconsistency is evidence too.
+    pub problems: Vec<Error>,
+}
+
+/// The best of several receipts for one request: accepted over not, then
+/// the highest total, the most payments, and the newest. In a consistent
+/// set that's the receipt listing the most payments; in an inconsistent one
+/// it's the most useful as evidence, and the inconsistencies are reported
+/// rather than discarding it. The result doesn't depend on the order of
+/// `receipts`. `None` for no receipts.
+pub fn latest(receipts: &[Receipt]) -> Option<Latest<'_>> {
     let mut sorted: Vec<&Receipt> = receipts.iter().collect();
-    sorted.sort_by_key(|receipt| receipt.payments.len());
-    for pair in sorted.windows(2) {
-        pair[1].follows(pair[0])?;
-    }
-    Ok(sorted.last().copied())
+    sorted.sort_by_key(|receipt| {
+        (
+            receipt.status == ReceiptStatus::Accepted,
+            receipt.total,
+            receipt.payments.len(),
+            receipt.created_at,
+        )
+    });
+    let problems = sorted
+        .windows(2)
+        .filter_map(|pair| pair[1].follows(pair[0]).err())
+        .collect();
+    Some(Latest {
+        receipt: sorted.last()?,
+        problems,
+    })
 }
 
 /// The rumor that carries a signed receipt.
@@ -480,9 +505,28 @@ mod tests {
         assert_eq!(second.follows(&first), Ok(()));
         assert_eq!(
             latest(&[third.clone(), first.clone(), second.clone()]),
-            Ok(Some(&third))
+            Some(Latest {
+                receipt: &third,
+                problems: Vec::new(),
+            })
         );
-        assert_eq!(latest(&[]), Ok(None));
+        assert_eq!(latest(&[]), None);
+
+        // Ties go to the accepted receipt, then the newest, whatever the
+        // order they're given in.
+        let pending = receipt(second.payments.clone(), ReceiptStatus::BelowMin);
+        let newer = Receipt {
+            created_at: NOW + 60,
+            ..second.clone()
+        };
+        for receipts in [
+            [pending.clone(), second.clone(), newer.clone()],
+            [newer.clone(), second.clone(), pending.clone()],
+        ] {
+            let found = latest(&receipts).unwrap();
+            assert_eq!(found.receipt, &newer);
+            assert!(found.problems.is_empty());
+        }
 
         let dropped = receipt(
             vec![ark(1, 2762, true), ark(2, 10, true)],
@@ -504,7 +548,23 @@ mod tests {
                 "a receipt after an accepted one isn't accepted"
             ))
         );
-        assert!(latest(&[first.clone(), second.clone(), unaccepted]).is_err());
+        // An inconsistent set still gives the best receipt, with the
+        // problem reported.
+        let receipts = [first.clone(), second.clone(), unaccepted];
+        let found = latest(&receipts).unwrap();
+        assert_eq!(found.receipt, &second);
+        assert_eq!(
+            found.problems,
+            [Error::Invalid("a later receipt drops or changes a payment")]
+        );
+        // Two receipts that each miss the other's payment contradict each
+        // other, though each is consistent with a later one listing both.
+        let only_first = receipt(vec![ark(0, 2000, true)], ReceiptStatus::BelowMin);
+        let only_second = receipt(vec![ark(1, 2762, true)], ReceiptStatus::BelowMin);
+        let receipts = [only_first, only_second, second.clone()];
+        let found = latest(&receipts).unwrap();
+        assert_eq!(found.receipt, &second);
+        assert_eq!(found.problems.len(), 1);
         let other = Receipt {
             request: EventId::from_byte_array([8; 32]),
             ..second.clone()
