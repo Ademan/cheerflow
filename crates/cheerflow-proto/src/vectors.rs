@@ -7,7 +7,6 @@
 
 use std::time::Duration;
 
-use bitcoin::hashes::{Hash, sha256};
 use bitcoin::hex::DisplayHex;
 use lightning_invoice::Currency as Network;
 use nostr::event::{Event, EventId, Tag, Tags, UnsignedEvent};
@@ -654,8 +653,7 @@ fn events() {
         Payment::new(Method::Ark, Sats::new(2000).unwrap(), outpoint(0), true),
         Payment::new(Method::Ark, Sats::new(2762).unwrap(), outpoint(1), true),
     ];
-    let receipt =
-        Receipt::new(&target, RECEIPT_AT, payments, None, ReceiptStatus::Accepted).unwrap();
+    let receipt = Receipt::new(&target, RECEIPT_AT, payments, ReceiptStatus::Accepted).unwrap();
     let receipt_event = wrap::sign(&cast.service, receipt.to_unsigned(), &[0xe3; 32]);
     let (receipt_wrap, receipt_layers) = wrapped(
         &cast.service,
@@ -871,13 +869,11 @@ fn invalid() {
             outpoint(0),
             true,
         )],
-        None,
         ReceiptStatus::Accepted,
     )
     .unwrap()
     .to_unsigned();
     let outpoint_0 = outpoint(0);
-    let hash = sha256::Hash::hash(&[1; 32]).to_string();
     let signed_receipt = |extra: &[&[&str]]| {
         let mut tags = vec![vec!["e", request_id.as_str()], vec!["p", payer.as_str()]];
         tags.extend(extra.iter().map(|values| values.to_vec()));
@@ -900,15 +896,6 @@ fn invalid() {
                 &["payment", "ark", "0.00004762", &outpoint_0, "counted"],
                 &["payment", "ark", "0.00004762", &outpoint_0, "ignored"],
                 &["total", "0.00004762", "BTC"],
-                &["status", "accepted"],
-            ]),
-        ),
-        (
-            "a malformed preimage",
-            signed_receipt(&[
-                &["payment", "lightning", "0.00004762", &hash, "counted"],
-                &["total", "0.00004762", "BTC"],
-                &["preimage", "01"],
                 &["status", "accepted"],
             ]),
         ),

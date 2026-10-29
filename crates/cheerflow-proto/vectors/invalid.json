@@ -632,50 +632,6 @@
       "type": "receipt"
     },
     {
-      "description": "a malformed preimage",
-      "error": "malformed_tag:preimage",
-      "event": {
-        "content": "",
-        "created_at": 1761068760,
-        "id": "fcdc7eba7adf780f1a8395652c47c6eb89f4b055f7558e50c592b8dd656f7cfb",
-        "kind": 2844,
-        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
-        "sig": "86d70495a325fbdcb3bbe284374e3ac73ce2e43ec6724816c43af8dffad4400280251615d01dba2d06cf4a3f5211ec9a8c06dea53e0f10a88785ff4c1b966bdf",
-        "tags": [
-          [
-            "e",
-            "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086"
-          ],
-          [
-            "p",
-            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
-          ],
-          [
-            "payment",
-            "lightning",
-            "0.00004762",
-            "72cd6e8422c407fb6d098690f1130b7ded7ec2f7f5e1d30bd9d521f015363793",
-            "counted"
-          ],
-          [
-            "total",
-            "0.00004762",
-            "BTC"
-          ],
-          [
-            "preimage",
-            "01"
-          ],
-          [
-            "status",
-            "accepted"
-          ]
-        ]
-      },
-      "outcome": "reject",
-      "type": "receipt"
-    },
-    {
       "description": "an unknown status",
       "error": "malformed_tag:status",
       "event": {

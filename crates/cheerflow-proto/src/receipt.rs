@@ -3,8 +3,6 @@
 
 use std::collections::BTreeSet;
 
-use bitcoin::hashes::{Hash, sha256};
-use bitcoin::hex::{DisplayHex, FromHex};
 use nostr::event::{Event, EventId, UnsignedEvent};
 use nostr::key::PublicKey;
 use nostr::types::Timestamp;
@@ -65,9 +63,6 @@ pub struct Receipt {
     pub payments: Vec<Payment>,
     /// The sum of the counted payments.
     pub total: Sats,
-    /// A Lightning payment's preimage, which the service should have checked
-    /// but the parser doesn't; see [`Receipt::preimage_matches`].
-    pub preimage: Option<[u8; 32]>,
     pub status: ReceiptStatus,
 }
 
@@ -78,7 +73,6 @@ impl Receipt {
         target: &ReplyTarget,
         created_at: Timestamp,
         payments: Vec<Payment>,
-        preimage: Option<[u8; 32]>,
         status: ReceiptStatus,
     ) -> Option<Receipt> {
         let total = counted_total(&payments)?;
@@ -89,7 +83,6 @@ impl Receipt {
             payer: target.payer,
             payments,
             total,
-            preimage,
             status,
         })
     }
@@ -131,10 +124,6 @@ impl Receipt {
             ));
         }
 
-        // A preimage that matches no payment doesn't make the rest of the
-        // receipt less true; see `preimage_matches`.
-        let preimage = tags.optional("preimage")?.map(parse_preimage).transpose()?;
-
         let status = tags.one("status")?;
         let status = match status.get(1)? {
             "accepted" => ReceiptStatus::Accepted,
@@ -149,7 +138,6 @@ impl Receipt {
             payer,
             payments,
             total,
-            preimage,
             status,
         })
     }
@@ -175,27 +163,12 @@ impl Receipt {
             ]));
         }
         tags.push(tag(["total", &self.total.to_btc_string(), "BTC"]));
-        if let Some(preimage) = &self.preimage {
-            tags.push(tag(["preimage", &preimage.to_lower_hex_string()]));
-        }
         let status = match self.status {
             ReceiptStatus::Accepted => "accepted",
             ReceiptStatus::BelowMin => "below_min",
         };
         tags.push(tag(["status", status]));
         UnsignedEvent::new(self.service, self.created_at, kind::RECEIPT, tags, "")
-    }
-
-    /// Whether the preimage hashes to a Lightning payment's id; `None` without
-    /// a preimage. A preimage that doesn't match isn't evidence of payment,
-    /// but the rest of the receipt still stands.
-    pub fn preimage_matches(&self) -> Option<bool> {
-        let hash = sha256::Hash::hash(&self.preimage?).to_string();
-        Some(
-            self.payments
-                .iter()
-                .any(|payment| payment.method() == Some(Method::Lightning) && payment.id == hash),
-        )
     }
 
     /// Checks that `self` can follow `earlier`, a receipt for the same
@@ -322,16 +295,9 @@ fn parse_payment(values: Values<'_>) -> Result<Payment, Error> {
     })
 }
 
-fn parse_preimage(values: Values<'_>) -> Result<[u8; 32], Error> {
-    let value = values.get(1)?;
-    if !is_lower_hex(value, 64) {
-        return Err(values.malformed());
-    }
-    <[u8; 32]>::from_hex(value).map_err(|_| values.malformed())
-}
-
 #[cfg(test)]
 mod tests {
+    use bitcoin::hashes::{Hash, sha256};
     use nostr::event::{SignEvent, Tags};
     use nostr::key::Keys;
 
@@ -340,7 +306,6 @@ mod tests {
     use crate::wrap::{Randomness, open, seal_and_wrap};
 
     const NOW: Timestamp = Timestamp::from_secs(1_761_069_000);
-    const PREIMAGE: [u8; 32] = [1; 32];
 
     fn target() -> ReplyTarget {
         ReplyTarget {
@@ -365,12 +330,12 @@ mod tests {
     }
 
     fn lightning(amount: u64) -> Payment {
-        let hash = sha256::Hash::hash(&PREIMAGE).to_string();
+        let hash = sha256::Hash::hash(&[1; 32]).to_string();
         Payment::new(Method::Lightning, sats(amount), hash, true)
     }
 
     fn receipt(payments: Vec<Payment>, status: ReceiptStatus) -> Receipt {
-        Receipt::new(&target(), NOW, payments, None, status).unwrap()
+        Receipt::new(&target(), NOW, payments, status).unwrap()
     }
 
     fn signed(receipt: &Receipt) -> Event {
@@ -385,14 +350,7 @@ mod tests {
                 ReceiptStatus::Accepted,
             ),
             receipt(vec![ark(0, 100, false)], ReceiptStatus::BelowMin),
-            Receipt::new(
-                &target(),
-                NOW,
-                vec![lightning(4762)],
-                Some(PREIMAGE),
-                ReceiptStatus::Accepted,
-            )
-            .unwrap(),
+            receipt(vec![lightning(4762)], ReceiptStatus::Accepted),
         ];
         for receipt in receipts {
             assert_eq!(Receipt::from_event(&signed(&receipt)), Ok(receipt));
@@ -503,20 +461,9 @@ mod tests {
         tags[2] = strings(&["total", "0.00000000", "BTC"]);
         assert_eq!(parse_with(tags), Err(Error::MissingTag("payment")));
 
-        // A preimage that matches no Lightning payment's hash is reported,
-        // not rejected.
-        let hash = sha256::Hash::hash(&PREIMAGE).to_string();
-        let mut tags = base();
-        tags[2] = strings(&["payment", "lightning", "0.00002000", &hash, "counted"]);
-        tags.push(strings(&["preimage", &PREIMAGE.to_lower_hex_string()]));
-        assert_eq!(parse_with(tags).unwrap().preimage_matches(), Some(true));
-        let parsed = with(&["preimage", &[2; 32].to_lower_hex_string()]).unwrap();
-        assert_eq!(parsed.preimage_matches(), Some(false));
-        assert_eq!(parse_with(base()).unwrap().preimage_matches(), None);
-        assert_eq!(
-            with(&["preimage", "01"]),
-            Err(Error::MalformedTag("preimage"))
-        );
+        // `preimage` is no longer part of a receipt: like any unknown tag,
+        // it's ignored.
+        assert!(with(&["preimage", "01"]).is_ok());
     }
 
     #[test]
