@@ -152,12 +152,17 @@ pub struct Opened {
     pub seal: Event,
 }
 
-/// Opens a wrap addressed to `recipient`. Checks the wrap's kind, signature
-/// and that one of its `p` tags is `recipient` (others, such as decoys, are
-/// ignored and needn't be valid keys); the seal's kind, signature and empty
+/// Opens a wrap addressed to `recipient`. Checks the wrap's content size
+/// ([`MAX_WRAP_CONTENT`]), kind, signature and that one of its `p` tags is
+/// `recipient` (others, such as decoys, are ignored and needn't be valid
+/// keys); the seal's kind, signature and empty
 /// tags; and that the rumor's `pubkey` is the seal's author. Doesn't check
 /// timestamps.
 pub fn open(recipient: &Keys, wrap: &Event) -> Result<Opened, Error> {
+    // First, since verifying the signature also costs time in the size.
+    if wrap.content.len() > MAX_WRAP_CONTENT {
+        return Err(Error::Invalid("the wrap is too large"));
+    }
     if wrap.kind != kind::WRAP {
         return Err(Error::WrongKind(wrap.kind.as_u16()));
     }
@@ -169,9 +174,6 @@ pub fn open(recipient: &Keys, wrap: &Event) -> Result<Opened, Error> {
         return Err(Error::Invalid("the wrap isn't addressed to this key"));
     }
     wrap.verify().map_err(|_| Error::BadSignature)?;
-    if wrap.content.len() > MAX_WRAP_CONTENT {
-        return Err(Error::Invalid("the wrap is too large"));
-    }
 
     let seal = decrypt(recipient, &wrap.pubkey, &wrap.content)?;
     let seal = Event::from_json(seal).map_err(|_| Error::Invalid("the seal isn't an event"))?;
@@ -319,6 +321,14 @@ mod tests {
         let mut changed = wrap.clone();
         changed.created_at = changed.created_at + 1;
         assert_eq!(open(&recipient, &changed), Err(Error::BadSignature));
+
+        // Size is checked before the signature.
+        let mut changed = wrap.clone();
+        changed.content = "A".repeat(MAX_WRAP_CONTENT + 1);
+        assert_eq!(
+            open(&recipient, &changed),
+            Err(Error::Invalid("the wrap is too large"))
+        );
 
         // A wrap re-signed around a garbled payload.
         let mut unsigned = seal_and_wrap(
