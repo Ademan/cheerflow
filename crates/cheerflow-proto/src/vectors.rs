@@ -885,7 +885,6 @@ fn invalid() {
         unsigned.id = None;
         wrap::sign(&cast.service, unsigned, &[0xe3; 32])
     };
-    let wrong_preimage = [2; 32].to_lower_hex_string();
     let receipt_cases = [
         (
             "a total that isn't the counted sum",
@@ -905,11 +904,11 @@ fn invalid() {
             ]),
         ),
         (
-            "a preimage matching no payment",
+            "a malformed preimage",
             signed_receipt(&[
                 &["payment", "lightning", "0.00004762", &hash, "counted"],
                 &["total", "0.00004762", "BTC"],
-                &["preimage", &wrong_preimage],
+                &["preimage", "01"],
                 &["status", "accepted"],
             ]),
         ),

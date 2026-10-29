@@ -65,7 +65,8 @@ pub struct Receipt {
     pub payments: Vec<Payment>,
     /// The sum of the counted payments.
     pub total: Sats,
-    /// A Lightning payment's preimage.
+    /// A Lightning payment's preimage, which the service should have checked
+    /// but the parser doesn't; see [`Receipt::preimage_matches`].
     pub preimage: Option<[u8; 32]>,
     pub status: ReceiptStatus,
 }
@@ -130,16 +131,9 @@ impl Receipt {
             ));
         }
 
+        // A preimage that matches no payment doesn't make the rest of the
+        // receipt less true; see `preimage_matches`.
         let preimage = tags.optional("preimage")?.map(parse_preimage).transpose()?;
-        if let Some(preimage) = preimage {
-            let hash = sha256::Hash::hash(&preimage).to_string();
-            let matches = payments
-                .iter()
-                .any(|payment| payment.method() == Some(Method::Lightning) && payment.id == hash);
-            if !matches {
-                return Err(Error::Invalid("the preimage matches no Lightning payment"));
-            }
-        }
 
         let status = tags.one("status")?;
         let status = match status.get(1)? {
@@ -190,6 +184,18 @@ impl Receipt {
         };
         tags.push(tag(["status", status]));
         UnsignedEvent::new(self.service, self.created_at, kind::RECEIPT, tags, "")
+    }
+
+    /// Whether the preimage hashes to a Lightning payment's id; `None` without
+    /// a preimage. A preimage that doesn't match isn't evidence of payment,
+    /// but the rest of the receipt still stands.
+    pub fn preimage_matches(&self) -> Option<bool> {
+        let hash = sha256::Hash::hash(&self.preimage?).to_string();
+        Some(
+            self.payments
+                .iter()
+                .any(|payment| payment.method() == Some(Method::Lightning) && payment.id == hash),
+        )
     }
 
     /// Checks that `self` can follow `earlier`, a receipt for the same
@@ -497,16 +503,16 @@ mod tests {
         tags[2] = strings(&["total", "0.00000000", "BTC"]);
         assert_eq!(parse_with(tags), Err(Error::MissingTag("payment")));
 
-        // The preimage must match a Lightning payment's hash.
+        // A preimage that matches no Lightning payment's hash is reported,
+        // not rejected.
         let hash = sha256::Hash::hash(&PREIMAGE).to_string();
         let mut tags = base();
         tags[2] = strings(&["payment", "lightning", "0.00002000", &hash, "counted"]);
         tags.push(strings(&["preimage", &PREIMAGE.to_lower_hex_string()]));
-        assert!(parse_with(tags).is_ok());
-        assert_eq!(
-            with(&["preimage", &[2; 32].to_lower_hex_string()]),
-            Err(Error::Invalid("the preimage matches no Lightning payment"))
-        );
+        assert_eq!(parse_with(tags).unwrap().preimage_matches(), Some(true));
+        let parsed = with(&["preimage", &[2; 32].to_lower_hex_string()]).unwrap();
+        assert_eq!(parsed.preimage_matches(), Some(false));
+        assert_eq!(parse_with(base()).unwrap().preimage_matches(), None);
         assert_eq!(
             with(&["preimage", "01"]),
             Err(Error::MalformedTag("preimage"))

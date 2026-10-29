@@ -632,15 +632,15 @@
       "type": "receipt"
     },
     {
-      "description": "a preimage matching no payment",
-      "error": "invalid",
+      "description": "a malformed preimage",
+      "error": "malformed_tag:preimage",
       "event": {
         "content": "",
         "created_at": 1761068760,
-        "id": "d502bdddcc4f9e5abe1a878446ab55714d7a9001fc92037960bfc06a6d4f4ab8",
+        "id": "fcdc7eba7adf780f1a8395652c47c6eb89f4b055f7558e50c592b8dd656f7cfb",
         "kind": 2844,
         "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
-        "sig": "0bd5c679a3fe8b6b852896af77469018e5a932e8aed7bb81b5a9aa9aa2c0cb863c27402f0a610d412c6a1a521cf647f418dcde00ad11b9ebe5e534f7e3a986e3",
+        "sig": "86d70495a325fbdcb3bbe284374e3ac73ce2e43ec6724816c43af8dffad4400280251615d01dba2d06cf4a3f5211ec9a8c06dea53e0f10a88785ff4c1b966bdf",
         "tags": [
           [
             "e",
@@ -664,7 +664,7 @@
           ],
           [
             "preimage",
-            "0202020202020202020202020202020202020202020202020202020202020202"
+            "01"
           ],
           [
             "status",
