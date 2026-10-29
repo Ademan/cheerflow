@@ -1,6 +1,7 @@
 //! The cheer invoice or error (`kind:2843`): a rumor from the service key to
 //! the request's reply key.
 
+use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use lightning_invoice::Bolt11Invoice;
@@ -237,13 +238,14 @@ fn parse_invoice(tags: TagList<'_>) -> Result<Invoice, Error> {
         None => None,
     };
     let mut ark: Vec<ArkDestination> = Vec::new();
+    let mut addresses = BTreeSet::new();
     for values in tags.all("ark") {
         let address = values.get(1)?;
         if address.is_empty() {
             return Err(values.malformed());
         }
         // A repeated address adds nothing; the first one's label is kept.
-        if ark.iter().any(|destination| destination.address == address) {
+        if !addresses.insert(address) {
             continue;
         }
         ark.push(ArkDestination {
@@ -256,9 +258,10 @@ fn parse_invoice(tags: TagList<'_>) -> Result<Invoice, Error> {
     }
 
     let mut quotes: Vec<Quote> = Vec::new();
+    let mut currencies = BTreeSet::new();
     for values in tags.all("quote") {
         let quote = parse_quote(values)?;
-        if quotes.iter().any(|q| q.currency == quote.currency) {
+        if !currencies.insert(quote.currency) {
             return Err(Error::DuplicateTag("quote"));
         }
         quotes.push(quote);

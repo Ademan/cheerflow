@@ -1,6 +1,8 @@
 //! The cheer receipt (`kind:2844`): an event signed by the service key,
 //! delivered as the `content` of a tagless `kind:2844` rumor.
 
+use std::collections::BTreeSet;
+
 use bitcoin::hashes::{Hash, sha256};
 use bitcoin::hex::{DisplayHex, FromHex};
 use nostr::event::{Event, EventId, UnsignedEvent};
@@ -23,7 +25,7 @@ pub enum ReceiptStatus {
     BelowMin,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Payment {
     /// The method's name; see [`Payment::method`].
     pub method_name: String,
@@ -108,11 +110,9 @@ impl Receipt {
         if payments.is_empty() {
             return Err(Error::MissingTag("payment"));
         }
-        for (index, payment) in payments.iter().enumerate() {
-            if payments[..index]
-                .iter()
-                .any(|earlier| earlier.id == payment.id)
-            {
+        let mut ids = BTreeSet::new();
+        for payment in &payments {
+            if !ids.insert(payment.id.as_str()) {
                 return Err(Error::Invalid("a payment is listed twice"));
             }
         }
@@ -202,10 +202,11 @@ impl Receipt {
         {
             return Err(Error::Invalid("receipts for different requests"));
         }
+        let payments: BTreeSet<&Payment> = self.payments.iter().collect();
         if !earlier
             .payments
             .iter()
-            .all(|payment| self.payments.contains(payment))
+            .all(|payment| payments.contains(payment))
         {
             return Err(Error::Invalid("a later receipt drops or changes a payment"));
         }
