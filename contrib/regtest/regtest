@@ -1,0 +1,574 @@
+#!/usr/bin/env bash
+# A local regtest stack for cheerflow: bitcoind, Postgres, an Ark server
+# (captaind) with its Core Lightning node, and a payer side (a second CLN
+# node with a channel to the server's node, and a bark wallet).
+#
+# Run `contrib/regtest/regtest help` for the commands; README.md explains
+# where each part comes from.
+
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+
+# Postgres, Core Lightning and its hold and cln-grpc plugins come from Bark's
+# flake at this commit, pinned by narHash. The commit was fetched before the
+# Nix advisory of 2026-10-13, and so were all of its flake.lock inputs.
+BARK_FLAKE_REV=626c9b241dd25d73212915d8fca959ab5e3b8f1f
+BARK_FLAKE_NARHASH=sha256-6Ngb0UyF5hofkLkyTtow5yHrLx0eNyTNwMrH8WgbMBg=
+BARK_REPO=${BARK_REPO:-$repo/../bark}
+
+# captaind and bark are built with cargo from the bark-0.8.0 tag, the
+# release cheerflow depends on.
+BARK_RELEASE_REV=959a489ff4934b181783b41c7d3ee68d85b95cbf
+BARK_SRC=${BARK_SRC:-$repo/../bark-0.8.0}
+
+BITCOIN_BIN=${BITCOIN_BIN:-$repo/../bitcoin/build-v31.1/bin}
+
+state=${REGTEST_DIR:-$repo/target/regtest}
+deps=$state/deps
+data=$state/data
+
+base=${REGTEST_PORT_BASE:-28000}
+btc_rpc_port=$((base + 443))
+btc_p2p_port=$((base + 444))
+btc_zmq_port=$((base + 332))
+pg_port=$((base + 432))
+ln_server_port=$((base + 735))
+ln_server_grpc_port=$((base + 736))
+ln_server_hold_port=$((base + 737))
+ln_payer_port=$((base + 745))
+ark_port=$((base + 535))
+ark_admin_port=$((base + 536))
+ark_integration_port=$((base + 537))
+
+# The same credentials as Bark's test harness (testing/src/constants.rs).
+btc_user=test
+btc_pass=test
+btc_rpcauth='test:7859aeb9ce7176a4f5c53de996bd5d5b$af59d74cb4b2973fe92f421b3345a3c985d111a28cefa694ffa498bcc4212fdc'
+
+# Never re-lock, never accept the flake's nixConfig (it adds Bark's cachix).
+nix_flags=(
+	--no-update-lock-file --no-write-lock-file
+	--option accept-flake-config false
+)
+
+log() { echo "regtest: $*" >&2; }
+die() { log "$*"; exit 1; }
+
+nix_cmd() {
+	local nix=nix
+	if ! command -v nix > /dev/null; then
+		nix=/nix/var/nix/profiles/default/bin/nix
+		[ -x "$nix" ] || die "nix not found"
+	fi
+	"$nix" --extra-experimental-features 'nix-command flakes' "$@"
+
+}
+
+btc() {
+	"$BITCOIN_BIN/bitcoin-cli" -regtest -rpcport="$btc_rpc_port" \
+		-rpcuser="$btc_user" -rpcpassword="$btc_pass" "$@"
+}
+
+miner() { btc -rpcwallet=miner "$@"; }
+
+ln_server() { "$deps/clightning/bin/lightning-cli" --lightning-dir="$data/ln-server" "$@"; }
+ln_payer() { "$deps/clightning/bin/lightning-cli" --lightning-dir="$data/ln-payer" "$@"; }
+
+captaind() { "$BARK_SRC/target/release/captaind" "$@"; }
+captaind_rpc() { captaind rpc --addr "127.0.0.1:$ark_admin_port" "$@"; }
+
+bark_payer() { "$BARK_SRC/target/release/bark" --quiet --datadir "$data/bark-payer" "$@"; }
+
+json() { python3 -I -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
+
+# Waits up to $1 seconds for the command after it to succeed.
+wait_for() {
+	local timeout=$1; shift
+	local start=$SECONDS
+	until "$@" > /dev/null 2>&1; do
+		if (( SECONDS - start >= timeout )); then
+			die "timed out waiting for: $*"
+		fi
+		sleep 0.2
+	done
+}
+
+mine() {
+	local address
+	address=$(miner getnewaddress)
+	miner generatetoaddress "${1:-1}" "$address" > /dev/null
+	sync_lightning
+}
+
+ln_synced() {
+	local height
+	height=$(btc getblockcount)
+	[ "$("$@" getinfo | json "d['blockheight']")" = "$height" ]
+}
+
+sync_lightning() {
+	[ -e "$data/ln-server/lightningd.pid" ] || return 0
+	wait_for 60 ln_synced ln_server
+	wait_for 60 ln_synced ln_payer
+}
+
+cmd_deps() {
+	local flake="git+file://$(cd "$BARK_REPO" && pwd)?rev=$BARK_FLAKE_REV&narHash=$BARK_FLAKE_NARHASH"
+	mkdir -p "$deps"
+
+	log "evaluating $flake"
+	local drvs
+	drvs=$(nix_cmd eval "${nix_flags[@]}" --json "$flake#devShells.x86_64-linux.default" --apply '
+		sh: builtins.mapAttrs (n: v: builtins.head (builtins.attrNames (builtins.getContext v))) {
+			postgresql = sh.POSTGRES_BINS;
+			clightning = sh.LIGHTNINGD_EXEC;
+			cln-plugins = sh.LIGHTNINGD_PLUGIN_DIR;
+		}')
+	local name
+	for name in postgresql clightning cln-plugins; do
+		local drv
+		drv=$(json "d['$name']" <<< "$drvs")
+		log "building $name"
+		nix_cmd build "${nix_flags[@]}" --out-link "$deps/$name" "$drv^out"
+	done
+
+	# The hold plugin finds sqlite and libpq through the dev shell's
+	# LD_LIBRARY_PATH, so it gets a wrapper that sets just that.
+	log "building the hold plugin's libraries"
+	local libs installables
+	libs=$(nix_cmd eval "${nix_flags[@]}" --raw "$flake#devShells.x86_64-linux.default.LD_LIBRARY_PATH")
+	installables=$(nix_cmd eval "${nix_flags[@]}" --json "$flake#devShells.x86_64-linux.default" --apply '
+		sh: builtins.attrValues (builtins.mapAttrs
+			(drv: c: drv + "^" + builtins.concatStringsSep "," c.outputs)
+			(builtins.getContext sh.LD_LIBRARY_PATH))' | json "' '.join(d)")
+	# shellcheck disable=SC2086
+	nix_cmd build "${nix_flags[@]}" --out-link "$deps/hold-libs" $installables
+	cat > "$deps/hold" <<-EOF
+		#!/bin/sh
+		LD_LIBRARY_PATH=$libs exec $deps/cln-plugins/hold "\$@"
+	EOF
+	chmod +x "$deps/hold"
+
+	[ "$(git -C "$BARK_SRC" rev-parse HEAD)" = "$BARK_RELEASE_REV" ] \
+		|| die "$BARK_SRC is not at $BARK_RELEASE_REV"
+	log "building captaind and bark in $BARK_SRC"
+	(cd "$BARK_SRC" && cargo build --locked --release \
+		-p bark-server --bin captaind -p bark-cli --bin bark)
+}
+
+check_deps() {
+	local f
+	for f in "$deps/postgresql/bin/postgres" "$deps/clightning/bin/lightningd" \
+		"$deps/hold" "$deps/cln-plugins/cln-grpc" \
+		"$BARK_SRC/target/release/captaind" "$BARK_SRC/target/release/bark" \
+		"$BITCOIN_BIN/bitcoind"; do
+		[ -e "$f" ] || die "missing $f; run: $0 deps"
+	done
+}
+
+start_bitcoind() {
+	mkdir -p "$data/bitcoind"
+	"$BITCOIN_BIN/bitcoind" -regtest -daemonwait \
+		-datadir="$data/bitcoind" -pid="$data/bitcoind/bitcoind.pid" \
+		-rpcport="$btc_rpc_port" -bind="127.0.0.1:$btc_p2p_port" -listen=1 \
+		-rpcauth="$btc_rpcauth" -txindex=1 -fallbackfee=0.00001 \
+		-zmqpubhashblock="tcp://127.0.0.1:$btc_zmq_port" \
+		-zmqpubrawtx="tcp://127.0.0.1:$btc_zmq_port" \
+		-whitelist=noban,in,out@127.0.0.1 > /dev/null
+	wait_for 30 btc getblockchaininfo
+	if [ -d "$data/bitcoind/regtest/wallets/miner" ]; then
+		btc loadwallet miner > /dev/null
+	fi
+}
+
+start_postgres() {
+	local pg=$deps/postgresql/bin
+	if [ ! -d "$data/postgres" ]; then
+		"$pg/initdb" -D "$data/postgres" -U postgres --auth=trust > "$state/initdb.log"
+	fi
+	mkdir -p "$data/postgres-socket"
+	"$pg/pg_ctl" -D "$data/postgres" -l "$data/postgres.log" -w start \
+		-o "-p $pg_port -k $data/postgres-socket -c listen_addresses=127.0.0.1" > /dev/null
+}
+
+write_ln_config() {
+	local dir=$1 port=$2
+	mkdir -p "$dir"
+	cat > "$dir/config" <<-EOF
+		network=regtest
+		bitcoin-cli=$BITCOIN_BIN/bitcoin-cli
+		bitcoin-rpcconnect=127.0.0.1
+		bitcoin-rpcport=$btc_rpc_port
+		bitcoin-rpcuser=$btc_user
+		bitcoin-rpcpassword=$btc_pass
+		addr=127.0.0.1:$port
+		alias=$(basename "$dir")
+		log-file=$dir/log
+		log-level=debug
+		pid-file=$dir/lightningd.pid
+		developer
+		dev-fast-gossip
+		dev-bitcoind-poll=1
+		allow-deprecated-apis=false
+	EOF
+}
+
+start_lightning() {
+	if [ ! -e "$data/ln-server/config" ]; then
+		write_ln_config "$data/ln-server" "$ln_server_port"
+		cat >> "$data/ln-server/config" <<-EOF
+			important-plugin=$deps/hold
+			important-plugin=$deps/cln-plugins/cln-grpc
+			grpc-port=$ln_server_grpc_port
+			hold-grpc-port=$ln_server_hold_port
+		EOF
+		write_ln_config "$data/ln-payer" "$ln_payer_port"
+	fi
+	local node
+	for node in ln-server ln-payer; do
+		"$deps/clightning/bin/lightningd" --lightning-dir="$data/$node" --daemon > /dev/null 2>&1
+	done
+	wait_for 60 ln_server getinfo
+	wait_for 60 ln_payer getinfo
+	# The hold plugin writes its certificates once its gRPC server is up.
+	wait_for 60 test -e "$data/ln-server/regtest/hold/client-key.pem"
+	wait_for 60 test -e "$data/ln-server/regtest/client-key.pem"
+}
+
+write_captaind_config() {
+	local dir=$data/captaind ln=$data/ln-server/regtest
+	mkdir -p "$dir"
+	# Values follow captaind_default_cfg in Bark's test harness, with no fees,
+	# so amounts in tests stay exact. Rounds run only when triggered.
+	cat > "$dir/config.toml" <<-EOF
+		data_dir = "$dir/data"
+		network = "regtest"
+		vtxo_lifetime = 432
+		vtxo_exit_delta = 12
+		min_board_amount = "20000 sat"
+		max_vtxo_exit_depth = 50
+		max_arkoor_fanout = 4
+		required_board_confirmations = 3
+		min_trusted_confs = 1
+		rpc_rich_errors = true
+		sync_manager_block_poll_interval = "100ms"
+		nursery_confirm_target_blocks = 6
+		otel_deployment_name = "cheerflow-regtest"
+		max_read_mailbox_items = 100
+		recovery_xpub_nb_keys = 100000
+		max_concurrent_xpub_recoveries = 1
+		round_interval = "3600s"
+		round_submit_time = "5s"
+		round_sign_time = "5s"
+		nb_round_nonces = 8
+		round_forfeit_nonces_timeout = "30s"
+		offboard_session_timeout = "30s"
+		offboard_check_interval = "1s"
+		offboard_acceptable_fee_rate_duration = "10m"
+		cln_reconnect_interval = "10s"
+		invoice_check_interval = "3s"
+		cln_xpay_timeout = "5s"
+		cln_xpay_max_retry_for = "60s"
+		invoice_check_base_delay = "2s"
+		max_invoice_check_delay = "10s"
+		invoice_poll_interval = "10s"
+		htlc_settlement_poll_interval = "5s"
+		track_all_base_delay = "1s"
+		max_track_all_delay = "60s"
+		htlc_expiry_delta = 6
+		htlc_send_expiry_delta = 258
+		max_user_invoice_cltv_delta = 58
+		invoice_expiry = "10m"
+		receive_htlc_forward_timeout = "30s"
+		ln_receive_anti_dos_required = false
+		ln_max_fee_ppm = 900000
+
+		[[cln_array]]
+		uri = "https://localhost:$ln_server_grpc_port"
+		priority = 1
+		server_cert_path = "$ln/ca.pem"
+		client_cert_path = "$ln/client.pem"
+		client_key_path = "$ln/client-key.pem"
+		hold_invoice.uri = "https://localhost:$ln_server_hold_port"
+		hold_invoice.server_cert_path = "$ln/hold/ca.pem"
+		hold_invoice.client_cert_path = "$ln/hold/client.pem"
+		hold_invoice.client_key_path = "$ln/hold/client-key.pem"
+
+		[fees.board]
+		min_fee_sat = 0
+		base_fee_sat = 0
+		ppm = 0
+
+		[fees.offboard]
+		base_fee_sat = 0
+		fixed_additional_vb = 100
+		ppm_expiry_table = []
+
+		[fees.refresh]
+		base_fee_sat = 0
+		ppm_expiry_table = []
+
+		[fees.lightning_receive]
+		base_fee_sat = 0
+		ppm = 0
+
+		[fees.lightning_send]
+		min_fee_sat = 0
+		base_fee_sat = 0
+		ppm_expiry_table = []
+
+		[vtxopool]
+		vtxo_targets = [ "10000sat:3", "100000000sat:3" ]
+		vtxo_target_issue_threshold = 50
+		vtxo_lifetime = 432
+		vtxo_pre_expiry = 12
+		max_vtxo_exit_depth = 6
+
+		[fee_estimator]
+		update_interval = "1m"
+		history_duration = "30m"
+		fallback_fee_rate_fast = "25sat/vb"
+		fallback_fee_rate_regular = "7sat/vb"
+		fallback_fee_rate_slow = "5sat/vb"
+
+		[rpc]
+		public_address = "127.0.0.1:$ark_port"
+		admin_address = "127.0.0.1:$ark_admin_port"
+		integration_address = "127.0.0.1:$ark_integration_port"
+
+		[postgres]
+		host = "127.0.0.1"
+		user = "postgres"
+		port = $pg_port
+		name = "captaind"
+		max_connections = 10
+
+		[bitcoind]
+		url = "http://127.0.0.1:$btc_rpc_port"
+		rpc_user = "$btc_user"
+		rpc_pass = "$btc_pass"
+	EOF
+}
+
+start_captaind() {
+	local dir=$data/captaind
+	nohup "$BARK_SRC/target/release/captaind" start --config "$dir/config.toml" \
+		> "$dir/log" 2>&1 &
+	echo $! > "$dir/captaind.pid"
+	wait_for 60 captaind_rpc wallet
+}
+
+init_chain() {
+	log "creating the miner wallet"
+	btc createwallet miner > /dev/null
+	mine 101
+}
+
+init_lightning() {
+	log "opening a channel from ln-payer to ln-server"
+	local address server_id
+	address=$(ln_payer newaddr | json "d['p2tr']")
+	miner sendtoaddress "$address" 1 > /dev/null
+	mine 6
+	wait_for 60 payer_funded
+	server_id=$(ln_server getinfo | json "d['id']")
+	ln_payer connect "$server_id" 127.0.0.1 "$ln_server_port" > /dev/null
+	ln_payer fundchannel "$server_id" 50000000 > /dev/null
+	mine 6
+	wait_for 60 channel_ready
+}
+
+payer_funded() { [ "$(ln_payer listfunds | json "len(d['outputs'])")" != 0 ]; }
+channel_ready() { ln_payer listpeerchannels | grep -q CHANNELD_NORMAL; }
+
+init_captaind() {
+	log "creating captaind"
+	"$deps/postgresql/bin/createdb" -h 127.0.0.1 -p "$pg_port" -U postgres captaind
+	write_captaind_config
+	captaind create --config "$data/captaind/config.toml" > "$data/captaind/create.log" 2>&1 \
+		|| die "captaind create failed; see $data/captaind/create.log"
+	start_captaind
+	log "funding captaind"
+	local address
+	address=$(captaind_rpc wallet | json "d['rounds']['address']")
+	miner sendtoaddress "$address" 10 > /dev/null
+	mine 1
+}
+
+init_bark_payer() {
+	log "creating the payer's bark wallet"
+	bark_payer create --regtest --ark "http://127.0.0.1:$ark_port" \
+		--bitcoind "http://127.0.0.1:$btc_rpc_port" \
+		--bitcoind-user "$btc_user" --bitcoind-pass "$btc_pass" > /dev/null
+	local address
+	address=$(bark_payer onchain address | json "d['address']")
+	miner sendtoaddress "$address" 0.1 > /dev/null
+	mine 1
+	bark_payer board "5000000 sat" > /dev/null
+	mine 3
+	bark_payer maintain > /dev/null
+}
+
+# What a test needs to reach the stack; tests can run the rest through
+# REGTEST_SCRIPT (mine, round, pay-invoice, pay-ark).
+write_env() {
+	cat > "$state/env" <<-EOF
+		REGTEST_BITCOIND_URL=http://127.0.0.1:$btc_rpc_port
+		REGTEST_BITCOIND_USER=$btc_user
+		REGTEST_BITCOIND_PASS=$btc_pass
+		REGTEST_ARK_URL=http://127.0.0.1:$ark_port
+		REGTEST_SCRIPT=$here/regtest
+	EOF
+	log "wrote $state/env"
+}
+
+cmd_up() {
+	check_deps
+	local fresh=0
+	[ -d "$data" ] || fresh=1
+	mkdir -p "$data"
+
+	log "starting bitcoind"
+	start_bitcoind
+	log "starting postgres"
+	start_postgres
+	log "starting lightning nodes"
+	start_lightning
+
+	if (( fresh )); then
+		init_chain
+		init_lightning
+		init_captaind
+		init_bark_payer
+	else
+		start_captaind
+	fi
+	write_env
+	log "up"
+}
+
+stop_pid() {
+	local pidfile=$1
+	[ -e "$pidfile" ] || return 0
+	local pid
+	pid=$(cat "$pidfile")
+	if kill "$pid" 2> /dev/null; then
+		local i
+		for i in $(seq 50); do
+			kill -0 "$pid" 2> /dev/null || break
+			sleep 0.2
+		done
+	fi
+	rm -f "$pidfile"
+}
+
+cmd_down() {
+	stop_pid "$data/captaind/captaind.pid"
+	local node
+	for node in ln-payer ln-server; do
+		[ -e "$data/$node/lightningd.pid" ] && "$deps/clightning/bin/lightning-cli" \
+			--lightning-dir="$data/$node" stop > /dev/null 2>&1 || true
+		stop_pid "$data/$node/lightningd.pid"
+	done
+	if [ -e "$data/postgres/postmaster.pid" ]; then
+		"$deps/postgresql/bin/pg_ctl" -D "$data/postgres" -w stop > /dev/null
+	fi
+	btc stop > /dev/null 2>&1 || true
+	stop_pid "$data/bitcoind/bitcoind.pid"
+	log "down"
+}
+
+cmd_reset() {
+	cmd_down
+	rm -rf "$data" "$state/env"
+	log "removed $data"
+}
+
+cmd_status() {
+	printf 'bitcoind   '; btc getblockcount 2> /dev/null || echo down
+	printf 'ln-server  '; ln_server getinfo 2> /dev/null | json "d['id']" || echo down
+	printf 'ln-payer   '; ln_payer getinfo 2> /dev/null | json "d['id']" || echo down
+	printf 'captaind   '; captaind_rpc wallet > /dev/null 2>&1 && echo "up on 127.0.0.1:$ark_port" || echo down
+}
+
+# Pays a fresh bark wallet by Ark and by Lightning, then refreshes it
+# through a round.
+cmd_smoke() {
+	local dir
+	dir=$(mktemp -d "$data/smoke.XXXXXX")
+	receiver() { "$BARK_SRC/target/release/bark" --quiet --datadir "$dir" "$@"; }
+	spendable() { [ "$(receiver balance | json "d['spendable_sat']")" = "$1" ]; }
+	claimed() { receiver maintain > /dev/null 2>&1; spendable "$1"; }
+
+	receiver create --regtest --ark "http://127.0.0.1:$ark_port" \
+		--bitcoind "http://127.0.0.1:$btc_rpc_port" \
+		--bitcoind-user "$btc_user" --bitcoind-pass "$btc_pass" > /dev/null
+
+	log "smoke: Ark payment of 21000 sat"
+	bark_payer send "$(receiver address)" "21000 sat" > /dev/null
+	wait_for 30 claimed 21000
+
+	log "smoke: Lightning payment of 30000 sat"
+	local invoice
+	invoice=$(receiver lightning invoice "30000 sat" | json "d['invoice']")
+	ln_payer pay "$invoice" > "$dir/pay.log" 2>&1 &
+	wait_for 60 claimed 51000
+	wait
+
+	log "smoke: refresh through a round"
+	receiver refresh --all > /dev/null &
+	wait_for 30 captaind_rpc trigger-round
+	wait
+	mine 6
+	wait_for 60 claimed 51000
+
+	rm -rf "$dir"
+	log "smoke: passed"
+}
+
+usage() {
+	cat <<-EOF
+		Usage: $0 <command> [args]
+
+		  deps            build Postgres, CLN and plugins (Nix) and captaind, bark (cargo)
+		  up              start the stack, setting it up on first run
+		  down            stop the stack
+		  reset           stop the stack and delete its data
+		  status          show what is running
+		  mine [N]        mine N blocks (default 1)
+		  round           trigger an Ark round
+		  pay-invoice B   pay a BOLT11 invoice from ln-payer
+		  pay-ark A AMT   send AMT (e.g. "21000 sat") to an Ark address from the payer
+		  smoke           pay a fresh wallet by Ark and Lightning, then refresh it
+
+		  bitcoin-cli ... run bitcoin-cli against the stack (miner wallet: -rpcwallet=miner)
+		  ln-server ...   run lightning-cli against the Ark server's node
+		  ln-payer ...    run lightning-cli against the payer's node
+		  bark ...        run bark with the payer's wallet
+		  captaind-rpc .. run captaind rpc against the server
+
+		State lives in $state; ports start at $base (REGTEST_PORT_BASE).
+	EOF
+}
+
+case "${1:-help}" in
+	deps) cmd_deps ;;
+	up) cmd_up ;;
+	down) cmd_down ;;
+	reset) cmd_reset ;;
+	status) cmd_status ;;
+	smoke) cmd_smoke ;;
+	mine) mine "${2:-1}" ;;
+	round) captaind_rpc trigger-round ;;
+	pay-invoice) ln_payer pay "$2" ;;
+	pay-ark) bark_payer send "$2" "$3" ;;
+	bitcoin-cli) shift; btc "$@" ;;
+	ln-server) shift; ln_server "$@" ;;
+	ln-payer) shift; ln_payer "$@" ;;
+	bark) shift; bark_payer "$@" ;;
+	captaind-rpc) shift; captaind_rpc "$@" ;;
+	help|-h|--help) usage ;;
+	*) usage; exit 1 ;;
+esac
