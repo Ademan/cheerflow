@@ -41,6 +41,7 @@ ln_payer_port=$((base + 745))
 ark_port=$((base + 535))
 ark_admin_port=$((base + 536))
 ark_integration_port=$((base + 537))
+relay_port=$((base + 777))
 
 # The same credentials as Bark's test harness (testing/src/constants.rs).
 btc_user=test
@@ -151,6 +152,9 @@ cmd_deps() {
 	EOF
 	chmod +x "$deps/hold"
 
+	log "building strfry"
+	nix_cmd build "${nix_flags[@]}" --out-link "$deps/strfry" -f "$here/strfry.nix"
+
 	[ "$(git -C "$BARK_SRC" rev-parse HEAD)" = "$BARK_RELEASE_REV" ] \
 		|| die "$BARK_SRC is not at $BARK_RELEASE_REV"
 	log "building captaind and bark in $BARK_SRC"
@@ -163,7 +167,7 @@ check_deps() {
 	for f in "$deps/postgresql/bin/postgres" "$deps/clightning/bin/lightningd" \
 		"$deps/hold" "$deps/cln-plugins/cln-grpc" \
 		"$BARK_SRC/target/release/captaind" "$BARK_SRC/target/release/bark" \
-		"$BITCOIN_BIN/bitcoind"; do
+		"$deps/strfry/bin/strfry" "$BITCOIN_BIN/bitcoind"; do
 		[ -e "$f" ] || die "missing $f; run: $0 deps"
 	done
 }
@@ -352,6 +356,32 @@ write_captaind_config() {
 	EOF
 }
 
+# strfry with NIP-42 AUTH on. Everything not set here keeps strfry's
+# defaults, which many public relays also run with.
+start_strfry() {
+	local dir=$data/strfry
+	mkdir -p "$dir/db"
+	cat > "$dir/strfry.conf" <<-EOF
+		db = "$dir/db/"
+		relay {
+			bind = "127.0.0.1"
+			port = $relay_port
+			nofiles = 0
+			auth {
+				enabled = true
+				serviceUrl = "ws://127.0.0.1:$relay_port"
+			}
+		}
+	EOF
+	nohup "$deps/strfry/bin/strfry" --config="$dir/strfry.conf" relay > "$dir/log" 2>&1 &
+	echo $! > "$dir/strfry.pid"
+	wait_for 30 relay_info
+}
+
+relay_info() {
+	curl -sf -H 'Accept: application/nostr+json' "http://127.0.0.1:$relay_port"
+}
+
 start_captaind() {
 	local dir=$data/captaind
 	nohup "$BARK_SRC/target/release/captaind" start --config "$dir/config.toml" \
@@ -419,6 +449,7 @@ write_env() {
 		REGTEST_BITCOIND_USER=$btc_user
 		REGTEST_BITCOIND_PASS=$btc_pass
 		REGTEST_ARK_URL=http://127.0.0.1:$ark_port
+		REGTEST_RELAY_URL=ws://127.0.0.1:$relay_port
 		REGTEST_SCRIPT=$here/regtest
 	EOF
 	log "wrote $state/env"
@@ -436,6 +467,8 @@ cmd_up() {
 	start_postgres
 	log "starting lightning nodes"
 	start_lightning
+	log "starting strfry"
+	start_strfry
 
 	if (( fresh )); then
 		init_chain
@@ -466,6 +499,7 @@ stop_pid() {
 
 cmd_down() {
 	stop_pid "$data/captaind/captaind.pid"
+	stop_pid "$data/strfry/strfry.pid"
 	local node
 	for node in ln-payer ln-server; do
 		[ -e "$data/$node/lightningd.pid" ] && "$deps/clightning/bin/lightning-cli" \
@@ -490,6 +524,7 @@ cmd_status() {
 	printf 'bitcoind   '; btc getblockcount 2> /dev/null || echo down
 	printf 'ln-server  '; ln_server getinfo 2> /dev/null | json "d['id']" || echo down
 	printf 'ln-payer   '; ln_payer getinfo 2> /dev/null | json "d['id']" || echo down
+	printf 'strfry     '; relay_info > /dev/null && echo "up on ws://127.0.0.1:$relay_port" || echo down
 	printf 'captaind   '; captaind_rpc wallet > /dev/null 2>&1 && echo "up on 127.0.0.1:$ark_port" || echo down
 }
 
@@ -517,6 +552,9 @@ cmd_smoke() {
 	wait_for 60 claimed 51000
 	wait
 
+	log "smoke: relay advertises NIP-42"
+	relay_info | json "42 in d['supported_nips'] or sys.exit(1)" > /dev/null
+
 	log "smoke: refresh through a round"
 	receiver refresh --all > /dev/null &
 	wait_for 30 captaind_rpc trigger-round
@@ -532,7 +570,7 @@ usage() {
 	cat <<-EOF
 		Usage: $0 <command> [args]
 
-		  deps            build Postgres, CLN and plugins (Nix) and captaind, bark (cargo)
+		  deps            build Postgres, CLN and plugins, strfry (Nix) and captaind, bark (cargo)
 		  up              start the stack, setting it up on first run
 		  down            stop the stack
 		  reset           stop the stack and delete its data
@@ -541,7 +579,7 @@ usage() {
 		  round           trigger an Ark round
 		  pay-invoice B   pay a BOLT11 invoice from ln-payer
 		  pay-ark A AMT   send AMT (e.g. "21000 sat") to an Ark address from the payer
-		  smoke           pay a fresh wallet by Ark and Lightning, then refresh it
+		  smoke           pay a fresh wallet by Ark and Lightning, refresh it, check the relay
 
 		  bitcoin-cli ... run bitcoin-cli against the stack (miner wallet: -rpcwallet=miner)
 		  ln-server ...   run lightning-cli against the Ark server's node

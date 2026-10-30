@@ -6,12 +6,13 @@
 - Postgres, for the Ark server;
 - `ln-server`: Core Lightning with the `hold` and `cln-grpc` plugins, the Ark server's node;
 - captaind, the Ark server, with no fees and rounds only when triggered;
-- the payer side: `ln-payer`, a CLN node with a 0.5 BTC channel to `ln-server`, and a bark wallet with 5,000,000 sats boarded.
+- the payer side: `ln-payer`, a CLN node with a 0.5 BTC channel to `ln-server`, and a bark wallet with 5,000,000 sats boarded;
+- strfry, a Nostr relay, with NIP-42 AUTH on and otherwise strfry's defaults.
 
 ```
 contrib/regtest/regtest deps    # once: build the parts
 contrib/regtest/regtest up      # start, setting up on first run (about 20 s)
-contrib/regtest/regtest smoke   # pay a fresh wallet by Ark and Lightning, then refresh it
+contrib/regtest/regtest smoke   # pay a fresh wallet by Ark and Lightning, refresh it, check the relay
 contrib/regtest/regtest down
 ```
 
@@ -24,8 +25,13 @@ contrib/regtest/regtest down
 | bitcoind | 31.1 | a local build, `BITCOIN_BIN` (default `../bitcoin/build-v31.1/bin`) |
 | Postgres, Core Lightning, `hold`, `cln-grpc` | 17.11, 26.06.6, 0.3.3 | Bark's Nix flake at a pinned commit |
 | captaind, bark | 0.8.0 | `cargo build --locked` in a checkout of the `bark-0.8.0` tag |
+| strfry | 1.1.3 | `strfry.nix`: the same nixpkgs as the flake, with the source overridden |
 
 The flake is Bark's repository (`BARK_REPO`, default `../bark`) at commit `626c9b24`, pinned by narHash. That commit and every input in its `flake.lock` were fetched before the Nix and Lix security advisory of 2026-10-13. `deps` evaluates it without updating or writing the lock file, without `--impure`, and without accepting the flake's `nixConfig`, which would add Bark's binary cache. It builds only the derivations behind the dev shell's `POSTGRES_BINS`, `LIGHTNINGD_EXEC` and `LIGHTNINGD_PLUGIN_DIR`, not the whole shell. The `hold` plugin needs the dev shell's `LD_LIBRARY_PATH`, so `deps` writes a wrapper that sets only that for it.
+
+The nixpkgs in that flake has strfry 1.0.4, which has no NIP-42 AUTH; AUTH arrived in 1.1.0 and was fixed through 1.1.2. `strfry.nix` imports the same nixpkgs tarball as the flake's `flake.lock`, by narHash, and swaps in the 1.1.3 source, pinned by commit and hash. Only that source is newer than the pin, and it is built, not evaluated.
+
+strfry's defaults matter to cheerflow: events are limited to 65,536 bytes of JSON, and ephemeral events (such as the 21059 wraps) older than 60 seconds are rejected. The relay's AUTH `serviceUrl` is `ws://127.0.0.1:<port>`; strfry documents it as a `wss://` URL, and AUTH over plain `ws://` hasn't been tried yet.
 
 `deps` checks that `BARK_SRC` (default `../bark-0.8.0`) is at the `bark-0.8.0` commit before building captaind and bark. A worktree works:
 
