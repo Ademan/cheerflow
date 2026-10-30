@@ -13,5 +13,7 @@ bip39 = { workspace = true }
 bitcoin = { workspace = true }
 dirs = { workspace = true }
 lightning-invoice = { workspace = true }
+nostr = { workspace = true }
 nostr-sdk = { workspace = true }
+rusqlite = { workspace = true }
 tokio = { workspace = true }

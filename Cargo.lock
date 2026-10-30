@@ -1122,7 +1122,9 @@ dependencies = [
  "cheerflow-rates",
  "dirs 7.0.0",
  "lightning-invoice",
+ "nostr",
  "nostr-sdk",
+ "rusqlite",
  "tokio",
 ]
 
