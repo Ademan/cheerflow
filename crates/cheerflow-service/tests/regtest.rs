@@ -10,19 +10,29 @@ use std::time::{Duration, Instant};
 
 use bark::secret::Secret;
 use bark::{Config, Wallet};
+use bitcoin::bip32::Fingerprint;
 use bitcoin::{Amount, Network};
 use cheerflow_proto::amount::{Amount as RequestAmount, Sats};
+use cheerflow_proto::kind;
 use cheerflow_proto::reply::{ArkDestination, Bolt11, Invoice, Reply};
 use cheerflow_proto::request::{ReceivedRequest, Request};
+use cheerflow_proto::status::Status;
+use cheerflow_proto::wrap::{self, Randomness};
 use cheerflow_service::ledger::{DestinationState, Identity, Ledger, NewRequest};
+use cheerflow_service::outbox;
 use cheerflow_service::pool::{self, PoolSize};
 use cheerflow_service::reconcile;
+use cheerflow_service::relay::Relays;
 use cheerflow_service::startup::{self, LEDGER_FILE};
 use cheerflow_service::wallet::{self, Setup};
-use nostr::event::Kind;
+use nostr::event::{Event, EventBuilder, FinalizeEvent, Kind, Tag};
+use nostr::filter::Filter;
 use nostr::key::{Keys, PublicKey};
 use nostr::nips::nip01::Coordinate;
 use nostr::types::{RelayUrl, Timestamp};
+use nostr_sdk::authenticator::SignerAuthenticator;
+use nostr_sdk::client::{Client, ClientNotification};
+use nostr_sdk::prelude::StreamExt;
 
 /// The stack's settings, from `target/regtest/env`.
 fn stack() -> HashMap<String, String> {
@@ -121,13 +131,27 @@ fn record_request(
     ark: Option<String>,
     bolt11: Option<Bolt11>,
 ) -> String {
+    let service = Keys::generate().public_key();
+    let reply_key = Keys::generate().public_key();
+    record_request_to(ledger, service, reply_key, sats, ark, bolt11)
+}
+
+/// As [`record_request`], for a given service key and reply key.
+fn record_request_to(
+    ledger: &mut Ledger,
+    service: PublicKey,
+    reply_key: PublicKey,
+    sats: u64,
+    ark: Option<String>,
+    bolt11: Option<Bolt11>,
+) -> String {
     let request = Request {
         payer: Keys::generate().public_key(),
         created_at: Timestamp::now(),
-        service: Keys::generate().public_key(),
+        service,
         endpoint: Coordinate::new(Kind::from_u16(32842), Keys::generate().public_key())
             .identifier("main"),
-        reply_key: Keys::generate().public_key(),
+        reply_key,
         amount: RequestAmount::Btc(Sats::new(sats).unwrap()),
         name: None,
         live_event: None,
@@ -490,4 +514,188 @@ async fn startup_repairs_what_happened_while_down() {
             .await
             .is_err()
     );
+}
+
+fn relay_url() -> RelayUrl {
+    RelayUrl::parse(&stack()["REGTEST_RELAY_URL"]).unwrap()
+}
+
+/// A client for a viewer, authenticating as `keys` if the relay asks.
+async fn viewer(keys: &Keys) -> Client {
+    let client = Client::builder()
+        .authenticator(SignerAuthenticator::new(keys.clone()))
+        .build();
+    client.add_relay(relay_url()).await.unwrap();
+    client.connect().and_wait(Duration::from_secs(10)).await;
+    client
+}
+
+/// The next event a client's subscriptions deliver, within 10 s.
+async fn next_event(client: &Client) -> Event {
+    let mut notifications = client.notifications();
+    let next = async {
+        loop {
+            if let Some(ClientNotification::Event { event, .. }) = notifications.next().await {
+                return *event;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), next)
+        .await
+        .expect("no event in time")
+}
+
+/// A request wrapped to the service key reaches the service's relay runner.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn relays_deliver_wraps_to_the_service() {
+    let service = Keys::generate();
+    let mut relays = Relays::connect(&service, &[relay_url()], Timestamp::now())
+        .await
+        .unwrap();
+
+    let payer = Keys::generate();
+    let request = Request {
+        payer: payer.public_key(),
+        created_at: Timestamp::now(),
+        service: service.public_key(),
+        endpoint: Coordinate::new(Kind::from_u16(32842), Keys::generate().public_key())
+            .identifier("main"),
+        reply_key: Keys::generate().public_key(),
+        amount: RequestAmount::Btc(Sats::new(21_000).unwrap()),
+        name: None,
+        live_event: None,
+        message: "gm".to_owned(),
+    };
+    let rumor = request.to_rumor();
+    let sent = wrap::seal_and_wrap(
+        &payer,
+        rumor.clone(),
+        service.public_key(),
+        Timestamp::now(),
+        &Randomness::generate(),
+    )
+    .unwrap()
+    .sign(&wrap::random_bytes());
+    let client = viewer(&Keys::generate()).await;
+    let output = client.send_event(&sent).to([relay_url()]).await.unwrap();
+    assert!(output.failed.is_empty(), "{:?}", output.failed);
+
+    let received = tokio::time::timeout(Duration::from_secs(10), relays.next_wrap())
+        .await
+        .expect("no wrap in time")
+        .unwrap();
+    assert_eq!(received.id, sent.id);
+    let opened = wrap::open(&service, &received).unwrap();
+    assert_eq!(opened.author, payer.public_key());
+    assert_eq!(opened.rumor.compute_id(), rumor.compute_id());
+    client.shutdown().await;
+    relays.shutdown().await;
+}
+
+/// A reply in the outbox reaches the viewer once, sealed by the service key;
+/// the heartbeat publishes an accepting status.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn outbox_sends_each_reply_once() {
+    let dir = TempDir::new("outbox");
+    let service = Keys::generate();
+    let identity = Identity {
+        network: Network::Regtest,
+        bark_fingerprint: Fingerprint::from_hex("01020304").unwrap(),
+        service_pubkey: service.public_key(),
+    };
+    let mut ledger = Ledger::open(&dir.0.join("cheerflow.sqlite3"), &identity).unwrap();
+    ledger
+        .add_to_pool(0, "tark1test", Timestamp::now())
+        .unwrap();
+    let reply_keys = Keys::generate();
+    let request = record_request_to(
+        &mut ledger,
+        service.public_key(),
+        reply_keys.public_key(),
+        21_000,
+        Some("tark1test".to_owned()),
+        None,
+    );
+
+    let client = viewer(&reply_keys).await;
+    let filter = Filter::new()
+        .kind(kind::WRAP)
+        .pubkey(reply_keys.public_key());
+    client.subscribe(filter).await.unwrap();
+    let relays = Relays::connect(&service, &[relay_url()], Timestamp::now())
+        .await
+        .unwrap();
+
+    let flushed = outbox::flush(&ledger, &relays, &service, Timestamp::now())
+        .await
+        .unwrap();
+    assert_eq!((flushed.sent, flushed.failed), (1, 0));
+    let wrap = next_event(&client).await;
+    let opened = wrap::open(&reply_keys, &wrap).unwrap();
+    assert_eq!(opened.author, service.public_key());
+    let reply = Reply::from_rumor(&opened.rumor).unwrap();
+    assert_eq!(reply.request.to_hex(), request);
+
+    let again = outbox::flush(&ledger, &relays, &service, Timestamp::now())
+        .await
+        .unwrap();
+    assert_eq!((again.sent, again.failed), (0, 0));
+
+    let published = relays.heartbeat(Timestamp::now()).await.unwrap();
+    assert_eq!(
+        published.accepted,
+        [relay_url()],
+        "{:?}",
+        published.rejected
+    );
+    let filter = Filter::new()
+        .kind(kind::STATUS)
+        .author(service.public_key());
+    let statuses = client
+        .fetch_events(filter)
+        .timeout(Duration::from_secs(10))
+        .await
+        .unwrap();
+    let status = Status::from_event(statuses.iter().next().expect("no status")).unwrap();
+    assert!(status.is_accepting(Timestamp::now()));
+    client.shutdown().await;
+    relays.shutdown().await;
+}
+
+/// The relay runner answers NIP-42 AUTH with the service key. strfry asks
+/// for AUTH only when a NIP-70 protected event is published, so the test
+/// publishes one; a client without an authenticator is refused.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn relays_authenticate_with_the_service_key() {
+    let service = Keys::generate();
+    let protected = EventBuilder::new(Kind::TextNote, "cheerflow auth test")
+        .tag(Tag::parse(["-"]).unwrap())
+        .finalize(&service)
+        .unwrap();
+
+    let anonymous = Client::default();
+    anonymous.add_relay(relay_url()).await.unwrap();
+    anonymous.connect().and_wait(Duration::from_secs(10)).await;
+    let output = anonymous
+        .send_event(&protected)
+        .to([relay_url()])
+        .await
+        .unwrap();
+    assert!(output.success.is_empty(), "accepted without AUTH");
+    anonymous.shutdown().await;
+
+    let relays = Relays::connect(&service, &[relay_url()], Timestamp::now())
+        .await
+        .unwrap();
+    let published = relays.publish(&protected, &[relay_url()]).await.unwrap();
+    assert_eq!(
+        published.accepted,
+        [relay_url()],
+        "{:?}",
+        published.rejected
+    );
+    relays.shutdown().await;
 }

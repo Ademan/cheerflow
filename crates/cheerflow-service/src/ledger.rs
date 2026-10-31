@@ -198,6 +198,19 @@ impl DestinationState {
     }
 }
 
+/// A reply waiting in the outbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingReply {
+    pub id: i64,
+    pub request_id: String,
+    /// The invoice rumor, JSON, exactly as recorded.
+    pub rumor: String,
+    /// The key to wrap the reply to.
+    pub reply_key: String,
+    pub relays: Vec<String>,
+    pub attempts: u32,
+}
+
 /// An incoming Bark movement, as reconcile reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingMovement {
@@ -559,6 +572,87 @@ impl Ledger {
         }
         tx.commit()?;
         Ok(expired.len() as u32)
+    }
+
+    /// Replies not yet sent whose invoice is still valid for at least
+    /// `margin` seconds after `now`, oldest first. One closer to expiry isn't
+    /// worth sending: the request expires unanswered (crash point C).
+    pub fn pending_replies(
+        &self,
+        now: Timestamp,
+        margin: u64,
+    ) -> anyhow::Result<Vec<PendingReply>> {
+        let mut statement = self.conn.prepare(
+            "SELECT o.id, o.request_id, i.rumor, r.reply_pubkey, o.payload, o.attempts
+             FROM outbox o
+             JOIN invoices i ON i.request_id = o.request_id
+             JOIN requests r ON r.request_id = o.request_id
+             WHERE o.done_at IS NULL AND o.kind = 'reply' AND i.expires_at >= ?1
+             ORDER BY o.id",
+        )?;
+        let rows = statement.query_map(params![secs(now) + margin as i64], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get::<_, String>(4)?,
+                row.get(5)?,
+            ))
+        })?;
+        let mut replies = Vec::new();
+        for row in rows {
+            let (id, request_id, rumor, reply_key, payload, attempts) = row?;
+            let payload: serde_json::Value = serde_json::from_str(&payload)?;
+            let relays = payload["relays"]
+                .as_array()
+                .context("an outbox reply without relays")?
+                .iter()
+                .map(|relay| relay.as_str().map(str::to_owned))
+                .collect::<Option<_>>()
+                .context("an outbox relay that isn't a string")?;
+            replies.push(PendingReply {
+                id,
+                request_id,
+                rumor,
+                reply_key,
+                relays,
+                attempts,
+            });
+        }
+        Ok(replies)
+    }
+
+    /// Records that a reply reached at least one relay.
+    pub fn reply_sent(&self, id: i64, relays: &[String], now: Timestamp) -> anyhow::Result<()> {
+        self.reply_attempt(id, now, true, json!({ "relays": relays }))
+    }
+
+    /// Records that no relay accepted a reply; it stays in the outbox.
+    pub fn reply_failed(&self, id: i64, error: &str, now: Timestamp) -> anyhow::Result<()> {
+        self.reply_attempt(id, now, false, json!({ "error": error }))
+    }
+
+    fn reply_attempt(
+        &self,
+        id: i64,
+        now: Timestamp,
+        sent: bool,
+        detail: serde_json::Value,
+    ) -> anyhow::Result<()> {
+        let request_id: String = self.conn.query_row(
+            "UPDATE outbox SET attempts = attempts + 1, last_attempt = ?2,
+                               done_at = CASE WHEN ?3 THEN ?2 ELSE done_at END
+             WHERE id = ?1 RETURNING request_id",
+            params![id, secs(now), sent],
+            |row| row.get(0),
+        )?;
+        let kind = if sent { "reply_sent" } else { "reply_failed" };
+        self.conn.execute(
+            "INSERT INTO events (at, kind, request_id, detail) VALUES (?1, ?2, ?3, ?4)",
+            params![secs(now), kind, request_id, detail.to_string()],
+        )?;
+        Ok(())
     }
 
     /// Records an incoming Bark movement in the payment history, attributing
@@ -1430,7 +1524,10 @@ mod tests {
             &[(Method::Ark, Some("tark-3"), 4762)],
         );
         ledger.record_movement(&by_ark, LATER).unwrap();
-        assert_eq!(ledger.cancel_requested().unwrap(), std::slice::from_ref(&hash));
+        assert_eq!(
+            ledger.cancel_requested().unwrap(),
+            std::slice::from_ref(&hash)
+        );
 
         ledger.receive_cancelled(&hash, LATER).unwrap();
         assert_eq!(
@@ -1450,5 +1547,48 @@ mod tests {
             ledger.lightning_state(&hash).unwrap(),
             Some(DestinationState::Paid)
         );
+    }
+
+    #[test]
+    fn replies_wait_in_the_outbox_until_sent() {
+        let temp = TempLedger::new("outbox");
+        let mut ledger = with_pool(&temp);
+        let (request_id, _) = invoiced(&mut ledger);
+
+        let pending = ledger.pending_replies(LATER, 120).unwrap();
+        assert_eq!(pending.len(), 1);
+        let reply = &pending[0];
+        assert_eq!(reply.request_id, request_id);
+        assert_eq!(reply.relays, ["ws://127.0.0.1:28777"]);
+        assert_eq!(reply.reply_key, keys(4).public_key().to_hex());
+        let stored: String = ledger
+            .conn
+            .query_row("SELECT rumor FROM invoices", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(reply.rumor, stored);
+
+        // The invoice expires at NOW + 600: too close to bother at NOW + 481.
+        assert_eq!(
+            ledger
+                .pending_replies(Timestamp::from_secs(NOW + 480), 120)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            ledger
+                .pending_replies(Timestamp::from_secs(NOW + 481), 120)
+                .unwrap()
+                .is_empty()
+        );
+
+        ledger.reply_failed(reply.id, "no relay", LATER).unwrap();
+        let pending = ledger.pending_replies(LATER, 120).unwrap();
+        assert_eq!(pending[0].attempts, 1);
+
+        ledger
+            .reply_sent(reply.id, &["ws://127.0.0.1:28777".to_owned()], LATER)
+            .unwrap();
+        assert!(ledger.pending_replies(LATER, 120).unwrap().is_empty());
     }
 }
