@@ -8,6 +8,7 @@ use anyhow::{Context, bail};
 use bitcoin::Network;
 use bitcoin::bip32::Fingerprint;
 use cheerflow_proto::amount::Denomination;
+use cheerflow_proto::method::Method;
 use cheerflow_proto::reply::{Reply, ReplyBody};
 use cheerflow_proto::request::ReceivedRequest;
 use nostr::event::EventId;
@@ -79,9 +80,13 @@ CREATE INDEX destinations_request ON destinations (request_id);
 CREATE UNIQUE INDEX destinations_key_index ON destinations (key_index);
 
 -- Every incoming Bark movement, attributed or not: the payment history that
--- consumers (Streamlabs, notifications, receipts) read.
+-- consumers (Streamlabs, notifications, receipts) read. One row per place a
+-- movement says it was received on, since one Ark movement can pay several
+-- of our addresses.
 CREATE TABLE payments (
-    movement_id    INTEGER PRIMARY KEY,
+    movement_id    INTEGER NOT NULL,
+    -- The Ark address or Lightning payment hash; empty when Bark gave none.
+    received_on    TEXT NOT NULL,
     method         TEXT NOT NULL CHECK (method IN ('ark', 'lightning')),
     destination_id INTEGER REFERENCES destinations,
     sats           INTEGER NOT NULL,
@@ -89,7 +94,8 @@ CREATE TABLE payments (
                        ('pending', 'successful', 'failed', 'cancelled')),
     first_seen_at  INTEGER NOT NULL,
     updated_at     INTEGER NOT NULL,
-    movement       TEXT NOT NULL
+    movement       TEXT NOT NULL,
+    PRIMARY KEY (movement_id, received_on)
 );
 CREATE INDEX payments_destination ON payments (destination_id);
 
@@ -145,6 +151,45 @@ pub struct Ledger {
 pub struct PoolAddress {
     pub key_index: u32,
     pub address: String,
+}
+
+/// What Bark says became of a movement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarkStatus {
+    Pending,
+    Successful,
+    Failed,
+    Cancelled,
+}
+
+impl BarkStatus {
+    fn name(self) -> &'static str {
+        match self {
+            BarkStatus::Pending => "pending",
+            BarkStatus::Successful => "successful",
+            BarkStatus::Failed => "failed",
+            BarkStatus::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// An incoming Bark movement, as reconcile reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingMovement {
+    pub id: u32,
+    pub status: BarkStatus,
+    pub received_on: Vec<ReceivedOn>,
+    /// The movement as Bark gave it, JSON.
+    pub json: String,
+}
+
+/// Where an incoming movement says it was paid, and how much.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceivedOn {
+    pub method: Method,
+    /// The Ark address or the Lightning payment hash (hex), if Bark gave one.
+    pub on: Option<String>,
+    pub sats: u64,
 }
 
 /// A request about to be answered with an invoice: everything pipeline step
@@ -385,6 +430,146 @@ impl Ledger {
         tx.commit()?;
         Ok(())
     }
+
+    /// Records an incoming Bark movement in the payment history, attributing
+    /// each part to the destination it paid, if any (`ledger-and-recovery.md`
+    /// §6 step 5). A status only moves forward from pending. When a request's
+    /// successful payments cover its invoice, the request is paid and its
+    /// unpaid Lightning receive is marked for cancelling (C1). Recording the
+    /// same movement again changes nothing. Returns how many parts were new
+    /// or changed.
+    pub fn record_movement(
+        &mut self,
+        movement: &IncomingMovement,
+        now: Timestamp,
+    ) -> anyhow::Result<u32> {
+        let now = secs(now);
+        let status = movement.status.name();
+        let tx = self.conn.transaction()?;
+        let mut changed = 0;
+        for part in &movement.received_on {
+            let on = part.on.as_deref().unwrap_or("");
+            let stored: Option<(String, Option<i64>)> = tx
+                .query_row(
+                    "SELECT bark_status, destination_id FROM payments
+                     WHERE movement_id = ?1 AND received_on = ?2",
+                    params![movement.id, on],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let destination = match stored {
+                None => {
+                    let destination = match &part.on {
+                        Some(on) => find_destination(&tx, part.method, on)?,
+                        None => None,
+                    };
+                    tx.execute(
+                        "INSERT INTO payments (movement_id, received_on, method, destination_id,
+                                               sats, bark_status, first_seen_at, updated_at,
+                                               movement)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+                        params![
+                            movement.id,
+                            on,
+                            part.method.name(),
+                            destination,
+                            part.sats,
+                            status,
+                            now,
+                            movement.json,
+                        ],
+                    )?;
+                    destination
+                }
+                Some((stored, destination)) if stored == "pending" && stored != status => {
+                    tx.execute(
+                        "UPDATE payments SET bark_status = ?3, updated_at = ?4, movement = ?5
+                         WHERE movement_id = ?1 AND received_on = ?2",
+                        params![movement.id, on, status, now, movement.json],
+                    )?;
+                    destination
+                }
+                Some(_) => continue,
+            };
+            changed += 1;
+            tx.execute(
+                "INSERT INTO events (at, kind, request_id, detail)
+                 VALUES (?1, 'payment', (SELECT request_id FROM destinations WHERE id = ?2), ?3)",
+                params![
+                    now,
+                    destination,
+                    json!({
+                        "movement": movement.id,
+                        "received_on": on,
+                        "method": part.method.name(),
+                        "sats": part.sats,
+                        "status": status,
+                        "destination": destination,
+                    })
+                    .to_string(),
+                ],
+            )?;
+            if let (BarkStatus::Successful, Some(destination)) = (movement.status, destination) {
+                settle(&tx, destination, now)?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+}
+
+/// The destination a payment paid: by address for Ark, by payment hash for
+/// Lightning.
+fn find_destination(tx: &Transaction<'_>, method: Method, on: &str) -> anyhow::Result<Option<i64>> {
+    let query = match method {
+        Method::Ark => {
+            "SELECT d.id FROM destinations d JOIN address_pool a ON a.key_index = d.key_index
+             WHERE a.address = ?1"
+        }
+        Method::Lightning => "SELECT id FROM destinations WHERE payment_hash = ?1",
+    };
+    Ok(tx
+        .query_row(query, params![on], |row| row.get(0))
+        .optional()?)
+}
+
+/// Marks a destination paid after a successful payment, and its request paid
+/// once successful payments cover the invoice.
+fn settle(tx: &Transaction<'_>, destination: i64, now: i64) -> anyhow::Result<()> {
+    // A Lightning payment that beat its cancel is still paid (C1).
+    tx.execute(
+        "UPDATE destinations SET state = 'paid', updated_at = ?2
+         WHERE id = ?1 AND state IN ('active', 'cancel_requested')",
+        params![destination, now],
+    )?;
+    let (request_id, paid, invoiced, state): (String, i64, i64, String) = tx.query_row(
+        "SELECT r.request_id,
+                (SELECT coalesce(sum(p.sats), 0) FROM payments p
+                 JOIN destinations d ON d.id = p.destination_id
+                 WHERE d.request_id = r.request_id AND p.bark_status = 'successful'),
+                i.sats, r.state
+         FROM requests r JOIN invoices i ON i.request_id = r.request_id
+         WHERE r.request_id = (SELECT request_id FROM destinations WHERE id = ?1)",
+        params![destination],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    if paid < invoiced || state == "paid" {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE requests SET state = 'paid' WHERE request_id = ?1",
+        params![request_id],
+    )?;
+    tx.execute(
+        "UPDATE destinations SET state = 'cancel_requested', updated_at = ?2
+         WHERE request_id = ?1 AND method = 'lightning' AND state = 'active'",
+        params![request_id, now],
+    )?;
+    tx.execute(
+        "INSERT INTO events (at, kind, request_id, detail) VALUES (?1, 'paid', ?2, ?3)",
+        params![now, request_id, json!({ "sats": paid }).to_string()],
+    )?;
+    Ok(())
 }
 
 /// Moves a free pool address to assigned, returning its key index.
@@ -846,5 +1031,209 @@ mod tests {
                 .is_err()
         );
         assert_eq!(count(&ledger, "requests"), 0);
+    }
+
+    /// Records a USD request for 4762 sats offering `tark-3` and a Lightning
+    /// invoice, returning the request id and the invoice's payment hash.
+    fn invoiced(ledger: &mut Ledger) -> (String, String) {
+        let (received, rumor) = request_for("5.00", "USD");
+        let bolt11 = bolt11(4762, 5);
+        let payment_hash = bolt11.invoice().payment_hash().to_string();
+        let reply = invoice_reply(
+            &received,
+            Invoice {
+                amount: Sats::new(4762).unwrap(),
+                bolt11: Some(bolt11),
+                ark: vec![ark("tark-3")],
+                quotes: vec![usd_quote()],
+                expiration: Timestamp::from_secs(NOW + 600),
+            },
+        );
+        ledger
+            .record_request(&NewRequest {
+                received: &received,
+                rumor: &rumor,
+                received_at: Timestamp::from_secs(NOW),
+                reply: &reply,
+                relays: &relays(),
+            })
+            .unwrap();
+        (received.id.to_hex(), payment_hash)
+    }
+
+    fn movement(
+        id: u32,
+        status: BarkStatus,
+        parts: &[(Method, Option<&str>, u64)],
+    ) -> IncomingMovement {
+        IncomingMovement {
+            id,
+            status,
+            received_on: parts
+                .iter()
+                .map(|(method, on, sats)| ReceivedOn {
+                    method: *method,
+                    on: on.map(str::to_owned),
+                    sats: *sats,
+                })
+                .collect(),
+            json: format!("{{\"id\":{id}}}"),
+        }
+    }
+
+    fn request_state(ledger: &Ledger, request_id: &str) -> String {
+        ledger
+            .conn
+            .query_row(
+                "SELECT state FROM requests WHERE request_id = ?1",
+                params![request_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn destination_states(ledger: &Ledger) -> Vec<(String, String)> {
+        ledger
+            .conn
+            .prepare("SELECT method, state FROM destinations ORDER BY method")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn states(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(method, state)| (method.to_string(), state.to_string()))
+            .collect()
+    }
+
+    const LATER: Timestamp = Timestamp::from_secs(NOW + 60);
+
+    #[test]
+    fn an_ark_payment_covering_the_invoice_pays_the_request() {
+        let temp = TempLedger::new("ark-paid");
+        let mut ledger = with_pool(&temp);
+        let (request_id, _) = invoiced(&mut ledger);
+
+        let partial = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-3"), 2000)],
+        );
+        assert_eq!(ledger.record_movement(&partial, LATER).unwrap(), 1);
+        assert_eq!(request_state(&ledger, &request_id), "open");
+        assert_eq!(
+            destination_states(&ledger),
+            states(&[("ark", "paid"), ("lightning", "active")])
+        );
+
+        let rest = movement(
+            2,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-3"), 2762)],
+        );
+        assert_eq!(ledger.record_movement(&rest, LATER).unwrap(), 1);
+        assert_eq!(request_state(&ledger, &request_id), "paid");
+        // C1: the Lightning receive is to be cancelled.
+        assert_eq!(
+            destination_states(&ledger),
+            states(&[("ark", "paid"), ("lightning", "cancel_requested")])
+        );
+
+        // Recording again changes nothing.
+        assert_eq!(ledger.record_movement(&partial, LATER).unwrap(), 0);
+        assert_eq!(ledger.record_movement(&rest, LATER).unwrap(), 0);
+        assert_eq!(count(&ledger, "payments"), 2);
+    }
+
+    #[test]
+    fn a_lightning_payment_moves_from_pending_to_successful() {
+        let temp = TempLedger::new("lightning");
+        let mut ledger = with_pool(&temp);
+        let (request_id, hash) = invoiced(&mut ledger);
+
+        let pending = movement(
+            1,
+            BarkStatus::Pending,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        assert_eq!(ledger.record_movement(&pending, LATER).unwrap(), 1);
+        assert_eq!(request_state(&ledger, &request_id), "open");
+
+        let done = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        assert_eq!(ledger.record_movement(&done, LATER).unwrap(), 1);
+        assert_eq!(request_state(&ledger, &request_id), "paid");
+        assert_eq!(
+            destination_states(&ledger),
+            states(&[("ark", "active"), ("lightning", "paid")])
+        );
+
+        // A terminal status doesn't move back.
+        assert_eq!(ledger.record_movement(&pending, LATER).unwrap(), 0);
+        assert_eq!(count(&ledger, "payments"), 1);
+    }
+
+    #[test]
+    fn a_lightning_payment_that_beats_its_cancel_is_recorded() {
+        let temp = TempLedger::new("race");
+        let mut ledger = with_pool(&temp);
+        let (request_id, hash) = invoiced(&mut ledger);
+
+        let by_ark = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-3"), 4762)],
+        );
+        ledger.record_movement(&by_ark, LATER).unwrap();
+        let by_lightning = movement(
+            2,
+            BarkStatus::Successful,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        assert_eq!(ledger.record_movement(&by_lightning, LATER).unwrap(), 1);
+        assert_eq!(request_state(&ledger, &request_id), "paid");
+        assert_eq!(
+            destination_states(&ledger),
+            states(&[("ark", "paid"), ("lightning", "paid")])
+        );
+    }
+
+    #[test]
+    fn unknown_payments_are_kept_unattributed() {
+        let temp = TempLedger::new("unknown");
+        let mut ledger = with_pool(&temp);
+        invoiced(&mut ledger);
+
+        // One movement paying our address and one we never offered, then an
+        // Ark receive Bark couldn't match to an address.
+        let mixed = movement(
+            1,
+            BarkStatus::Successful,
+            &[
+                (Method::Ark, Some("tark-3"), 100),
+                (Method::Ark, Some("tark-4"), 200),
+            ],
+        );
+        assert_eq!(ledger.record_movement(&mixed, LATER).unwrap(), 2);
+        let bare = movement(2, BarkStatus::Successful, &[(Method::Ark, None, 300)]);
+        assert_eq!(ledger.record_movement(&bare, LATER).unwrap(), 1);
+
+        let unattributed: i64 = ledger
+            .conn
+            .query_row(
+                "SELECT count(*) FROM payments WHERE destination_id IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unattributed, 2);
+        assert_eq!(count(&ledger, "payments"), 3);
     }
 }

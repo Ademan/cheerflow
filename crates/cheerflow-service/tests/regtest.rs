@@ -4,15 +4,23 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use bark::Config;
 use bark::secret::Secret;
+use bark::{Config, Wallet};
 use bitcoin::{Amount, Network};
-use cheerflow_service::ledger::{Identity, Ledger};
+use cheerflow_proto::amount::{Amount as RequestAmount, Sats};
+use cheerflow_proto::reply::{ArkDestination, Bolt11, Invoice, Reply};
+use cheerflow_proto::request::{ReceivedRequest, Request};
+use cheerflow_service::ledger::{Identity, Ledger, NewRequest};
 use cheerflow_service::pool::{self, PoolSize};
+use cheerflow_service::reconcile;
 use cheerflow_service::wallet::{self, Setup};
-use nostr::key::PublicKey;
-use nostr::types::Timestamp;
+use nostr::event::Kind;
+use nostr::key::{Keys, PublicKey};
+use nostr::nips::nip01::Coordinate;
+use nostr::types::{RelayUrl, Timestamp};
 
 /// The stack's settings, from `target/regtest/env`.
 fn stack() -> HashMap<String, String> {
@@ -63,6 +71,111 @@ impl Drop for TempDir {
     }
 }
 
+/// A fresh regtest wallet and its ledger, and the ledger's path.
+async fn wallet_and_ledger(dir: &TempDir) -> (Wallet, Ledger, PathBuf) {
+    let wallet = wallet::create_with(&dir.0.join("bark"), &setup())
+        .await
+        .unwrap();
+    let ledger_path = dir.0.join("cheerflow.sqlite3");
+    let identity = Identity {
+        network: Network::Regtest,
+        bark_fingerprint: wallet.fingerprint(),
+        // A placeholder: the service key's path is still tentative.
+        service_pubkey: PublicKey::from_hex(
+            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        )
+        .unwrap(),
+    };
+    let ledger = Ledger::open(&ledger_path, &identity).unwrap();
+    (wallet, ledger, ledger_path)
+}
+
+/// The stack's script, e.g. with `pay-ark <address> "21000 sat"`.
+fn script(args: &[&str]) -> Command {
+    let mut command = Command::new(&stack()["REGTEST_SCRIPT"]);
+    command.args(args);
+    command
+}
+
+/// Records a BTC request for `sats`, answered with `ark` and `bolt11`.
+/// Returns the request id.
+fn record_request(
+    ledger: &mut Ledger,
+    sats: u64,
+    ark: Option<String>,
+    bolt11: Option<Bolt11>,
+) -> String {
+    let request = Request {
+        payer: Keys::generate().public_key(),
+        created_at: Timestamp::now(),
+        service: Keys::generate().public_key(),
+        endpoint: Coordinate::new(Kind::from_u16(32842), Keys::generate().public_key())
+            .identifier("main"),
+        reply_key: Keys::generate().public_key(),
+        amount: RequestAmount::Btc(Sats::new(sats).unwrap()),
+        name: None,
+        live_event: None,
+        message: String::new(),
+    };
+    let rumor = request.to_rumor();
+    let received = ReceivedRequest {
+        id: rumor.compute_id(),
+        request,
+    };
+    let invoice = Invoice {
+        amount: Sats::new(sats).unwrap(),
+        bolt11,
+        ark: ark
+            .into_iter()
+            .map(|address| ArkDestination {
+                address,
+                label: None,
+            })
+            .collect(),
+        quotes: Vec::new(),
+        expiration: Timestamp::from_secs(Timestamp::now().as_secs() + 600),
+    };
+    let reply = Reply::invoice(&received.reply_target(), Timestamp::now(), invoice);
+    ledger
+        .record_request(&NewRequest {
+            received: &received,
+            rumor: &rumor.as_json(),
+            received_at: Timestamp::now(),
+            reply: &reply,
+            relays: &[RelayUrl::parse(&stack()["REGTEST_RELAY_URL"]).unwrap()],
+        })
+        .unwrap();
+    received.id.to_hex()
+}
+
+/// A request's state and its payments' method, sats and status, from the
+/// ledger file.
+fn paid(path: &Path, request_id: &str) -> (String, Vec<(String, i64, String)>) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let state = conn
+        .query_row(
+            "SELECT state FROM requests WHERE request_id = ?1",
+            [request_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut statement = conn
+        .prepare(
+            "SELECT p.method, p.sats, p.bark_status FROM payments p
+             JOIN destinations d ON d.id = p.destination_id
+             WHERE d.request_id = ?1 ORDER BY p.movement_id",
+        )
+        .unwrap();
+    let payments = statement
+        .query_map([request_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    (state, payments)
+}
+
 /// The pool's key indices and addresses, in index order.
 fn pool_rows(path: &Path) -> Vec<(u32, String)> {
     let conn = rusqlite::Connection::open(path).unwrap();
@@ -82,20 +195,7 @@ fn pool_rows(path: &Path) -> Vec<(u32, String)> {
 #[ignore = "needs the regtest stack"]
 async fn pool_matches_bark() {
     let dir = TempDir::new("pool");
-    let wallet = wallet::create_with(&dir.0.join("bark"), &setup())
-        .await
-        .unwrap();
-    let ledger_path = dir.0.join("cheerflow.sqlite3");
-    let identity = Identity {
-        network: Network::Regtest,
-        bark_fingerprint: wallet.fingerprint(),
-        // A placeholder: the service key's path is still tentative.
-        service_pubkey: PublicKey::from_hex(
-            "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
-        )
-        .unwrap(),
-    };
-    let ledger = Ledger::open(&ledger_path, &identity).unwrap();
+    let (wallet, ledger, ledger_path) = wallet_and_ledger(&dir).await;
 
     let first = PoolSize::new(3, 3, 250).unwrap();
     assert_eq!(
@@ -144,4 +244,77 @@ async fn pool_matches_bark() {
         .cancel_lightning_receive(receive.payment_hash)
         .await
         .unwrap();
+}
+
+/// Payments by Ark and by Lightning reach the ledger, attributed to the
+/// requests they paid, and reconciling again changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn reconcile_attributes_payments() {
+    let dir = TempDir::new("reconcile");
+    let (wallet, mut ledger, ledger_path) = wallet_and_ledger(&dir).await;
+    let size = PoolSize::new(2, 2, 250).unwrap();
+    pool::top_up(&wallet, &ledger, size, Timestamp::now())
+        .await
+        .unwrap();
+
+    let address = ledger.free_address().unwrap().unwrap().address;
+    let by_ark = record_request(&mut ledger, 21_000, Some(address.clone()), None);
+    let invoice = wallet
+        .bolt11_invoice(
+            Amount::from_sat(30_000),
+            Some("reconcile test".to_owned()),
+            None,
+        )
+        .await
+        .unwrap();
+    let by_lightning = record_request(
+        &mut ledger,
+        30_000,
+        None,
+        Some(Bolt11::parse(&invoice.to_string()).unwrap()),
+    );
+
+    let status = script(&["pay-ark", &address, "21000 sat"])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    // Settles only once the wallet claims the payment.
+    let mut payer = script(&["pay-invoice", &invoice.to_string()])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        wallet.sync().await;
+        reconcile::payments(&wallet, &mut ledger, Timestamp::now())
+            .await
+            .unwrap();
+        if paid(&ledger_path, &by_ark).0 == "paid" && paid(&ledger_path, &by_lightning).0 == "paid"
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not paid in time");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(payer.wait().unwrap().success());
+
+    assert_eq!(
+        paid(&ledger_path, &by_ark).1,
+        [("ark".to_owned(), 21_000, "successful".to_owned())]
+    );
+    let lightning = paid(&ledger_path, &by_lightning).1;
+    assert_eq!(lightning.len(), 1, "{lightning:?}");
+    assert_eq!(
+        (lightning[0].0.as_str(), lightning[0].2.as_str()),
+        ("lightning", "successful")
+    );
+    assert!(lightning[0].1 >= 30_000, "{lightning:?}");
+
+    let again = reconcile::payments(&wallet, &mut ledger, Timestamp::now())
+        .await
+        .unwrap();
+    assert_eq!(again, 0);
 }
