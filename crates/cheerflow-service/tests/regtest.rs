@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bark::secret::Secret;
@@ -16,6 +17,7 @@ use cheerflow_proto::request::{ReceivedRequest, Request};
 use cheerflow_service::ledger::{DestinationState, Identity, Ledger, NewRequest};
 use cheerflow_service::pool::{self, PoolSize};
 use cheerflow_service::reconcile;
+use cheerflow_service::startup::{self, LEDGER_FILE};
 use cheerflow_service::wallet::{self, Setup};
 use nostr::event::Kind;
 use nostr::key::{Keys, PublicKey};
@@ -95,6 +97,20 @@ fn script(args: &[&str]) -> Command {
     let mut command = Command::new(&stack()["REGTEST_SCRIPT"]);
     command.args(args);
     command
+}
+
+/// Pays `sats` to an Ark address from the stack's payer. The payer is one
+/// Bark wallet, so tests running in parallel take turns.
+fn pay_ark(address: &str, sats: u64) {
+    static PAYER: Mutex<()> = Mutex::new(());
+    let _turn = PAYER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let status = script(&["pay-ark", address, &format!("{sats} sat")])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "paying {address}");
 }
 
 /// Records a BTC request for `sats`, answered with `ark` and `bolt11`.
@@ -275,11 +291,7 @@ async fn reconcile_attributes_payments() {
         Some(Bolt11::parse(&invoice.to_string()).unwrap()),
     );
 
-    let status = script(&["pay-ark", &address, "21000 sat"])
-        .stdout(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success());
+    pay_ark(&address, 21_000);
     // Settles only once the wallet claims the payment.
     let mut payer = script(&["pay-invoice", &invoice.to_string()])
         .stdout(Stdio::null())
@@ -396,11 +408,7 @@ async fn an_ark_payment_cancels_the_lightning_receive() {
     let (bolt11, hash) = lightning_invoice(&wallet, 21_000).await;
     let request = record_request(&mut ledger, 21_000, Some(address.clone()), Some(bolt11));
 
-    let status = script(&["pay-ark", &address, "21000 sat"])
-        .stdout(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success());
+    pay_ark(&address, 21_000);
 
     let deadline = Instant::now() + Duration::from_secs(60);
     while paid(&ledger_path, &request).0 != "paid" {
@@ -416,4 +424,70 @@ async fn an_ark_payment_cancels_the_lightning_receive() {
         Some(DestinationState::Cancelled)
     );
     assert!(!pending_receives(&wallet).await.contains(&hash));
+}
+
+/// Startup repairs what happened while the service was down: an address and
+/// a Lightning receive created in Bark but never recorded (crash point B),
+/// and an Ark payment that arrived meanwhile (E). A different service key is
+/// refused.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn startup_repairs_what_happened_while_down() {
+    let dir = TempDir::new("startup");
+    let datadir = dir.0.join("bark");
+    let ledger_path = datadir.join(LEDGER_FILE);
+    let service_key = Keys::generate().public_key();
+    let size = PoolSize::new(2, 2, 250).unwrap();
+    drop(wallet::create_with(&datadir, &setup()).await.unwrap());
+
+    let (mut service, repairs) = startup::start(&datadir, &setup(), service_key, size)
+        .await
+        .unwrap();
+    assert_eq!(repairs.pooled, 2);
+    let address = service.ledger.free_address().unwrap().unwrap().address;
+    let request = record_request(&mut service.ledger, 21_000, Some(address.clone()), None);
+    // Crash point B: Bark created these, the ledger never heard of them.
+    let stray_address = service.wallet.new_address().await.unwrap().to_string();
+    let (_, stray_receive) = lightning_invoice(&service.wallet, 5_000).await;
+    service.wallet.stop_daemon_wait().await.unwrap();
+    drop(service);
+
+    // Paid while the service is down.
+    pay_ark(&address, 21_000);
+
+    let (mut service, repairs) = startup::start(&datadir, &setup(), service_key, size)
+        .await
+        .unwrap();
+    assert_eq!(repairs.cancels.cancelled, 1);
+    assert!(
+        !pending_receives(&service.wallet)
+            .await
+            .contains(&stray_receive)
+    );
+    assert_eq!(repairs.pooled, 1, "the assigned address is replaced");
+    let pooled: Vec<String> = pool_rows(&ledger_path)
+        .into_iter()
+        .map(|row| row.1)
+        .collect();
+    assert!(!pooled.contains(&stray_address), "{pooled:?}");
+
+    // The mailbox may take a moment to deliver.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while paid(&ledger_path, &request).0 != "paid" {
+        assert!(Instant::now() < deadline, "not paid in time");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        service.wallet.sync().await;
+        reconcile::pass(&service.wallet, &mut service.ledger, Timestamp::now())
+            .await
+            .unwrap();
+    }
+    service.wallet.stop_daemon_wait().await.unwrap();
+    drop(service);
+
+    let other_key = Keys::generate().public_key();
+    assert!(
+        startup::start(&datadir, &setup(), other_key, size)
+            .await
+            .is_err()
+    );
 }
