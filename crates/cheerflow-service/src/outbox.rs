@@ -56,14 +56,27 @@ async fn send(
 ) -> anyhow::Result<Vec<String>> {
     let rumor = UnsignedEvent::from_json(&reply.rumor)?;
     let reply_key = PublicKey::from_hex(&reply.reply_key)?;
-    let wrap = wrap::seal_and_wrap(keys, rumor, reply_key, now, &Randomness::generate())?
-        .sign(&wrap::random_bytes());
     let urls = reply
         .relays
         .iter()
         .map(|relay| RelayUrl::parse(relay))
         .collect::<Result<Vec<_>, _>>()?;
-    let published = relays.publish(&wrap, &urls).await?;
+    send_rumor(relays, keys, rumor, reply_key, &urls, now).await
+}
+
+/// Seals `rumor` with the service key, wraps it to `reply_key` and publishes
+/// it to `urls`. Returns the relays that accepted it; fails if none did.
+pub async fn send_rumor(
+    relays: &Relays,
+    keys: &Keys,
+    rumor: UnsignedEvent,
+    reply_key: PublicKey,
+    urls: &[RelayUrl],
+    now: Timestamp,
+) -> anyhow::Result<Vec<String>> {
+    let wrap = wrap::seal_and_wrap(keys, rumor, reply_key, now, &Randomness::generate())?
+        .sign(&wrap::random_bytes());
+    let published = relays.publish(&wrap, urls).await?;
     if published.accepted.is_empty() {
         let reasons: Vec<String> = published
             .rejected

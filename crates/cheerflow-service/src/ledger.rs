@@ -342,6 +342,18 @@ impl Ledger {
         Ok(count)
     }
 
+    /// How many invoices are unpaid and not yet expired at `now`: what the
+    /// admission cap counts (`cheerflow-wallet.md` §3.13).
+    pub fn unpaid_invoices(&self, now: Timestamp) -> anyhow::Result<u32> {
+        let count = self.conn.query_row(
+            "SELECT count(*) FROM requests r JOIN invoices i USING (request_id)
+             WHERE r.state = 'open' AND i.expires_at >= ?1",
+            params![secs(now)],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    }
+
     /// Whether a request has been answered with an invoice (pipeline step 6).
     pub fn is_answered(&self, request: &EventId) -> anyhow::Result<bool> {
         let found = self

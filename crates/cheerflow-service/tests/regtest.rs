@@ -13,19 +13,23 @@ use bark::{Config, Wallet};
 use bitcoin::bip32::Fingerprint;
 use bitcoin::{Amount, Network};
 use cheerflow_proto::amount::{Amount as RequestAmount, Sats};
+use cheerflow_proto::currency::Currency;
+use cheerflow_proto::endpoint::Endpoint;
 use cheerflow_proto::kind;
-use cheerflow_proto::reply::{ArkDestination, Bolt11, Invoice, Reply};
+use cheerflow_proto::method::Method;
+use cheerflow_proto::reply::{ArkDestination, Bolt11, ErrorCode, Invoice, Quote, Reply, ReplyBody};
 use cheerflow_proto::request::{ReceivedRequest, Request};
 use cheerflow_proto::status::Status;
 use cheerflow_proto::wrap::{self, Randomness};
 use cheerflow_service::ledger::{DestinationState, Identity, Ledger, NewRequest};
 use cheerflow_service::outbox;
+use cheerflow_service::pipeline::{self, Outcome, Pipeline, Rates};
 use cheerflow_service::pool::{self, PoolSize};
 use cheerflow_service::reconcile;
 use cheerflow_service::relay::Relays;
 use cheerflow_service::startup::{self, LEDGER_FILE};
 use cheerflow_service::wallet::{self, Setup};
-use nostr::event::{Event, EventBuilder, FinalizeEvent, Kind, Tag};
+use nostr::event::{Event, EventBuilder, FinalizeEvent, Kind, SignEvent, Tag};
 use nostr::filter::Filter;
 use nostr::key::{Keys, PublicKey};
 use nostr::nips::nip01::Coordinate;
@@ -697,5 +701,171 @@ async fn relays_authenticate_with_the_service_key() {
         "{:?}",
         published.rejected
     );
+    relays.shutdown().await;
+}
+
+/// No rates: the pipeline test's endpoint is priced in BTC.
+struct NoRates;
+
+impl Rates for NoRates {
+    fn quote(&self, _: Currency) -> Option<Quote> {
+        None
+    }
+
+    fn currencies(&self) -> Vec<Currency> {
+        Vec::new()
+    }
+}
+
+/// A viewer's request travels through the relay to the pipeline, is
+/// invoiced from Bark, and the invoice comes back; paying it to the Ark
+/// address pays the request. A request for an unknown endpoint gets
+/// `invalid` back.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn pipeline_answers_a_viewer() {
+    let dir = TempDir::new("pipeline");
+    let (wallet, mut ledger, ledger_path) = wallet_and_ledger(&dir).await;
+    pool::top_up(
+        &wallet,
+        &ledger,
+        PoolSize::new(2, 2, 250).unwrap(),
+        Timestamp::now(),
+    )
+    .await
+    .unwrap();
+
+    let service = Keys::generate();
+    let identity = Keys::generate();
+    let endpoint = Endpoint {
+        identity: identity.public_key(),
+        created_at: Timestamp::now(),
+        identifier: String::new(),
+        service: service.public_key(),
+        relays: vec![relay_url()],
+        methods: vec![Method::Lightning, Method::Ark],
+        limits: Vec::new(),
+        currency: None,
+        max_len_message: Some(255),
+        max_len_name: Some(25),
+        pow: None,
+        expiration: None,
+        description: String::new(),
+    };
+    let settings = pipeline::Settings {
+        streamer: "Ada".to_owned(),
+        ..pipeline::Settings::default()
+    };
+    let mut pipeline = Pipeline::new(service.clone(), settings);
+    pipeline
+        .add_endpoint(&identity.sign_event(endpoint.to_unsigned()).unwrap())
+        .unwrap();
+    pipeline.set_paused(false);
+    let mut relays = Relays::connect(&service, &pipeline.relays(), Timestamp::now())
+        .await
+        .unwrap();
+
+    let payer = Keys::generate();
+    let reply_keys = Keys::generate();
+    let client = viewer(&reply_keys).await;
+    let filter = Filter::new()
+        .kind(kind::WRAP)
+        .pubkey(reply_keys.public_key());
+    client.subscribe(filter).await.unwrap();
+
+    let request = Request {
+        payer: payer.public_key(),
+        created_at: Timestamp::now(),
+        service: service.public_key(),
+        endpoint: endpoint.coordinate(),
+        reply_key: reply_keys.public_key(),
+        amount: RequestAmount::Btc(Sats::new(21_000).unwrap()),
+        name: Some("viewer".to_owned()),
+        live_event: None,
+        message: "gm".to_owned(),
+    };
+    // Sends `request` from the payer, and runs the wrap the service receives
+    // through the pipeline.
+    let mut ask = async |request: &Request| {
+        let wrap = wrap::seal_and_wrap(
+            &payer,
+            request.to_rumor(),
+            service.public_key(),
+            Timestamp::now(),
+            &Randomness::generate(),
+        )
+        .unwrap()
+        .sign(&wrap::random_bytes());
+        client.send_event(&wrap).to([relay_url()]).await.unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(10), relays.next_wrap())
+            .await
+            .expect("no wrap in time")
+            .unwrap();
+        pipeline
+            .handle(&received, Timestamp::now(), &mut ledger, &NoRates, &wallet)
+            .await
+            .unwrap()
+    };
+
+    let id = request.to_rumor().compute_id();
+    assert_eq!(ask(&request).await, Outcome::Invoiced(id));
+    let unknown = Request {
+        endpoint: Coordinate::new(kind::ENDPOINT, Keys::generate().public_key()).identifier(""),
+        ..request.clone()
+    };
+    let Outcome::Refused(refused) = ask(&unknown).await else {
+        panic!("not refused");
+    };
+
+    let flushed = outbox::flush(&ledger, &relays, &service, Timestamp::now())
+        .await
+        .unwrap();
+    assert_eq!((flushed.sent, flushed.failed), (1, 0));
+    let opened = wrap::open(&reply_keys, &next_event(&client).await).unwrap();
+    let reply = opened.reply_for(service.public_key(), id).unwrap();
+    let ReplyBody::Invoice(invoice) = reply.body else {
+        panic!("not an invoice");
+    };
+    assert!(
+        invoice
+            .problems(reply.created_at, &request.amount, Network::Regtest)
+            .is_empty()
+    );
+    let memo = invoice
+        .bolt11
+        .as_ref()
+        .unwrap()
+        .invoice()
+        .description()
+        .to_string();
+    assert!(memo.starts_with("Cheer for Ada #"), "{memo}");
+
+    refused
+        .send(&relays, &service, Timestamp::now())
+        .await
+        .unwrap();
+    let opened = wrap::open(&reply_keys, &next_event(&client).await).unwrap();
+    let error = opened
+        .reply_for(service.public_key(), unknown.to_rumor().compute_id())
+        .unwrap();
+    let ReplyBody::Error(error) = error.body else {
+        panic!("not an error");
+    };
+    assert_eq!(error.code, ErrorCode::Invalid);
+
+    pay_ark(&invoice.ark[0].address, 21_000);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        wallet.sync().await;
+        reconcile::pass(&wallet, &mut ledger, Timestamp::now())
+            .await
+            .unwrap();
+        if paid(&ledger_path, &id.to_hex()).0 == "paid" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not paid in time");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    client.shutdown().await;
     relays.shutdown().await;
 }
