@@ -60,7 +60,7 @@ pub async fn start(
 
     let cancels = reconcile::lightning_receives(&wallet, &mut ledger, Timestamp::now()).await?;
     wallet.sync().await;
-    let pooled = pool::top_up(&wallet, &ledger, pool_size, Timestamp::now()).await?;
+    let pooled = pool::top_up(&wallet, &mut ledger, pool_size, Timestamp::now()).await?;
     reconcile::pass(&wallet, &mut ledger, Timestamp::now()).await?;
     wallet.start_daemon()?;
 

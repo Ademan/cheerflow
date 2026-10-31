@@ -25,8 +25,10 @@ pub struct Flushed {
 }
 
 /// Sends every reply waiting in the outbox, sealed with the service key.
+/// Takes the ledger mutably only so the future is `Send`: SQLite's
+/// connection isn't `Sync`.
 pub async fn flush(
-    ledger: &Ledger,
+    ledger: &mut Ledger,
     relays: &Relays,
     keys: &Keys,
     now: Timestamp,

@@ -50,10 +50,11 @@ impl PoolSize {
 
 /// Derives addresses until the pool has its target of free ones, or a batch
 /// has been derived. Returns how many were added; those are recorded even if
-/// a later one fails.
+/// a later one fails. Takes the ledger mutably only so the future is
+/// `Send`: SQLite's connection isn't `Sync`.
 pub async fn top_up(
     source: &impl AddressSource,
-    ledger: &Ledger,
+    ledger: &mut Ledger,
     size: PoolSize,
     now: Timestamp,
 ) -> anyhow::Result<u32> {
@@ -154,14 +155,14 @@ mod tests {
     #[tokio::test]
     async fn fills_in_batches_up_to_the_target() {
         let dir = TempDir::new("batches");
-        let ledger = ledger(&dir);
+        let mut ledger = ledger(&dir);
         // Bark's own keys take some indices in between.
         let source = FakeSource::new(&[0, 1, 3, 4, 7, 8, 9]);
         let size = PoolSize::new(5, 3, 250).unwrap();
 
-        assert_eq!(top_up(&source, &ledger, size, NOW).await.unwrap(), 3);
-        assert_eq!(top_up(&source, &ledger, size, NOW).await.unwrap(), 2);
-        assert_eq!(top_up(&source, &ledger, size, NOW).await.unwrap(), 0);
+        assert_eq!(top_up(&source, &mut ledger, size, NOW).await.unwrap(), 3);
+        assert_eq!(top_up(&source, &mut ledger, size, NOW).await.unwrap(), 2);
+        assert_eq!(top_up(&source, &mut ledger, size, NOW).await.unwrap(), 0);
         assert_eq!(ledger.free_count().unwrap(), 5);
         assert_eq!(ledger.free_address().unwrap().unwrap().key_index, 0);
     }
@@ -169,11 +170,11 @@ mod tests {
     #[tokio::test]
     async fn keeps_what_it_added_before_a_failure() {
         let dir = TempDir::new("failure");
-        let ledger = ledger(&dir);
+        let mut ledger = ledger(&dir);
         let source = FakeSource::new(&[2, 5]);
         let size = PoolSize::new(10, 10, 250).unwrap();
 
-        assert!(top_up(&source, &ledger, size, NOW).await.is_err());
+        assert!(top_up(&source, &mut ledger, size, NOW).await.is_err());
         assert_eq!(ledger.free_count().unwrap(), 2);
     }
 }

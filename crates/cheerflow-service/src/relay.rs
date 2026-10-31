@@ -117,6 +117,14 @@ impl Relays {
         self.publish(&event, &relays).await
     }
 
+    /// Publishes a `paused` status, which has no expiration, to every relay.
+    pub async fn pause(&self, now: Timestamp) -> anyhow::Result<Published> {
+        let status = Status::paused(self.keys.public_key(), now);
+        let event = self.keys.sign_event(status.to_unsigned())?;
+        let relays: Vec<RelayUrl> = self.client.relays().await.into_keys().collect();
+        self.publish(&event, &relays).await
+    }
+
     pub async fn shutdown(self) {
         self.client.shutdown().await;
     }

@@ -1,0 +1,238 @@
+//! The steady loop (`cheerflow-wallet.md` §2.4), after startup: answer
+//! requests, send replies, keep the status current and keep the ledger in
+//! step with Bark, until told to stop.
+
+use std::time::Duration;
+
+use nostr::event::Event;
+use nostr::key::Keys;
+use nostr::types::Timestamp;
+use nostr_sdk::prelude::StreamExt;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
+
+use crate::outbox::{self, Flushed};
+use crate::pipeline::{Outcome, Pipeline, Rates};
+use crate::pool::{self, PoolSize};
+use crate::reconcile;
+use crate::relay::{HEARTBEAT_INTERVAL, Published, Relays};
+use crate::startup::Service;
+
+/// How often the ledger is reconciled with Bark, the pool topped up and
+/// unsent replies retried, besides when Bark reports a movement.
+pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// What the streamer, or the app, asks of the loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// Publish `accepting` and answer requests.
+    Accept,
+    /// Publish `paused` and drop requests; keep watching for payments.
+    Pause,
+    /// Publish `paused` and return.
+    Shutdown,
+}
+
+/// What the loop did, for the log.
+#[derive(Debug)]
+pub enum Report {
+    /// A wrap went through the pipeline. A refusal's error reply has been
+    /// sent, unless a `Failed` report follows.
+    Handled(Outcome),
+    Flushed(Flushed),
+    Status {
+        accepting: bool,
+        published: Published,
+    },
+    /// A task failed; it is retried on the next occasion.
+    Failed {
+        task: &'static str,
+        error: String,
+    },
+}
+
+/// Runs until [`Command::Shutdown`], or until `commands` closes, then
+/// returns the service. Starts with the pipeline's paused state, publishing
+/// it at once, so a status left by a crash is replaced.
+///
+/// Reports go to `reports` if there is room: a slow reader loses reports
+/// rather than slowing the loop. Fails if the ledger fails while handling a
+/// request, or if the relays or Bark's notifications stop.
+pub async fn run(
+    service: Service,
+    keys: Keys,
+    pipeline: Pipeline,
+    rates: impl Rates,
+    pool_size: PoolSize,
+    mut commands: mpsc::Receiver<Command>,
+    reports: mpsc::Sender<Report>,
+) -> anyhow::Result<Service> {
+    let relays = Relays::connect(&keys, &pipeline.relays(), Timestamp::now()).await?;
+    let mut notifications = service.wallet.subscribe_notifications();
+    let mut runner = Runner {
+        service,
+        keys,
+        pipeline,
+        rates,
+        pool_size,
+        relays,
+        reports,
+        last_status: Timestamp::from_secs(0),
+    };
+    runner.publish_status().await;
+    runner.flush().await;
+
+    let mut heartbeat = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
+    let mut maintenance = interval_at(Instant::now() + MAINTENANCE_INTERVAL, MAINTENANCE_INTERVAL);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    maintenance.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            wrap = runner.relays.next_wrap() => match wrap {
+                Some(wrap) => runner.handle(&wrap).await?,
+                None => anyhow::bail!("the relay client stopped"),
+            },
+            // A movement, or missed ones: either way, read Bark's history.
+            notification = notifications.next() => match notification {
+                Some(_) => runner.reconcile().await,
+                None => anyhow::bail!("Bark's notifications stopped"),
+            },
+            _ = heartbeat.tick() => {
+                if !runner.pipeline.is_paused() {
+                    runner.publish_status().await;
+                }
+            }
+            _ = maintenance.tick() => runner.maintain().await,
+            command = commands.recv() => match command {
+                Some(Command::Accept) => {
+                    runner.pipeline.set_paused(false);
+                    runner.publish_status().await;
+                }
+                Some(Command::Pause) => {
+                    runner.pipeline.set_paused(true);
+                    runner.publish_status().await;
+                }
+                Some(Command::Shutdown) | None => {
+                    runner.pipeline.set_paused(true);
+                    runner.publish_status().await;
+                    break;
+                }
+            },
+        }
+    }
+    runner.relays.shutdown().await;
+    Ok(runner.service)
+}
+
+struct Runner<R> {
+    service: Service,
+    keys: Keys,
+    pipeline: Pipeline,
+    rates: R,
+    pool_size: PoolSize,
+    relays: Relays,
+    reports: mpsc::Sender<Report>,
+    /// When the last status was created. Relays keep only one status per
+    /// key, and of two with the same `created_at` not necessarily the newer,
+    /// so each status is created strictly after the last.
+    last_status: Timestamp,
+}
+
+impl<R: Rates> Runner<R> {
+    async fn handle(&mut self, wrap: &Event) -> anyhow::Result<()> {
+        let now = Timestamp::now();
+        let outcome = self
+            .pipeline
+            .handle(
+                wrap,
+                now,
+                &mut self.service.ledger,
+                &self.rates,
+                &self.service.wallet,
+            )
+            .await?;
+        let mut failure = None;
+        match &outcome {
+            // Reply first; the pool can wait for the viewer.
+            Outcome::Invoiced(_) => {
+                self.flush().await;
+                self.top_up().await;
+            }
+            Outcome::Refused(refused) => {
+                if let Err(error) = refused.send(&self.relays, &self.keys, now).await {
+                    failure = Some(error);
+                }
+            }
+            Outcome::Dropped(_) => {}
+        }
+        self.report(Report::Handled(outcome));
+        if let Some(error) = failure {
+            self.fail("error reply", error);
+        }
+        Ok(())
+    }
+
+    async fn publish_status(&mut self) {
+        let now = Timestamp::now().max(Timestamp::from_secs(self.last_status.as_secs() + 1));
+        self.last_status = now;
+        let accepting = !self.pipeline.is_paused();
+        let published = if accepting {
+            self.relays.heartbeat(now).await
+        } else {
+            self.relays.pause(now).await
+        };
+        match published {
+            Ok(published) => self.report(Report::Status {
+                accepting,
+                published,
+            }),
+            Err(error) => self.fail("status", error),
+        }
+    }
+
+    async fn flush(&mut self) {
+        let flushed = outbox::flush(
+            &mut self.service.ledger,
+            &self.relays,
+            &self.keys,
+            Timestamp::now(),
+        )
+        .await;
+        match flushed {
+            Ok(flushed) if flushed == Flushed::default() => {}
+            Ok(flushed) => self.report(Report::Flushed(flushed)),
+            Err(error) => self.fail("outbox", error),
+        }
+    }
+
+    async fn reconcile(&mut self) {
+        let Service { wallet, ledger } = &mut self.service;
+        if let Err(error) = reconcile::pass(wallet, ledger, Timestamp::now()).await {
+            self.fail("reconcile", error);
+        }
+    }
+
+    async fn top_up(&mut self) {
+        let Service { wallet, ledger } = &mut self.service;
+        if let Err(error) = pool::top_up(wallet, ledger, self.pool_size, Timestamp::now()).await {
+            self.fail("pool", error);
+        }
+    }
+
+    async fn maintain(&mut self) {
+        self.reconcile().await;
+        self.top_up().await;
+        self.flush().await;
+    }
+
+    fn report(&self, report: Report) {
+        let _ = self.reports.try_send(report);
+    }
+
+    fn fail(&self, task: &'static str, error: anyhow::Error) {
+        self.report(Report::Failed {
+            task,
+            error: format!("{error:#}"),
+        });
+    }
+}

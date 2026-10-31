@@ -27,6 +27,7 @@ use cheerflow_service::pipeline::{self, Outcome, Pipeline, Rates};
 use cheerflow_service::pool::{self, PoolSize};
 use cheerflow_service::reconcile;
 use cheerflow_service::relay::Relays;
+use cheerflow_service::run::{self, Report};
 use cheerflow_service::startup::{self, LEDGER_FILE};
 use cheerflow_service::wallet::{self, Setup};
 use nostr::event::{Event, EventBuilder, FinalizeEvent, Kind, SignEvent, Tag};
@@ -239,11 +240,11 @@ fn pool_rows(path: &Path) -> Vec<(u32, String)> {
 #[ignore = "needs the regtest stack"]
 async fn pool_matches_bark() {
     let dir = TempDir::new("pool");
-    let (wallet, ledger, ledger_path) = wallet_and_ledger(&dir).await;
+    let (wallet, mut ledger, ledger_path) = wallet_and_ledger(&dir).await;
 
     let first = PoolSize::new(3, 3, 250).unwrap();
     assert_eq!(
-        pool::top_up(&wallet, &ledger, first, Timestamp::now())
+        pool::top_up(&wallet, &mut ledger, first, Timestamp::now())
             .await
             .unwrap(),
         3
@@ -263,7 +264,7 @@ async fn pool_matches_bark() {
 
     let second = PoolSize::new(6, 6, 250).unwrap();
     assert_eq!(
-        pool::top_up(&wallet, &ledger, second, Timestamp::now())
+        pool::top_up(&wallet, &mut ledger, second, Timestamp::now())
             .await
             .unwrap(),
         3
@@ -298,7 +299,7 @@ async fn reconcile_attributes_payments() {
     let dir = TempDir::new("reconcile");
     let (wallet, mut ledger, ledger_path) = wallet_and_ledger(&dir).await;
     let size = PoolSize::new(2, 2, 250).unwrap();
-    pool::top_up(&wallet, &ledger, size, Timestamp::now())
+    pool::top_up(&wallet, &mut ledger, size, Timestamp::now())
         .await
         .unwrap();
 
@@ -429,7 +430,7 @@ async fn an_ark_payment_cancels_the_lightning_receive() {
     let dir = TempDir::new("both");
     let (wallet, mut ledger, ledger_path) = wallet_and_ledger(&dir).await;
     let size = PoolSize::new(1, 1, 250).unwrap();
-    pool::top_up(&wallet, &ledger, size, Timestamp::now())
+    pool::top_up(&wallet, &mut ledger, size, Timestamp::now())
         .await
         .unwrap();
     let address = ledger.free_address().unwrap().unwrap().address;
@@ -534,21 +535,6 @@ async fn viewer(keys: &Keys) -> Client {
     client
 }
 
-/// The next event a client's subscriptions deliver, within 10 s.
-async fn next_event(client: &Client) -> Event {
-    let mut notifications = client.notifications();
-    let next = async {
-        loop {
-            if let Some(ClientNotification::Event { event, .. }) = notifications.next().await {
-                return *event;
-            }
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), next)
-        .await
-        .expect("no event in time")
-}
-
 /// A request wrapped to the service key reaches the service's relay runner.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the regtest stack"]
@@ -624,6 +610,7 @@ async fn outbox_sends_each_reply_once() {
     );
 
     let client = viewer(&reply_keys).await;
+    let mut notifications = client.notifications();
     let filter = Filter::new()
         .kind(kind::WRAP)
         .pubkey(reply_keys.public_key());
@@ -632,17 +619,17 @@ async fn outbox_sends_each_reply_once() {
         .await
         .unwrap();
 
-    let flushed = outbox::flush(&ledger, &relays, &service, Timestamp::now())
+    let flushed = outbox::flush(&mut ledger, &relays, &service, Timestamp::now())
         .await
         .unwrap();
     assert_eq!((flushed.sent, flushed.failed), (1, 0));
-    let wrap = next_event(&client).await;
+    let wrap = wait_for(&mut notifications, |event| event.kind == kind::WRAP).await;
     let opened = wrap::open(&reply_keys, &wrap).unwrap();
     assert_eq!(opened.author, service.public_key());
     let reply = Reply::from_rumor(&opened.rumor).unwrap();
     assert_eq!(reply.request.to_hex(), request);
 
-    let again = outbox::flush(&ledger, &relays, &service, Timestamp::now())
+    let again = outbox::flush(&mut ledger, &relays, &service, Timestamp::now())
         .await
         .unwrap();
     assert_eq!((again.sent, again.failed), (0, 0));
@@ -728,7 +715,7 @@ async fn pipeline_answers_a_viewer() {
     let (wallet, mut ledger, ledger_path) = wallet_and_ledger(&dir).await;
     pool::top_up(
         &wallet,
-        &ledger,
+        &mut ledger,
         PoolSize::new(2, 2, 250).unwrap(),
         Timestamp::now(),
     )
@@ -769,6 +756,7 @@ async fn pipeline_answers_a_viewer() {
     let payer = Keys::generate();
     let reply_keys = Keys::generate();
     let client = viewer(&reply_keys).await;
+    let mut notifications = client.notifications();
     let filter = Filter::new()
         .kind(kind::WRAP)
         .pubkey(reply_keys.public_key());
@@ -818,11 +806,15 @@ async fn pipeline_answers_a_viewer() {
         panic!("not refused");
     };
 
-    let flushed = outbox::flush(&ledger, &relays, &service, Timestamp::now())
+    let flushed = outbox::flush(&mut ledger, &relays, &service, Timestamp::now())
         .await
         .unwrap();
     assert_eq!((flushed.sent, flushed.failed), (1, 0));
-    let opened = wrap::open(&reply_keys, &next_event(&client).await).unwrap();
+    let opened = wrap::open(
+        &reply_keys,
+        &wait_for(&mut notifications, |event| event.kind == kind::WRAP).await,
+    )
+    .unwrap();
     let reply = opened.reply_for(service.public_key(), id).unwrap();
     let ReplyBody::Invoice(invoice) = reply.body else {
         panic!("not an invoice");
@@ -845,7 +837,11 @@ async fn pipeline_answers_a_viewer() {
         .send(&relays, &service, Timestamp::now())
         .await
         .unwrap();
-    let opened = wrap::open(&reply_keys, &next_event(&client).await).unwrap();
+    let opened = wrap::open(
+        &reply_keys,
+        &wait_for(&mut notifications, |event| event.kind == kind::WRAP).await,
+    )
+    .unwrap();
     let error = opened
         .reply_for(service.public_key(), unknown.to_rumor().compute_id())
         .unwrap();
@@ -869,4 +865,162 @@ async fn pipeline_answers_a_viewer() {
     }
     client.shutdown().await;
     relays.shutdown().await;
+}
+
+/// The next event from `notifications` that `wanted` accepts, within 30 s.
+async fn wait_for(
+    notifications: &mut (impl StreamExt<Item = ClientNotification> + Unpin),
+    wanted: impl Fn(&Event) -> bool,
+) -> Event {
+    let next = async {
+        loop {
+            if let Some(ClientNotification::Event { event, .. }) = notifications.next().await
+                && wanted(&event)
+            {
+                return *event;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), next)
+        .await
+        .expect("no event in time")
+}
+
+/// The whole service: started, run, paused and accepting on command,
+/// answering a viewer, seeing the payment through Bark's notifications, and
+/// pausing on shutdown.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn the_service_runs() {
+    let dir = TempDir::new("run");
+    let datadir = dir.0.join("bark");
+    let ledger_path = datadir.join(LEDGER_FILE);
+    let service_keys = Keys::generate();
+    let size = PoolSize::new(2, 2, 250).unwrap();
+    drop(wallet::create_with(&datadir, &setup()).await.unwrap());
+    let (service, _) = startup::start(&datadir, &setup(), service_keys.public_key(), size)
+        .await
+        .unwrap();
+
+    let identity = Keys::generate();
+    let endpoint = Endpoint {
+        identity: identity.public_key(),
+        created_at: Timestamp::now(),
+        identifier: String::new(),
+        service: service_keys.public_key(),
+        relays: vec![relay_url()],
+        methods: vec![Method::Lightning, Method::Ark],
+        limits: Vec::new(),
+        currency: None,
+        max_len_message: None,
+        max_len_name: None,
+        pow: None,
+        expiration: None,
+        description: String::new(),
+    };
+    let started = Timestamp::from_secs(Timestamp::now().as_secs() - 1);
+    let mut pipeline = Pipeline::new(service_keys.clone(), pipeline::Settings::default(), started);
+    pipeline
+        .add_endpoint(&identity.sign_event(endpoint.to_unsigned()).unwrap())
+        .unwrap();
+
+    let reply_keys = Keys::generate();
+    let client = viewer(&reply_keys).await;
+    let mut notifications = client.notifications();
+    client
+        .subscribe(
+            Filter::new()
+                .kind(kind::WRAP)
+                .pubkey(reply_keys.public_key()),
+        )
+        .await
+        .unwrap();
+    client
+        .subscribe(
+            Filter::new()
+                .kind(kind::STATUS)
+                .author(service_keys.public_key()),
+        )
+        .await
+        .unwrap();
+    let status = |accepting: bool| {
+        move |event: &Event| {
+            event.kind == kind::STATUS
+                && Status::from_event(event)
+                    .unwrap()
+                    .is_accepting(Timestamp::now())
+                    == accepting
+        }
+    };
+
+    let (commands, command_receiver) = tokio::sync::mpsc::channel(8);
+    let (report_sender, mut reports) = tokio::sync::mpsc::channel(256);
+    let running = tokio::spawn(run::run(
+        service,
+        service_keys.clone(),
+        pipeline,
+        NoRates,
+        size,
+        command_receiver,
+        report_sender,
+    ));
+    wait_for(&mut notifications, status(false)).await;
+    commands.send(run::Command::Accept).await.unwrap();
+    wait_for(&mut notifications, status(true)).await;
+
+    let payer = Keys::generate();
+    let request = Request {
+        payer: payer.public_key(),
+        created_at: Timestamp::now(),
+        service: service_keys.public_key(),
+        endpoint: endpoint.coordinate(),
+        reply_key: reply_keys.public_key(),
+        amount: RequestAmount::Btc(Sats::new(21_000).unwrap()),
+        name: None,
+        live_event: None,
+        message: "line one\nline two".to_owned(),
+    };
+    let wrap = wrap::seal_and_wrap(
+        &payer,
+        request.to_rumor(),
+        service_keys.public_key(),
+        Timestamp::now(),
+        &Randomness::generate(),
+    )
+    .unwrap()
+    .sign(&wrap::random_bytes());
+    client.send_event(&wrap).to([relay_url()]).await.unwrap();
+    let id = request.to_rumor().compute_id();
+    let reply = wait_for(&mut notifications, |event| event.kind == kind::WRAP).await;
+    let reply = wrap::open(&reply_keys, &reply)
+        .unwrap()
+        .reply_for(service_keys.public_key(), id)
+        .unwrap();
+    let ReplyBody::Invoice(invoice) = reply.body else {
+        panic!("not an invoice");
+    };
+
+    // The loop sees the payment through Bark's notifications.
+    pay_ark(&invoice.ark[0].address, 21_000);
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while paid(&ledger_path, &id.to_hex()).0 != "paid" {
+        assert!(Instant::now() < deadline, "not paid in time");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    commands.send(run::Command::Shutdown).await.unwrap();
+    wait_for(&mut notifications, status(false)).await;
+    let service = running.await.unwrap().unwrap();
+    service.wallet.stop_daemon_wait().await.unwrap();
+    client.shutdown().await;
+
+    let mut handled = Vec::new();
+    while let Ok(report) = reports.try_recv() {
+        match report {
+            Report::Handled(outcome) => handled.push(outcome),
+            Report::Failed { task, error } => panic!("{task}: {error}"),
+            _ => {}
+        }
+    }
+    assert_eq!(handled, [Outcome::Invoiced(id)]);
 }
