@@ -1,5 +1,6 @@
-//! The streamer's Bark wallet: where it lives and how to open it. Signet only,
-//! on Second's Ark server, for now.
+//! The streamer's Bark wallet: where it lives and how to open it. Signet, on
+//! Second's Ark server, unless a [`Setup`] says otherwise (as regtest tests
+//! do).
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -27,17 +28,36 @@ pub fn default_datadir() -> anyhow::Result<PathBuf> {
     Ok(data.join("cheerflow").join(NETWORK.to_string()))
 }
 
-fn config() -> Config {
-    Config {
-        server_address: SERVER.to_owned(),
-        esplora_address: Some(ESPLORA.to_owned()),
-        user_agent: Some(USER_AGENT.to_owned()),
-        ..Config::network_default(NETWORK)
+/// The network a wallet is on, and Bark's settings for it (servers, chain
+/// source).
+#[derive(Debug, Clone)]
+pub struct Setup {
+    pub network: Network,
+    pub config: Config,
+}
+
+impl Setup {
+    /// Signet, on Second's Ark server.
+    pub fn signet() -> Setup {
+        Setup {
+            network: NETWORK,
+            config: Config {
+                server_address: SERVER.to_owned(),
+                esplora_address: Some(ESPLORA.to_owned()),
+                user_agent: Some(USER_AGENT.to_owned()),
+                ..Config::network_default(NETWORK)
+            },
+        }
     }
 }
 
-/// Creates a wallet in `datadir`, writing a new mnemonic to `datadir/mnemonic`.
+/// Creates a signet wallet in `datadir`; see [`create_with`].
 pub async fn create(datadir: &Path) -> anyhow::Result<Wallet> {
+    create_with(datadir, &Setup::signet()).await
+}
+
+/// Creates a wallet in `datadir`, writing a new mnemonic to `datadir/mnemonic`.
+pub async fn create_with(datadir: &Path, setup: &Setup) -> anyhow::Result<Wallet> {
     let mnemonic_path = datadir.join(MNEMONIC_FILE);
     if mnemonic_path.exists() {
         bail!("a wallet already exists in {}", datadir.display());
@@ -45,7 +65,7 @@ pub async fn create(datadir: &Path) -> anyhow::Result<Wallet> {
     std::fs::create_dir_all(datadir)?;
     let mnemonic = bip39::Mnemonic::generate(12)?;
     write_private(&mnemonic_path, &mnemonic.to_string())?;
-    open_with(datadir, &mnemonic, false, true).await
+    open_mnemonic(datadir, setup, &mnemonic, false, true).await
 }
 
 /// Writes a file readable only by its owner.
@@ -62,18 +82,24 @@ fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Opens the signet wallet in `datadir`; see [`open_with`].
+pub async fn open(datadir: &Path, run_daemon: bool) -> anyhow::Result<Wallet> {
+    open_with(datadir, &Setup::signet(), run_daemon).await
+}
+
 /// Opens the wallet in `datadir`. With `run_daemon`, Bark's background tasks
 /// (syncing, mailbox, claiming Lightning receives) run until it is dropped.
-pub async fn open(datadir: &Path, run_daemon: bool) -> anyhow::Result<Wallet> {
+pub async fn open_with(datadir: &Path, setup: &Setup, run_daemon: bool) -> anyhow::Result<Wallet> {
     let mnemonic_path = datadir.join(MNEMONIC_FILE);
     let words = std::fs::read_to_string(&mnemonic_path)
         .with_context(|| format!("no wallet in {}; run `create`", datadir.display()))?;
     let mnemonic = bip39::Mnemonic::from_str(words.trim())?;
-    open_with(datadir, &mnemonic, run_daemon, false).await
+    open_mnemonic(datadir, setup, &mnemonic, run_daemon, false).await
 }
 
-async fn open_with(
+async fn open_mnemonic(
     datadir: &Path,
+    setup: &Setup,
     mnemonic: &bip39::Mnemonic,
     run_daemon: bool,
     create: bool,
@@ -86,11 +112,12 @@ async fn open_with(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600))?;
     }
-    let onchain = OnchainWallet::load_or_create(NETWORK, mnemonic.to_seed(""), db.clone()).await?;
+    let network = setup.network;
+    let onchain = OnchainWallet::load_or_create(network, mnemonic.to_seed(""), db.clone()).await?;
     Wallet::open(
-        NETWORK,
-        WalletSeed::new_from_mnemonic(NETWORK, mnemonic),
-        config(),
+        network,
+        WalletSeed::new_from_mnemonic(network, mnemonic),
+        setup.config.clone(),
         OpenWalletArgs {
             run_daemon,
             datadir: Some(datadir.to_owned()),
