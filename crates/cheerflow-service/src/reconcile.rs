@@ -8,7 +8,72 @@ use bark::subsystem::Subsystem;
 use cheerflow_proto::method::Method;
 use nostr::types::Timestamp;
 
-use crate::ledger::{BarkStatus, IncomingMovement, Ledger, ReceivedOn};
+use crate::ledger::{BarkStatus, DestinationState, IncomingMovement, Ledger, ReceivedOn};
+
+/// How long after an invoice's expiry its request expires and its Lightning
+/// receive is cancelled (`cheerflow-wallet.md` §3.7; the NIP allows up to
+/// 120 s).
+pub const EXPIRY_GRACE: u64 = 60;
+
+/// One steady-state pass (`ledger-and-recovery.md` §6 steps 3 to 6, less the
+/// pool): record payments, expire requests, then cancel the Lightning
+/// receives that leaves unwanted.
+pub async fn pass(wallet: &Wallet, ledger: &mut Ledger, now: Timestamp) -> anyhow::Result<()> {
+    payments(wallet, ledger, now).await?;
+    ledger.expire(now, EXPIRY_GRACE)?;
+    lightning_receives(wallet, ledger, now).await?;
+    Ok(())
+}
+
+/// What [`lightning_receives`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Cancels {
+    pub cancelled: u32,
+    /// Bark refused, typically because the payment was already arriving.
+    /// Recorded as events; the payment will be recorded when it completes.
+    pub refused: u32,
+}
+
+/// Cancels Bark's pending Lightning receives that the ledger doesn't know
+/// (crash point B) or no longer wants: paid by other means, cancelled or
+/// expired (G). Destinations waiting for a cancel whose receive Bark no
+/// longer has are marked cancelled.
+pub async fn lightning_receives(
+    wallet: &Wallet,
+    ledger: &mut Ledger,
+    now: Timestamp,
+) -> anyhow::Result<Cancels> {
+    let mut cancels = Cancels::default();
+    let mut pending = Vec::new();
+    for receive in wallet.pending_lightning_receives().await? {
+        let hash = receive.payment_hash.to_string();
+        let wanted = matches!(
+            ledger.lightning_state(&hash)?,
+            Some(DestinationState::Active | DestinationState::Paid)
+        );
+        if wanted {
+            pending.push(hash);
+            continue;
+        }
+        match wallet.cancel_lightning_receive(receive.payment_hash).await {
+            Ok(()) => {
+                ledger.receive_cancelled(&hash, now)?;
+                cancels.cancelled += 1;
+            }
+            Err(error) => {
+                ledger.receive_cancel_failed(&hash, &format!("{error:#}"), now)?;
+                pending.push(hash);
+                cancels.refused += 1;
+            }
+        }
+    }
+    for hash in ledger.cancel_requested()? {
+        if !pending.contains(&hash) {
+            ledger.receive_cancelled(&hash, now)?;
+        }
+    }
+    Ok(cancels)
+}
 
 /// Records every incoming movement in Bark's history in the ledger (step 5).
 /// Returns how many payments were new or changed.

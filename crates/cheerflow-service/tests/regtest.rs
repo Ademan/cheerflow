@@ -13,7 +13,7 @@ use bitcoin::{Amount, Network};
 use cheerflow_proto::amount::{Amount as RequestAmount, Sats};
 use cheerflow_proto::reply::{ArkDestination, Bolt11, Invoice, Reply};
 use cheerflow_proto::request::{ReceivedRequest, Request};
-use cheerflow_service::ledger::{Identity, Ledger, NewRequest};
+use cheerflow_service::ledger::{DestinationState, Identity, Ledger, NewRequest};
 use cheerflow_service::pool::{self, PoolSize};
 use cheerflow_service::reconcile;
 use cheerflow_service::wallet::{self, Setup};
@@ -317,4 +317,103 @@ async fn reconcile_attributes_payments() {
         .await
         .unwrap();
     assert_eq!(again, 0);
+}
+
+/// The payment hashes of the wallet's pending Lightning receives.
+async fn pending_receives(wallet: &Wallet) -> Vec<String> {
+    wallet
+        .pending_lightning_receives()
+        .await
+        .unwrap()
+        .iter()
+        .map(|receive| receive.payment_hash.to_string())
+        .collect()
+}
+
+/// A Lightning invoice from the wallet, and its payment hash.
+async fn lightning_invoice(wallet: &Wallet, sats: u64) -> (Bolt11, String) {
+    let invoice = wallet
+        .bolt11_invoice(
+            Amount::from_sat(sats),
+            Some("cheerflow test".to_owned()),
+            None,
+        )
+        .await
+        .unwrap();
+    let bolt11 = Bolt11::parse(&invoice.to_string()).unwrap();
+    let hash = bolt11.invoice().payment_hash().to_string();
+    (bolt11, hash)
+}
+
+/// Receives the ledger doesn't know, and those of expired requests, are
+/// cancelled in Bark; a live one is left alone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn cancels_unknown_and_expired_receives() {
+    let dir = TempDir::new("cancel");
+    let (wallet, mut ledger, _) = wallet_and_ledger(&dir).await;
+
+    let (_, unknown) = lightning_invoice(&wallet, 1_000).await;
+    let (bolt11, expiring) = lightning_invoice(&wallet, 2_000).await;
+    record_request(&mut ledger, 2_000, None, Some(bolt11));
+    let (bolt11, live) = lightning_invoice(&wallet, 3_000).await;
+    record_request(&mut ledger, 3_000, None, Some(bolt11));
+    assert_eq!(pending_receives(&wallet).await.len(), 3);
+
+    // Now: only the unknown receive goes.
+    let cancels = reconcile::lightning_receives(&wallet, &mut ledger, Timestamp::now())
+        .await
+        .unwrap();
+    assert_eq!((cancels.cancelled, cancels.refused), (1, 0));
+    let pending = pending_receives(&wallet).await;
+    assert!(!pending.contains(&unknown), "{pending:?}");
+    assert!(pending.contains(&expiring) && pending.contains(&live));
+
+    // Past both invoices' expiry and the grace, both requests expire and
+    // their receives go.
+    let later = Timestamp::from_secs(Timestamp::now().as_secs() + 700);
+    reconcile::pass(&wallet, &mut ledger, later).await.unwrap();
+    assert!(pending_receives(&wallet).await.is_empty());
+    for hash in [&expiring, &live] {
+        assert_eq!(
+            ledger.lightning_state(hash).unwrap(),
+            Some(DestinationState::Expired)
+        );
+    }
+}
+
+/// An Ark payment covering a request cancels its Lightning receive (C1).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn an_ark_payment_cancels_the_lightning_receive() {
+    let dir = TempDir::new("both");
+    let (wallet, mut ledger, ledger_path) = wallet_and_ledger(&dir).await;
+    let size = PoolSize::new(1, 1, 250).unwrap();
+    pool::top_up(&wallet, &ledger, size, Timestamp::now())
+        .await
+        .unwrap();
+    let address = ledger.free_address().unwrap().unwrap().address;
+    let (bolt11, hash) = lightning_invoice(&wallet, 21_000).await;
+    let request = record_request(&mut ledger, 21_000, Some(address.clone()), Some(bolt11));
+
+    let status = script(&["pay-ark", &address, "21000 sat"])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while paid(&ledger_path, &request).0 != "paid" {
+        assert!(Instant::now() < deadline, "not paid in time");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        wallet.sync().await;
+        reconcile::pass(&wallet, &mut ledger, Timestamp::now())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        ledger.lightning_state(&hash).unwrap(),
+        Some(DestinationState::Cancelled)
+    );
+    assert!(!pending_receives(&wallet).await.contains(&hash));
 }

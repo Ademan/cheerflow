@@ -173,6 +173,31 @@ impl BarkStatus {
     }
 }
 
+/// Where a destination stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationState {
+    Active,
+    /// Its request is paid; its Lightning receive is to be cancelled.
+    CancelRequested,
+    Cancelled,
+    /// Its request expired unpaid.
+    Expired,
+    Paid,
+}
+
+impl DestinationState {
+    fn parse(name: &str) -> anyhow::Result<DestinationState> {
+        Ok(match name {
+            "active" => DestinationState::Active,
+            "cancel_requested" => DestinationState::CancelRequested,
+            "cancelled" => DestinationState::Cancelled,
+            "expired" => DestinationState::Expired,
+            "paid" => DestinationState::Paid,
+            _ => bail!("unknown destination state {name}"),
+        })
+    }
+}
+
 /// An incoming Bark movement, as reconcile reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingMovement {
@@ -431,6 +456,111 @@ impl Ledger {
         Ok(())
     }
 
+    /// The state of the Lightning destination with this payment hash, or
+    /// `None` if the ledger has none.
+    pub fn lightning_state(&self, payment_hash: &str) -> anyhow::Result<Option<DestinationState>> {
+        let state: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state FROM destinations WHERE payment_hash = ?1",
+                params![payment_hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        state.as_deref().map(DestinationState::parse).transpose()
+    }
+
+    /// The payment hashes of Lightning destinations whose receive is to be
+    /// cancelled.
+    pub fn cancel_requested(&self) -> anyhow::Result<Vec<String>> {
+        let mut statement = self.conn.prepare(
+            "SELECT payment_hash FROM destinations
+             WHERE method = 'lightning' AND state = 'cancel_requested'",
+        )?;
+        let hashes = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(hashes)
+    }
+
+    /// Records that Bark no longer has a pending receive for this payment
+    /// hash: cancelled by the app, or gone. A destination waiting for its
+    /// cancel becomes cancelled; any other is left as it is.
+    pub fn receive_cancelled(&mut self, payment_hash: &str, now: Timestamp) -> anyhow::Result<()> {
+        let tx = self.conn.transaction()?;
+        let request_id: Option<String> = tx
+            .query_row(
+                "UPDATE destinations SET state = 'cancelled', updated_at = ?2
+                 WHERE payment_hash = ?1 AND state = 'cancel_requested'
+                 RETURNING request_id",
+                params![payment_hash, secs(now)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        tx.execute(
+            "INSERT INTO events (at, kind, request_id, detail)
+             VALUES (?1, 'receive_cancelled', ?2, ?3)",
+            params![
+                secs(now),
+                request_id,
+                json!({ "payment_hash": payment_hash }).to_string()
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records that Bark refused to cancel a receive, typically because its
+    /// payment is already arriving (C1).
+    pub fn receive_cancel_failed(
+        &self,
+        payment_hash: &str,
+        error: &str,
+        now: Timestamp,
+    ) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT INTO events (at, kind, request_id, detail)
+             VALUES (?1, 'receive_cancel_failed',
+                     (SELECT request_id FROM destinations WHERE payment_hash = ?2), ?3)",
+            params![
+                secs(now),
+                payment_hash,
+                json!({ "payment_hash": payment_hash, "error": error }).to_string()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Expires open requests whose invoice expired more than `grace` seconds
+    /// before `now`, with their active destinations (`ledger-and-recovery.md`
+    /// §6 step 6). Returns how many requests expired.
+    pub fn expire(&mut self, now: Timestamp, grace: u64) -> anyhow::Result<u32> {
+        let cutoff = secs(now) - grace as i64;
+        let tx = self.conn.transaction()?;
+        let expired: Vec<String> = tx
+            .prepare(
+                "UPDATE requests SET state = 'expired'
+                 WHERE state = 'open' AND request_id IN
+                     (SELECT request_id FROM invoices WHERE expires_at < ?1)
+                 RETURNING request_id",
+            )?
+            .query_map(params![cutoff], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        for request_id in &expired {
+            tx.execute(
+                "UPDATE destinations SET state = 'expired', updated_at = ?2
+                 WHERE request_id = ?1 AND state = 'active'",
+                params![request_id, secs(now)],
+            )?;
+            tx.execute(
+                "INSERT INTO events (at, kind, request_id, detail) VALUES (?1, 'expired', ?2, '{}')",
+                params![secs(now), request_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(expired.len() as u32)
+    }
+
     /// Records an incoming Bark movement in the payment history, attributing
     /// each part to the destination it paid, if any (`ledger-and-recovery.md`
     /// §6 step 5). A status only moves forward from pending. When a request's
@@ -536,10 +666,13 @@ fn find_destination(tx: &Transaction<'_>, method: Method, on: &str) -> anyhow::R
 /// Marks a destination paid after a successful payment, and its request paid
 /// once successful payments cover the invoice.
 fn settle(tx: &Transaction<'_>, destination: i64, now: i64) -> anyhow::Result<()> {
-    // A Lightning payment that beat its cancel is still paid (C1).
+    // A Lightning payment that beat its cancel is still paid (C1), and a
+    // receive marked cancelled because it left Bark's pending list may have
+    // completed. A late payment leaves an expired destination expired, so
+    // crediting can tell.
     tx.execute(
         "UPDATE destinations SET state = 'paid', updated_at = ?2
-         WHERE id = ?1 AND state IN ('active', 'cancel_requested')",
+         WHERE id = ?1 AND state IN ('active', 'cancel_requested', 'cancelled')",
         params![destination, now],
     )?;
     let (request_id, paid, invoiced, state): (String, i64, i64, String) = tx.query_row(
@@ -1235,5 +1368,87 @@ mod tests {
             .unwrap();
         assert_eq!(unattributed, 2);
         assert_eq!(count(&ledger, "payments"), 3);
+    }
+
+    #[test]
+    fn expires_open_requests_after_the_grace() {
+        let temp = TempLedger::new("expire");
+        let mut ledger = with_pool(&temp);
+        let (request_id, hash) = invoiced(&mut ledger);
+
+        // The invoice expires at NOW + 600; the grace is 60 s.
+        assert_eq!(
+            ledger.expire(Timestamp::from_secs(NOW + 660), 60).unwrap(),
+            0
+        );
+        assert_eq!(
+            ledger.expire(Timestamp::from_secs(NOW + 661), 60).unwrap(),
+            1
+        );
+        assert_eq!(request_state(&ledger, &request_id), "expired");
+        assert_eq!(
+            destination_states(&ledger),
+            states(&[("ark", "expired"), ("lightning", "expired")])
+        );
+        assert_eq!(
+            ledger.lightning_state(&hash).unwrap(),
+            Some(DestinationState::Expired)
+        );
+        assert_eq!(
+            ledger.expire(Timestamp::from_secs(NOW + 700), 60).unwrap(),
+            0
+        );
+
+        // A late payment is attributed and pays the request, but the
+        // destination stays expired.
+        let late = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-3"), 4762)],
+        );
+        ledger
+            .record_movement(&late, Timestamp::from_secs(NOW + 700))
+            .unwrap();
+        assert_eq!(request_state(&ledger, &request_id), "paid");
+        assert_eq!(
+            destination_states(&ledger),
+            states(&[("ark", "expired"), ("lightning", "expired")])
+        );
+    }
+
+    #[test]
+    fn a_paid_request_cancels_its_receive() {
+        let temp = TempLedger::new("cancel");
+        let mut ledger = with_pool(&temp);
+        let (_, hash) = invoiced(&mut ledger);
+        assert_eq!(ledger.lightning_state("00").unwrap(), None);
+        assert!(ledger.cancel_requested().unwrap().is_empty());
+
+        let by_ark = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-3"), 4762)],
+        );
+        ledger.record_movement(&by_ark, LATER).unwrap();
+        assert_eq!(ledger.cancel_requested().unwrap(), std::slice::from_ref(&hash));
+
+        ledger.receive_cancelled(&hash, LATER).unwrap();
+        assert_eq!(
+            ledger.lightning_state(&hash).unwrap(),
+            Some(DestinationState::Cancelled)
+        );
+        assert!(ledger.cancel_requested().unwrap().is_empty());
+
+        // The receive had in fact completed.
+        let by_lightning = movement(
+            2,
+            BarkStatus::Successful,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        ledger.record_movement(&by_lightning, LATER).unwrap();
+        assert_eq!(
+            ledger.lightning_state(&hash).unwrap(),
+            Some(DestinationState::Paid)
+        );
     }
 }
