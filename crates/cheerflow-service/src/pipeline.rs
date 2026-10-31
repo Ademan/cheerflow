@@ -3,7 +3,7 @@
 //! nothing at all. Admission is only the cap and the proof-of-work tiers
 //! (§3.13); reserved slots come later.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 
 use anyhow::Context;
@@ -27,9 +27,9 @@ use crate::ledger::{Ledger, NewRequest};
 use crate::outbox;
 use crate::relay::Relays;
 
-/// How long a request id is remembered after it was first seen, in seconds
-/// (step 6). Longer than any replay the freshness window lets through.
-pub const REPLAY_WINDOW: u64 = 15 * 60;
+/// The most request ids remembered for replay protection (step 6), about
+/// 10 MB. Past this, the oldest are forgotten and the floor rises past them.
+pub const MAX_SEEN: usize = 65_536;
 
 /// The pipeline's settings (§3.16).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +132,7 @@ pub enum Dropped {
     NotForUs,
     /// `created_at` too far from the local clock (step 5).
     Untimely,
-    /// Seen before (step 6).
+    /// Seen before, or created no later than the replay floor (step 6).
     Replayed,
 }
 
@@ -147,13 +147,15 @@ pub struct Pipeline {
 
 impl Pipeline {
     /// A pipeline for the service key `keys`, paused, with no endpoints.
-    pub fn new(keys: Keys, settings: Settings) -> Pipeline {
+    /// Requests created at or before `started` are dropped as replays: ids
+    /// seen before a restart aren't remembered.
+    pub fn new(keys: Keys, settings: Settings, started: Timestamp) -> Pipeline {
         Pipeline {
             keys,
             settings,
             endpoints: HashMap::new(),
             paused: true,
-            seen: Seen::default(),
+            seen: Seen::new(started),
         }
     }
 
@@ -233,7 +235,9 @@ impl Pipeline {
         }
 
         // 6. Replay: never two answers to one request id.
-        if !self.seen.insert(target.request, now) || ledger.is_answered(&target.request)? {
+        if !self.seen.insert(target.request, created_at, now)
+            || ledger.is_answered(&target.request)?
+        {
             return Ok(Outcome::Dropped(Dropped::Replayed));
         }
 
@@ -243,17 +247,11 @@ impl Pipeline {
             relays: self.relays(),
         };
 
-        // 7 and 8. The endpoint, then the format. A request that doesn't
-        // parse names no endpoint to check.
-        let received = match Request::from_rumor(&opened.rumor) {
-            Ok(received) => received,
-            Err(Error::AmountOutOfRange(_)) => {
-                return Ok(refuse.with(ErrorCode::AmountOutOfRange, "the amount is out of range"));
-            }
-            Err(error) => return Ok(refuse.with(ErrorCode::Invalid, &error.to_string())),
-        };
-        let request = &received.request;
-        let Some(endpoint) = self.endpoints.get(&request.endpoint) else {
+        // 7. The endpoint, read before the rest of the request.
+        let endpoint = Request::endpoint_of(&opened.rumor)
+            .ok()
+            .and_then(|coordinate| self.endpoints.get(&coordinate));
+        let Some(endpoint) = endpoint else {
             return Ok(refuse.with(ErrorCode::Invalid, "no such endpoint"));
         };
         let refuse = Refusal {
@@ -263,11 +261,20 @@ impl Pipeline {
         if endpoint.is_expired(now) {
             return Ok(refuse.with(ErrorCode::Invalid, "the endpoint has expired"));
         }
+
+        // 8. Format. The name and message are kept as sent: what to show is
+        // each consumer's choice.
+        let received = match Request::from_rumor(&opened.rumor) {
+            Ok(received) => received,
+            Err(Error::AmountOutOfRange(_)) => {
+                let reason = "the amount is out of range";
+                return Ok(refuse.with(ErrorCode::AmountOutOfRange, reason));
+            }
+            Err(error) => return Ok(refuse.with(ErrorCode::Invalid, &error.to_string())),
+        };
+        let request = &received.request;
         if let Err(error) = request.check_endpoint(endpoint) {
             return Ok(refuse.with(ErrorCode::Invalid, &error.to_string()));
-        }
-        if !is_plain_text(&request.message) || !request.name.as_deref().is_none_or(is_plain_text) {
-            return Ok(refuse.with(ErrorCode::Invalid, "the name or message isn't plain text"));
         }
 
         // 9. Admission: the cap and the proof-of-work tiers.
@@ -457,28 +464,46 @@ impl Quotes {
     }
 }
 
-/// Request ids seen in the last [`REPLAY_WINDOW`]. Kept in memory: after a
-/// restart, the ledger still refuses a second invoice for a request.
-#[derive(Default)]
+/// Request ids recently seen, and a floor: a request created at or before
+/// the floor is treated as seen. Ids leave once the freshness window would
+/// refuse them anyway; if more than [`MAX_SEEN`] remain, the oldest leave and
+/// the floor rises to them, so memory stays bounded without letting a replay
+/// through.
 struct Seen {
+    floor: Timestamp,
     ids: HashSet<EventId>,
-    order: VecDeque<(Timestamp, EventId)>,
+    by_created_at: BTreeSet<(Timestamp, EventId)>,
 }
 
 impl Seen {
-    /// Remembers `id`, returning whether it is new.
-    fn insert(&mut self, id: EventId, now: Timestamp) -> bool {
-        while let Some(&(at, old)) = self.order.front() {
-            if at.as_secs() + REPLAY_WINDOW >= now.as_secs() {
+    fn new(floor: Timestamp) -> Seen {
+        Seen {
+            floor,
+            ids: HashSet::new(),
+            by_created_at: BTreeSet::new(),
+        }
+    }
+
+    /// Remembers a request created at `created_at`, returning whether it is
+    /// new.
+    fn insert(&mut self, id: EventId, created_at: Timestamp, now: Timestamp) -> bool {
+        while let Some(&(at, old)) = self.by_created_at.first() {
+            if at.as_secs() + MAX_CLOCK_DIFFERENCE >= now.as_secs() {
                 break;
             }
             self.ids.remove(&old);
-            self.order.pop_front();
+            self.by_created_at.pop_first();
         }
-        if !self.ids.insert(id) {
+        if created_at <= self.floor || !self.ids.insert(id) {
             return false;
         }
-        self.order.push_back((now, id));
+        self.by_created_at.insert((created_at, id));
+        if self.ids.len() > MAX_SEEN
+            && let Some((at, old)) = self.by_created_at.pop_first()
+        {
+            self.ids.remove(&old);
+            self.floor = self.floor.max(at);
+        }
         true
     }
 }
@@ -509,11 +534,6 @@ fn required_work(unpaid: u32, cap: u32) -> Option<u8> {
     } else {
         Some(24)
     }
-}
-
-/// No control characters: the name and message go to an overlay as text.
-fn is_plain_text(text: &str) -> bool {
-    !text.chars().any(char::is_control)
 }
 
 /// The memo's code: the request id's first 25 bits in Crockford base32, so
@@ -673,7 +693,8 @@ mod tests {
                 cap: 4,
                 ..Settings::default()
             };
-            let mut pipeline = Pipeline::new(service.clone(), settings);
+            let started = Timestamp::from_secs(NOW.as_secs() - 600);
+            let mut pipeline = Pipeline::new(service.clone(), settings, started);
             pipeline
                 .add_endpoint(&endpoint(&identity, &service, NOW))
                 .unwrap();
@@ -835,8 +856,8 @@ mod tests {
             Outcome::Dropped(Dropped::Replayed)
         );
 
-        // After a restart, the ledger remembers.
-        fixture.pipeline.seen = Seen::default();
+        // After a restart, the ledger remembers, even below the floor.
+        fixture.pipeline.seen = Seen::new(Timestamp::from_secs(NOW.as_secs() - 600));
         assert_eq!(
             fixture.handle(&rewrapped, &invoices).await,
             Outcome::Dropped(Dropped::Replayed)
@@ -908,16 +929,23 @@ mod tests {
             name: Some("x".repeat(26)),
             ..fixture.request(btc(5_001))
         };
-        let control = Request {
-            message: "bell\u{7}".to_owned(),
-            ..fixture.request(btc(5_002))
+        // The endpoint is checked before the amount.
+        let unknown_and_zero = Request {
+            amount: btc(0),
+            ..unknown.clone()
         };
-        for request in [unknown, long, control] {
+        for request in [unknown, long, unknown_and_zero] {
             let outcome = fixture
                 .handle(&wrap_request(&request, &fixture.service), &invoices)
                 .await;
             assert_eq!(refusal(&outcome), &ErrorCode::Invalid, "{request:?}");
         }
+
+        let zero = fixture.request(btc(0));
+        let outcome = fixture
+            .handle(&wrap_request(&zero, &fixture.service), &invoices)
+            .await;
+        assert_eq!(refusal(&outcome), &ErrorCode::AmountOutOfRange);
 
         // A malformed amount, which only the reply target survives.
         let mut rumor = fixture.request(btc(5_000)).to_rumor();
@@ -1081,13 +1109,40 @@ mod tests {
         assert_eq!(work(&mined(8, 4)), 4);
     }
 
+    fn at(secs: u64) -> Timestamp {
+        Timestamp::from_secs(NOW.as_secs() + secs)
+    }
+
+    fn id(n: u32) -> EventId {
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(&n.to_be_bytes());
+        EventId::from_slice(&bytes).unwrap()
+    }
+
     #[test]
-    fn remembers_ids_for_the_window() {
-        let mut seen = Seen::default();
-        let id = EventId::from_slice(&[0; 32]).unwrap();
-        assert!(seen.insert(id, NOW));
-        assert!(!seen.insert(id, Timestamp::from_secs(NOW.as_secs() + REPLAY_WINDOW)));
-        assert!(seen.insert(id, Timestamp::from_secs(NOW.as_secs() + REPLAY_WINDOW + 1)));
+    fn remembers_ids_while_they_are_fresh() {
+        let mut seen = Seen::new(at(0));
+        // At or before the floor.
+        assert!(!seen.insert(id(1), at(0), at(1)));
+        assert!(seen.insert(id(1), at(1), at(1)));
+        assert!(!seen.insert(id(1), at(1), at(1 + MAX_CLOCK_DIFFERENCE)));
+        // Freshness refuses it from here, so it is forgotten.
+        assert!(seen.insert(id(1), at(1), at(2 + MAX_CLOCK_DIFFERENCE)));
+    }
+
+    #[test]
+    fn a_full_set_raises_the_floor() {
+        let mut seen = Seen::new(at(0));
+        let count = MAX_SEEN as u32 + 1;
+        for n in 0..count {
+            // Two requests a second, the newest first.
+            assert!(seen.insert(id(n), at(u64::from(count - n) / 2 + 1), at(0)));
+        }
+        assert_eq!(seen.ids.len(), MAX_SEEN);
+        // The oldest was forgotten, and the floor keeps it out.
+        let oldest = count - 1;
+        assert!(!seen.insert(id(oldest), at(1), at(0)));
+        assert_eq!(seen.floor, at(1));
     }
 
     #[test]

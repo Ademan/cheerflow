@@ -756,7 +756,8 @@ async fn pipeline_answers_a_viewer() {
         streamer: "Ada".to_owned(),
         ..pipeline::Settings::default()
     };
-    let mut pipeline = Pipeline::new(service.clone(), settings);
+    let started = Timestamp::from_secs(Timestamp::now().as_secs() - 1);
+    let mut pipeline = Pipeline::new(service.clone(), settings, started);
     pipeline
         .add_endpoint(&identity.sign_event(endpoint.to_unsigned()).unwrap())
         .unwrap();
