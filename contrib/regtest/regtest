@@ -323,8 +323,12 @@ write_captaind_config() {
 		base_fee_sat = 0
 		ppm_expiry_table = []
 
+		# Each Lightning receive takes VTXOs from this pool, which refills
+		# only once a block confirms, so hold enough for a few test runs.
+		# The 100000sat VTXOs cover the tests' payments without splitting
+		# a 1 BTC one.
 		[vtxopool]
-		vtxo_targets = [ "10000sat:3", "100000000sat:3" ]
+		vtxo_targets = [ "10000sat:30", "100000sat:30", "100000000sat:3" ]
 		vtxo_target_issue_threshold = 50
 		vtxo_lifetime = 432
 		vtxo_pre_expiry = 12
@@ -476,6 +480,8 @@ cmd_up() {
 		init_captaind
 		init_bark_payer
 	else
+		# The config holds no state, so a restart picks up changes to it.
+		write_captaind_config
 		start_captaind
 	fi
 	write_env
