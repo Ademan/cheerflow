@@ -249,6 +249,16 @@ impl Ledger {
         Ok(found)
     }
 
+    /// How many pool addresses are free.
+    pub fn free_count(&self) -> anyhow::Result<u32> {
+        let count = self.conn.query_row(
+            "SELECT count(*) FROM address_pool WHERE state = 'free'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    }
+
     /// Whether a request has been answered with an invoice (pipeline step 6).
     pub fn is_answered(&self, request: &EventId) -> anyhow::Result<bool> {
         let found = self
