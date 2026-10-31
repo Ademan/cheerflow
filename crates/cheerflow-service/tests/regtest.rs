@@ -17,10 +17,12 @@ use cheerflow_proto::currency::Currency;
 use cheerflow_proto::endpoint::Endpoint;
 use cheerflow_proto::kind;
 use cheerflow_proto::method::Method;
+use cheerflow_proto::receipt::ReceiptStatus;
 use cheerflow_proto::reply::{ArkDestination, Bolt11, ErrorCode, Invoice, Quote, Reply, ReplyBody};
 use cheerflow_proto::request::{ReceivedRequest, Request};
 use cheerflow_proto::status::Status;
 use cheerflow_proto::wrap::{self, Randomness};
+use cheerflow_service::credit::VTXO_FLOOR;
 use cheerflow_service::ledger::{DestinationState, Identity, Ledger, NewRequest};
 use cheerflow_service::outbox;
 use cheerflow_service::pipeline::{self, Outcome, Pipeline, Rates};
@@ -188,6 +190,7 @@ fn record_request_to(
             received_at: Timestamp::now(),
             reply: &reply,
             relays: &[RelayUrl::parse(&stack()["REGTEST_RELAY_URL"]).unwrap()],
+            min_sats: &[],
         })
         .unwrap();
     received.id.to_hex()
@@ -292,7 +295,8 @@ async fn pool_matches_bark() {
 }
 
 /// Payments by Ark and by Lightning reach the ledger, attributed to the
-/// requests they paid, and reconciling again changes nothing.
+/// requests they paid, and reconciling again changes nothing. Each is then
+/// credited: the Ark payment by the VTXOs it arrived as.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the regtest stack"]
 async fn reconcile_attributes_payments() {
@@ -358,6 +362,36 @@ async fn reconcile_attributes_payments() {
         .await
         .unwrap();
     assert_eq!(again, 0);
+
+    ledger.credit(Timestamp::now()).unwrap();
+    let ark = ledger.credits(&by_ark).unwrap();
+    assert_eq!(ark.iter().map(|credit| credit.sats).sum::<u64>(), 21_000);
+    let held: Vec<String> = wallet
+        .vtxos()
+        .await
+        .unwrap()
+        .iter()
+        .map(|vtxo| vtxo.vtxo.id().to_string())
+        .collect();
+    for credit in &ark {
+        assert_eq!(credit.method, Method::Ark);
+        // A payment can arrive as several VTXOs, depending on the payer's,
+        // and one below the floor doesn't count.
+        assert_eq!(credit.counted, credit.sats >= VTXO_FLOOR, "{ark:?}");
+        assert!(
+            held.contains(&credit.payment_id),
+            "{credit:?} not in {held:?}"
+        );
+    }
+    assert_eq!(ark.iter().filter(|credit| credit.alert).count(), 1);
+    assert_eq!(ark.last().unwrap().status, ReceiptStatus::Accepted);
+
+    let lightning = ledger.credits(&by_lightning).unwrap();
+    assert_eq!(lightning.len(), 1, "{lightning:?}");
+    assert_eq!(lightning[0].method, Method::Lightning);
+    assert_eq!(lightning[0].payment_id, invoice.payment_hash().to_string());
+    assert!(lightning[0].alert);
+    assert!(ledger.credit(Timestamp::now()).unwrap().is_empty());
 }
 
 /// The payment hashes of the wallet's pending Lightning receives.
@@ -1015,12 +1049,26 @@ async fn the_service_runs() {
     client.shutdown().await;
 
     let mut handled = Vec::new();
+    let mut credited = Vec::new();
     while let Ok(report) = reports.try_recv() {
         match report {
             Report::Handled(outcome) => handled.push(outcome),
+            Report::Credited(credits) => credited.extend(credits),
             Report::Failed { task, error } => panic!("{task}: {error}"),
             _ => {}
         }
     }
     assert_eq!(handled, [Outcome::Invoiced(id)]);
+    // Credited in the same pass that found it paid.
+    assert!(!credited.is_empty());
+    assert!(
+        credited
+            .iter()
+            .all(|credit| credit.request_id == id.to_hex())
+    );
+    assert_eq!(
+        credited.iter().map(|credit| credit.sats).sum::<u64>(),
+        21_000
+    );
+    assert_eq!(credited.iter().filter(|credit| credit.alert).count(), 1);
 }

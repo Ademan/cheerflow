@@ -1,3 +1,4 @@
+pub mod credit;
 pub mod ledger;
 pub mod outbox;
 pub mod pipeline;

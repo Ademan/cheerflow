@@ -11,6 +11,7 @@ use nostr_sdk::prelude::StreamExt;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
+use crate::ledger::Credit;
 use crate::outbox::{self, Flushed};
 use crate::pipeline::{Outcome, Pipeline, Rates};
 use crate::pool::{self, PoolSize};
@@ -39,6 +40,8 @@ pub enum Report {
     /// A wrap went through the pipeline. A refusal's error reply has been
     /// sent, unless a `Failed` report follows.
     Handled(Outcome),
+    /// Payments credited to their requests.
+    Credited(Vec<Credit>),
     Flushed(Flushed),
     Status {
         accepting: bool,
@@ -207,8 +210,10 @@ impl<R: Rates> Runner<R> {
 
     async fn reconcile(&mut self) {
         let Service { wallet, ledger } = &mut self.service;
-        if let Err(error) = reconcile::pass(wallet, ledger, Timestamp::now()).await {
-            self.fail("reconcile", error);
+        match reconcile::pass(wallet, ledger, Timestamp::now()).await {
+            Ok(credits) if credits.is_empty() => {}
+            Ok(credits) => self.report(Report::Credited(credits)),
+            Err(error) => self.fail("reconcile", error),
         }
     }
 

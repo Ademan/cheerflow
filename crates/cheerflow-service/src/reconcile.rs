@@ -8,7 +8,9 @@ use bark::subsystem::Subsystem;
 use cheerflow_proto::method::Method;
 use nostr::types::Timestamp;
 
-use crate::ledger::{BarkStatus, DestinationState, IncomingMovement, Ledger, ReceivedOn};
+use crate::ledger::{
+    BarkStatus, Credit, DestinationState, IncomingMovement, Ledger, ReceivedOn, ReceivedVtxo,
+};
 
 /// How long after an invoice's expiry its request expires and its Lightning
 /// receive is cancelled (`cheerflow-wallet.md` §3.7; the NIP allows up to
@@ -16,13 +18,18 @@ use crate::ledger::{BarkStatus, DestinationState, IncomingMovement, Ledger, Rece
 pub const EXPIRY_GRACE: u64 = 60;
 
 /// One steady-state pass (`ledger-and-recovery.md` §6 steps 3 to 6, less the
-/// pool): record payments, expire requests, then cancel the Lightning
-/// receives that leaves unwanted.
-pub async fn pass(wallet: &Wallet, ledger: &mut Ledger, now: Timestamp) -> anyhow::Result<()> {
+/// pool): record and credit payments, expire requests, then cancel the
+/// Lightning receives that leaves unwanted. Returns the new credits.
+pub async fn pass(
+    wallet: &Wallet,
+    ledger: &mut Ledger,
+    now: Timestamp,
+) -> anyhow::Result<Vec<Credit>> {
     payments(wallet, ledger, now).await?;
+    let credits = ledger.credit(now)?;
     ledger.expire(now, EXPIRY_GRACE)?;
     lightning_receives(wallet, ledger, now).await?;
-    Ok(())
+    Ok(credits)
 }
 
 /// What [`lightning_receives`] did.
@@ -75,49 +82,110 @@ pub async fn lightning_receives(
     Ok(cancels)
 }
 
-/// Records every incoming movement in Bark's history in the ledger (step 5).
-/// Returns how many payments were new or changed.
+/// Records every incoming movement in Bark's history in the ledger (step 5),
+/// skipping those already recorded with a final status. Returns how many
+/// payments were new or changed.
 pub async fn payments(wallet: &Wallet, ledger: &mut Ledger, now: Timestamp) -> anyhow::Result<u32> {
+    let recorded = ledger.final_movements()?;
     let mut changed = 0;
     for movement in wallet.history().await? {
-        if let Some(incoming) = incoming(&movement)? {
+        if recorded.contains(&movement.id.0) {
+            continue;
+        }
+        let vtxos = if is_ark_receive(&movement) {
+            received_vtxos(wallet, &movement).await?
+        } else {
+            Vec::new()
+        };
+        if let Some(incoming) = incoming(&movement, vtxos)? {
             changed += ledger.record_movement(&incoming, now)?;
         }
     }
     Ok(changed)
 }
 
-/// The movement as an incoming payment, or `None` if it isn't one. Bark
-/// fills `received_on` for Ark receives (by address) and Lightning receives
-/// (by invoice). An Ark receive to a key Bark couldn't match to an address
-/// has none, and is kept as one unattributed part.
-fn incoming(movement: &Movement) -> anyhow::Result<Option<IncomingMovement>> {
-    let mut received_on: Vec<ReceivedOn> = movement
-        .received_on
-        .iter()
-        .filter_map(|received| {
-            let (method, on) = match &received.destination {
-                PaymentMethod::Ark(address) => (Method::Ark, address.to_string()),
-                PaymentMethod::Invoice(invoice) => {
-                    (Method::Lightning, invoice.payment_hash().to_string())
-                }
-                _ => return None,
-            };
-            Some(ReceivedOn {
-                method,
-                on: Some(on),
-                sats: received.amount.to_sat(),
-            })
-        })
-        .collect();
+fn is_ark_receive(movement: &Movement) -> bool {
+    movement.subsystem.name == Subsystem::ARKOOR.as_name() && movement.subsystem.kind == "receive"
+}
+
+/// The VTXOs an Ark receive produced, each with the address it paid if the
+/// wallet derived its key, found the way Bark itself fills `received_on`.
+async fn received_vtxos(
+    wallet: &Wallet,
+    movement: &Movement,
+) -> anyhow::Result<Vec<(Option<String>, ReceivedVtxo)>> {
+    let mut vtxos = Vec::new();
+    for &id in &movement.output_vtxos {
+        let vtxo = wallet.get_vtxo_by_id(id).await?.vtxo;
+        let address = match wallet.pubkey_keypair(&vtxo.user_pubkey()).await? {
+            Some((index, _)) => Some(wallet.peek_address(index).await?.to_string()),
+            None => None,
+        };
+        let received = ReceivedVtxo {
+            id: id.to_string(),
+            sats: vtxo.amount().to_sat(),
+        };
+        vtxos.push((address, received));
+    }
+    Ok(vtxos)
+}
+
+/// The movement as an incoming payment, or `None` if it isn't one.
+///
+/// An Ark receive is split by the address each of its `vtxos` paid; one to
+/// a key Bark couldn't match to an address is kept in an unattributed part.
+/// Otherwise the parts are Bark's `received_on`, which it fills for Ark
+/// receives (by address) and Lightning receives (by invoice). An Ark receive
+/// with neither is kept as one unattributed part with no VTXOs.
+fn incoming(
+    movement: &Movement,
+    vtxos: Vec<(Option<String>, ReceivedVtxo)>,
+) -> anyhow::Result<Option<IncomingMovement>> {
+    let mut received_on: Vec<ReceivedOn> = Vec::new();
+    for (on, vtxo) in vtxos {
+        let part = match received_on.iter_mut().find(|part| part.on == on) {
+            Some(part) => part,
+            None => {
+                received_on.push(ReceivedOn {
+                    method: Method::Ark,
+                    on,
+                    sats: 0,
+                    vtxos: Vec::new(),
+                });
+                received_on.last_mut().expect("just pushed")
+            }
+        };
+        part.sats += vtxo.sats;
+        part.vtxos.push(vtxo);
+    }
     if received_on.is_empty() {
-        let is_ark_receive = movement.subsystem.name == Subsystem::ARKOOR.as_name()
-            && movement.subsystem.kind == "receive";
+        received_on = movement
+            .received_on
+            .iter()
+            .filter_map(|received| {
+                let (method, on) = match &received.destination {
+                    PaymentMethod::Ark(address) => (Method::Ark, address.to_string()),
+                    PaymentMethod::Invoice(invoice) => {
+                        (Method::Lightning, invoice.payment_hash().to_string())
+                    }
+                    _ => return None,
+                };
+                Some(ReceivedOn {
+                    method,
+                    on: Some(on),
+                    sats: received.amount.to_sat(),
+                    vtxos: Vec::new(),
+                })
+            })
+            .collect();
+    }
+    if received_on.is_empty() {
         match u64::try_from(movement.effective_balance.to_sat()) {
-            Ok(sats) if is_ark_receive && sats > 0 => received_on.push(ReceivedOn {
+            Ok(sats) if is_ark_receive(movement) && sats > 0 => received_on.push(ReceivedOn {
                 method: Method::Ark,
                 on: None,
                 sats,
+                vtxos: Vec::new(),
             }),
             _ => return Ok(None),
         }

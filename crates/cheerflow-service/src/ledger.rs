@@ -2,13 +2,15 @@
 //! in its own SQLite file next to Bark's database. The design, including why
 //! each table exists, is `ledger-and-recovery.md` in the planning repository.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, bail};
 use bitcoin::Network;
 use bitcoin::bip32::Fingerprint;
-use cheerflow_proto::amount::Denomination;
+use cheerflow_proto::amount::{Amount, Denomination, Sats};
 use cheerflow_proto::method::Method;
+use cheerflow_proto::receipt::ReceiptStatus;
 use cheerflow_proto::reply::{Reply, ReplyBody};
 use cheerflow_proto::request::ReceivedRequest;
 use nostr::event::EventId;
@@ -17,6 +19,8 @@ use nostr::nips::nip01::Coordinate;
 use nostr::types::{RelayUrl, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
+
+use crate::credit::{self, Tally};
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
 const SCHEMA_VERSION: i64 = 1;
@@ -67,6 +71,9 @@ CREATE TABLE destinations (
     key_index      INTEGER REFERENCES address_pool,
     payment_hash   TEXT UNIQUE,
     bolt11         TEXT,
+    -- The `min` this method's payments must reach, in sats, fixed when the
+    -- request is invoiced.
+    min_sats       INTEGER NOT NULL DEFAULT 0,
     state          TEXT NOT NULL CHECK (state IN
                        ('active', 'cancel_requested', 'cancelled', 'expired', 'paid')),
     updated_at     INTEGER NOT NULL,
@@ -98,6 +105,39 @@ CREATE TABLE payments (
     PRIMARY KEY (movement_id, received_on)
 );
 CREATE INDEX payments_destination ON payments (destination_id);
+
+-- The VTXOs each Ark payment arrived as: Ark payments are credited by VTXO.
+CREATE TABLE vtxos (
+    -- `<txid>:<vout>`
+    vtxo_id        TEXT PRIMARY KEY,
+    movement_id    INTEGER NOT NULL,
+    received_on    TEXT NOT NULL,
+    sats           INTEGER NOT NULL,
+    FOREIGN KEY (movement_id, received_on) REFERENCES payments
+);
+
+-- How each attributed payment counted toward its request
+-- (`cheerflow-wallet.md` §3.9): one row per Lightning payment or Ark VTXO,
+-- decided once, in the order they arrived. Receipts and Streamlabs read it.
+CREATE TABLE credits (
+    id             INTEGER PRIMARY KEY,
+    request_id     TEXT NOT NULL REFERENCES requests,
+    method         TEXT NOT NULL CHECK (method IN ('ark', 'lightning')),
+    -- The payment hash, or the VTXO's outpoint.
+    payment_id     TEXT NOT NULL UNIQUE,
+    sats           INTEGER NOT NULL,
+    counted        INTEGER NOT NULL CHECK (counted IN (0, 1)),
+    -- The request's counted total and status after this payment.
+    total_sats     INTEGER NOT NULL,
+    status         TEXT NOT NULL CHECK (status IN ('below_min', 'accepted')),
+    -- This payment first met `min`: the cheer is delivered, with its message.
+    alert          INTEGER NOT NULL CHECK (alert IN (0, 1)),
+    -- What the request is credited as after this payment, in its own
+    -- denomination; NULL if out of range.
+    credited       TEXT,
+    credited_at    INTEGER NOT NULL
+);
+CREATE INDEX credits_request ON credits (request_id);
 
 -- Nostr replies to send at least once.
 CREATE TABLE outbox (
@@ -228,6 +268,38 @@ pub struct ReceivedOn {
     /// The Ark address or the Lightning payment hash (hex), if Bark gave one.
     pub on: Option<String>,
     pub sats: u64,
+    /// For Ark, the VTXOs it arrived as.
+    pub vtxos: Vec<ReceivedVtxo>,
+}
+
+/// An Ark VTXO received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceivedVtxo {
+    /// `<txid>:<vout>`
+    pub id: String,
+    pub sats: u64,
+}
+
+/// How a payment, a Lightning payment or an Ark VTXO, was credited to its
+/// request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Credit {
+    pub id: i64,
+    pub request_id: String,
+    pub method: Method,
+    /// The payment hash, or the VTXO's outpoint.
+    pub payment_id: String,
+    pub sats: u64,
+    pub counted: bool,
+    /// The request's counted total after this payment.
+    pub total: u64,
+    /// The request's status after this payment.
+    pub status: ReceiptStatus,
+    /// This payment first met `min`: deliver the cheer, with its message.
+    pub alert: bool,
+    /// What the request is credited as after this payment; `None` if out
+    /// of range.
+    pub credited: Option<Amount>,
 }
 
 /// A request about to be answered with an invoice: everything pipeline step
@@ -242,6 +314,9 @@ pub struct NewRequest<'a> {
     pub reply: &'a Reply,
     /// Where the reply goes: the endpoint's relays.
     pub relays: &'a [RelayUrl],
+    /// The `min` each offered method's payments must reach; none for a
+    /// method not listed.
+    pub min_sats: &'a [(Method, Sats)],
 }
 
 impl Ledger {
@@ -436,13 +511,20 @@ impl Ledger {
             ],
         )?;
 
+        let min_sats = |method: Method| {
+            new.min_sats
+                .iter()
+                .find(|(m, _)| *m == method)
+                .map_or(0, |(_, sats)| sats.get())
+        };
         let mut key_indices = Vec::new();
         for destination in &invoice.ark {
             let key_index = assign(&tx, &destination.address)?;
             tx.execute(
-                "INSERT INTO destinations (request_id, method, key_index, state, updated_at)
-                 VALUES (?1, 'ark', ?2, 'active', ?3)",
-                params![request_id, key_index, now],
+                "INSERT INTO destinations (request_id, method, key_index, min_sats, state,
+                                           updated_at)
+                 VALUES (?1, 'ark', ?2, ?3, 'active', ?4)",
+                params![request_id, key_index, min_sats(Method::Ark), now],
             )?;
             key_indices.push(key_index);
         }
@@ -452,9 +534,16 @@ impl Ledger {
             .map(|bolt11| bolt11.invoice().payment_hash().to_string());
         if let (Some(bolt11), Some(payment_hash)) = (&invoice.bolt11, &payment_hash) {
             tx.execute(
-                "INSERT INTO destinations (request_id, method, payment_hash, bolt11, state, updated_at)
-                 VALUES (?1, 'lightning', ?2, ?3, 'active', ?4)",
-                params![request_id, payment_hash, bolt11.as_str(), now],
+                "INSERT INTO destinations (request_id, method, payment_hash, bolt11, min_sats,
+                                           state, updated_at)
+                 VALUES (?1, 'lightning', ?2, ?3, ?4, 'active', ?5)",
+                params![
+                    request_id,
+                    payment_hash,
+                    bolt11.as_str(),
+                    min_sats(Method::Lightning),
+                    now
+                ],
             )?;
         }
 
@@ -715,6 +804,13 @@ impl Ledger {
                             movement.json,
                         ],
                     )?;
+                    for vtxo in &part.vtxos {
+                        tx.execute(
+                            "INSERT INTO vtxos (vtxo_id, movement_id, received_on, sats)
+                             VALUES (?1, ?2, ?3, ?4)",
+                            params![vtxo.id, movement.id, on, vtxo.sats],
+                        )?;
+                    }
                     destination
                 }
                 Some((stored, destination)) if stored == "pending" && stored != status => {
@@ -751,6 +847,198 @@ impl Ledger {
         }
         tx.commit()?;
         Ok(changed)
+    }
+
+    /// The movements recorded with a final status: nothing more can change
+    /// for them.
+    pub fn final_movements(&self) -> anyhow::Result<HashSet<u32>> {
+        let mut statement = self.conn.prepare(
+            "SELECT movement_id FROM payments
+             GROUP BY movement_id HAVING sum(bark_status = 'pending') = 0",
+        )?;
+        let ids = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(ids)
+    }
+
+    /// Credits every successful, attributed payment not yet credited, in the
+    /// order they arrived (`cheerflow-wallet.md` §3.9): each Lightning
+    /// payment, and each VTXO of an Ark payment. Returns the new credits.
+    pub fn credit(&mut self, now: Timestamp) -> anyhow::Result<Vec<Credit>> {
+        let tx = self.conn.transaction()?;
+        let uncredited: Vec<(String, String, String, u64)> = tx
+            .prepare(
+                "SELECT request_id, method, payment_id, sats FROM (
+                     SELECT d.request_id, p.method, p.received_on AS payment_id, p.sats,
+                            p.first_seen_at, p.movement_id
+                     FROM payments p JOIN destinations d ON d.id = p.destination_id
+                     WHERE p.method = 'lightning' AND p.bark_status = 'successful'
+                     UNION ALL
+                     SELECT d.request_id, p.method, v.vtxo_id, v.sats,
+                            p.first_seen_at, p.movement_id
+                     FROM vtxos v
+                     JOIN payments p USING (movement_id, received_on)
+                     JOIN destinations d ON d.id = p.destination_id
+                     WHERE p.method = 'ark' AND p.bark_status = 'successful'
+                 )
+                 WHERE payment_id NOT IN (SELECT payment_id FROM credits)
+                 ORDER BY first_seen_at, movement_id, payment_id",
+            )?
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<_, _>>()?;
+
+        let mut ids = Vec::new();
+        for (request_id, method, payment_id, sats) in uncredited {
+            let method = Method::from_name(&method).context("an unknown method")?;
+            let min: u64 = tx.query_row(
+                "SELECT max(min_sats) FROM destinations WHERE request_id = ?1 AND method = ?2",
+                params![request_id, method.name()],
+                |row| row.get(0),
+            )?;
+            let decision = tally(&tx, &request_id)?.credit(method, sats, min);
+            let (amount, denomination, invoiced): (String, String, u64) = tx.query_row(
+                "SELECT r.amount, r.denomination, i.sats
+                 FROM requests r JOIN invoices i ON i.request_id = r.request_id
+                 WHERE r.request_id = ?1",
+                params![request_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            let requested = Amount::parse(&amount, &denomination)
+                .with_context(|| format!("request {request_id}'s amount"))?;
+            let credited = Sats::new(decision.tally.total)
+                .zip(Sats::new(invoiced))
+                .and_then(|(paid, invoiced)| credit::credited(&requested, paid, invoiced));
+            let status = status_name(decision.tally.status());
+            let id: i64 = tx.query_row(
+                "INSERT INTO credits (request_id, method, payment_id, sats, counted, total_sats,
+                                      status, alert, credited, credited_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 RETURNING id",
+                params![
+                    request_id,
+                    method.name(),
+                    payment_id,
+                    sats,
+                    decision.counted,
+                    decision.tally.total,
+                    status,
+                    decision.alert,
+                    credited.as_ref().map(Amount::to_value_string),
+                    secs(now),
+                ],
+                |row| row.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO events (at, kind, request_id, detail) VALUES (?1, 'credited', ?2, ?3)",
+                params![
+                    secs(now),
+                    request_id,
+                    json!({
+                        "payment": payment_id,
+                        "method": method.name(),
+                        "sats": sats,
+                        "counted": decision.counted,
+                        "total": decision.tally.total,
+                        "min": decision.tally.min,
+                        "status": status,
+                        "alert": decision.alert,
+                    })
+                    .to_string(),
+                ],
+            )?;
+            ids.push(id);
+        }
+        let credits = ids
+            .into_iter()
+            .map(|id| read_credits(&tx, "c.id = ?1", params![id]).map(|mut c| c.remove(0)))
+            .collect::<anyhow::Result<_>>()?;
+        tx.commit()?;
+        Ok(credits)
+    }
+
+    /// A request's credits, in the order they were made.
+    pub fn credits(&self, request_id: &str) -> anyhow::Result<Vec<Credit>> {
+        read_credits(&self.conn, "c.request_id = ?1", params![request_id])
+    }
+}
+
+/// What a request has been credited so far.
+fn tally(tx: &Transaction<'_>, request_id: &str) -> anyhow::Result<Tally> {
+    let (total, vtxos, accepted, min) = tx.query_row(
+        "SELECT coalesce(sum(CASE WHEN counted THEN sats END), 0),
+                count(CASE WHEN counted AND method = 'ark' THEN 1 END),
+                coalesce(max(status = 'accepted'), 0),
+                (SELECT coalesce(max(min_sats), 0) FROM destinations
+                 WHERE request_id = ?1
+                   AND method IN (SELECT method FROM credits
+                                  WHERE request_id = ?1 AND counted))
+         FROM credits WHERE request_id = ?1",
+        params![request_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    Ok(Tally {
+        total,
+        vtxos,
+        min,
+        accepted,
+    })
+}
+
+fn read_credits(
+    conn: &Connection,
+    condition: &str,
+    params: impl rusqlite::Params,
+) -> anyhow::Result<Vec<Credit>> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT c.id, c.request_id, c.method, c.payment_id, c.sats, c.counted, c.total_sats,
+                c.status, c.alert, c.credited, r.denomination
+         FROM credits c JOIN requests r ON r.request_id = c.request_id
+         WHERE {condition} ORDER BY c.id"
+    ))?;
+    let rows = statement.query_map(params, |row| {
+        let method: String = row.get(2)?;
+        let status: String = row.get(7)?;
+        let credited: Option<String> = row.get(9)?;
+        let denomination: String = row.get(10)?;
+        let credit = Credit {
+            id: row.get(0)?,
+            request_id: row.get(1)?,
+            method: Method::Ark,
+            payment_id: row.get(3)?,
+            sats: row.get(4)?,
+            counted: row.get(5)?,
+            total: row.get(6)?,
+            status: ReceiptStatus::BelowMin,
+            alert: row.get(8)?,
+            credited: None,
+        };
+        Ok((credit, method, status, credited, denomination))
+    })?;
+    let mut credits = Vec::new();
+    for row in rows {
+        let (mut credit, method, status, credited, denomination) = row?;
+        credit.method = Method::from_name(&method).context("an unknown method")?;
+        credit.status = match status.as_str() {
+            "accepted" => ReceiptStatus::Accepted,
+            "below_min" => ReceiptStatus::BelowMin,
+            _ => bail!("unknown credit status {status}"),
+        };
+        credit.credited = credited
+            .map(|value| Amount::parse(&value, &denomination))
+            .transpose()
+            .context("a credited amount")?;
+        credits.push(credit);
+    }
+    Ok(credits)
+}
+
+fn status_name(status: ReceiptStatus) -> &'static str {
+    match status {
+        ReceiptStatus::Accepted => "accepted",
+        ReceiptStatus::BelowMin => "below_min",
     }
 }
 
@@ -1111,6 +1399,7 @@ mod tests {
                 received_at: Timestamp::from_secs(NOW),
                 reply: &reply,
                 relays: &relays(),
+                min_sats: &[],
             })
             .unwrap();
 
@@ -1169,6 +1458,7 @@ mod tests {
                 received_at: Timestamp::from_secs(NOW),
                 reply: &reply,
                 relays: &relays(),
+                min_sats: &[],
             })
             .unwrap();
         let quote: Option<String> = ledger
@@ -1201,6 +1491,7 @@ mod tests {
                 received_at: Timestamp::from_secs(NOW),
                 reply: &reply,
                 relays: &relays(),
+                min_sats: &[],
             })
         };
 
@@ -1236,6 +1527,7 @@ mod tests {
                     received_at: Timestamp::from_secs(NOW),
                     reply: &reply,
                     relays: &relays(),
+                    min_sats: &[],
                 })
                 .is_err()
         );
@@ -1266,6 +1558,7 @@ mod tests {
                     received_at: Timestamp::from_secs(NOW),
                     reply: &reply,
                     relays: &relays(),
+                    min_sats: &[],
                 })
                 .is_err()
         );
@@ -1275,6 +1568,11 @@ mod tests {
     /// Records a USD request for 4762 sats offering `tark-3` and a Lightning
     /// invoice, returning the request id and the invoice's payment hash.
     fn invoiced(ledger: &mut Ledger) -> (String, String) {
+        invoiced_with_min(ledger, &[])
+    }
+
+    /// As [`invoiced`], with these minimums.
+    fn invoiced_with_min(ledger: &mut Ledger, min_sats: &[(Method, Sats)]) -> (String, String) {
         let (received, rumor) = request_for("5.00", "USD");
         let bolt11 = bolt11(4762, 5);
         let payment_hash = bolt11.invoice().payment_hash().to_string();
@@ -1295,6 +1593,7 @@ mod tests {
                 received_at: Timestamp::from_secs(NOW),
                 reply: &reply,
                 relays: &relays(),
+                min_sats,
             })
             .unwrap();
         (received.id.to_hex(), payment_hash)
@@ -1310,10 +1609,19 @@ mod tests {
             status,
             received_on: parts
                 .iter()
-                .map(|(method, on, sats)| ReceivedOn {
+                .enumerate()
+                .map(|(i, (method, on, sats))| ReceivedOn {
                     method: *method,
                     on: on.map(str::to_owned),
                     sats: *sats,
+                    // An Ark part arrives as one VTXO.
+                    vtxos: match method {
+                        Method::Ark => vec![ReceivedVtxo {
+                            id: format!("{id:064x}:{i}"),
+                            sats: *sats,
+                        }],
+                        Method::Lightning => Vec::new(),
+                    },
                 })
                 .collect(),
             json: format!("{{\"id\":{id}}}"),
@@ -1558,6 +1866,186 @@ mod tests {
         assert_eq!(
             ledger.lightning_state(&hash).unwrap(),
             Some(DestinationState::Paid)
+        );
+    }
+
+    fn credits(
+        ledger: &Ledger,
+        request_id: &str,
+    ) -> Vec<(String, u64, bool, u64, ReceiptStatus, bool, String)> {
+        ledger
+            .credits(request_id)
+            .unwrap()
+            .into_iter()
+            .map(|credit| {
+                (
+                    credit.payment_id,
+                    credit.sats,
+                    credit.counted,
+                    credit.total,
+                    credit.status,
+                    credit.alert,
+                    credit.credited.unwrap().to_value_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn credits_each_payment_once_in_order() {
+        use ReceiptStatus::{Accepted, BelowMin};
+
+        let temp = TempLedger::new("credit");
+        let mut ledger = with_pool(&temp);
+        let min_sats = [
+            (Method::Ark, Sats::new(3000).unwrap()),
+            (Method::Lightning, Sats::new(4000).unwrap()),
+        ];
+        let (request_id, hash) = invoiced_with_min(&mut ledger, &min_sats);
+        let vtxo = |movement: u32| format!("{movement:064x}:0");
+
+        // Short of min, then a VTXO below the floor, then enough.
+        for (id, sats) in [(1, 2000), (2, 500), (3, 1500)] {
+            let ark = movement(
+                id,
+                BarkStatus::Successful,
+                &[(Method::Ark, Some("tark-3"), sats)],
+            );
+            ledger.record_movement(&ark, LATER).unwrap();
+        }
+        let pending = movement(
+            4,
+            BarkStatus::Pending,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        ledger.record_movement(&pending, LATER).unwrap();
+        assert_eq!(ledger.credit(LATER).unwrap().len(), 3);
+        assert_eq!(
+            credits(&ledger, &request_id),
+            [
+                (
+                    vtxo(1),
+                    2000,
+                    true,
+                    2000,
+                    BelowMin,
+                    false,
+                    "2.10".to_owned()
+                ),
+                (
+                    vtxo(2),
+                    500,
+                    false,
+                    2000,
+                    BelowMin,
+                    false,
+                    "2.10".to_owned()
+                ),
+                (vtxo(3), 1500, true, 3500, Accepted, true, "3.67".to_owned()),
+            ]
+        );
+        assert!(ledger.credit(LATER).unwrap().is_empty(), "credited once");
+
+        // The pending Lightning payment completes: counted, no second alert.
+        let done = movement(
+            4,
+            BarkStatus::Successful,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        ledger.record_movement(&done, LATER).unwrap();
+        let credited = ledger.credit(LATER).unwrap();
+        assert_eq!(credited.len(), 1);
+        assert_eq!(credited[0].method, Method::Lightning);
+        assert_eq!(credited[0].payment_id, hash);
+        assert_eq!(credited[0].total, 8262);
+        assert_eq!(credited[0].status, Accepted);
+        assert!(!credited[0].alert);
+        assert_eq!(
+            credited[0].credited,
+            Some(Amount::parse("8.67", "USD").unwrap())
+        );
+    }
+
+    #[test]
+    fn the_method_with_the_higher_min_decides() {
+        let temp = TempLedger::new("credit-min");
+        let mut ledger = with_pool(&temp);
+        let min_sats = [
+            (Method::Ark, Sats::new(1000).unwrap()),
+            (Method::Lightning, Sats::new(4762).unwrap()),
+        ];
+        let (request_id, hash) = invoiced_with_min(&mut ledger, &min_sats);
+        let lightning = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Lightning, Some(&hash), 4000)],
+        );
+        ledger.record_movement(&lightning, LATER).unwrap();
+        let ark = movement(
+            2,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-3"), 1000)],
+        );
+        ledger.record_movement(&ark, LATER).unwrap();
+        let credited = ledger.credit(LATER).unwrap();
+        assert_eq!(credited[0].status, ReceiptStatus::BelowMin, "short of 4762");
+        assert_eq!(credited[1].status, ReceiptStatus::Accepted);
+        assert!(credited[1].alert);
+        assert_eq!(credits(&ledger, &request_id).len(), 2);
+    }
+
+    #[test]
+    fn only_successful_attributed_payments_are_credited() {
+        let temp = TempLedger::new("credit-skip");
+        let mut ledger = with_pool(&temp);
+        let (request_id, hash) = invoiced(&mut ledger);
+        let movements = [
+            movement(
+                1,
+                BarkStatus::Pending,
+                &[(Method::Lightning, Some(&hash), 4762)],
+            ),
+            movement(
+                2,
+                BarkStatus::Successful,
+                &[(Method::Ark, Some("tark-4"), 4762)],
+            ),
+            movement(3, BarkStatus::Successful, &[(Method::Ark, None, 4762)]),
+            movement(
+                4,
+                BarkStatus::Failed,
+                &[(Method::Ark, Some("tark-3"), 4762)],
+            ),
+        ];
+        for movement in &movements {
+            ledger.record_movement(movement, LATER).unwrap();
+        }
+        assert!(ledger.credit(LATER).unwrap().is_empty());
+        assert!(ledger.credits(&request_id).unwrap().is_empty());
+        let recorded = ledger.final_movements().unwrap();
+        assert_eq!(recorded, HashSet::from([2, 3, 4]), "1 is still pending");
+    }
+
+    #[test]
+    fn a_late_payment_is_credited() {
+        let temp = TempLedger::new("credit-late");
+        let mut ledger = with_pool(&temp);
+        let (request_id, _) = invoiced(&mut ledger);
+        let later = Timestamp::from_secs(NOW + 3600);
+        ledger.expire(later, 60).unwrap();
+        let late = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-3"), 4762)],
+        );
+        ledger.record_movement(&late, later).unwrap();
+        let credited = ledger.credit(later).unwrap();
+        assert_eq!(credited.len(), 1);
+        assert_eq!(credited[0].request_id, request_id);
+        assert!(credited[0].alert);
+        assert_eq!(
+            credited[0].credited,
+            Some(Amount::parse("5.00", "USD").unwrap())
         );
     }
 

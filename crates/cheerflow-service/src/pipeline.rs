@@ -23,6 +23,7 @@ use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip13;
 use nostr::types::{RelayUrl, Timestamp};
 
+use crate::credit;
 use crate::ledger::{Ledger, NewRequest};
 use crate::outbox;
 use crate::relay::Relays;
@@ -374,12 +375,23 @@ impl Pipeline {
             expiration: Timestamp::from_secs(now.as_secs() + self.settings.validity),
         };
         let reply = Reply::invoice(&target, now, invoice);
+        // Crediting checks payments against `min` with the same quotes.
+        let min_sats: Vec<(Method, Sats)> = methods
+            .iter()
+            .map(|&method| {
+                let min = credit::min_sats(endpoint, method, |currency| {
+                    quotes.get(currency).map(|quote| quote.rate)
+                });
+                (method, min)
+            })
+            .collect();
         ledger.record_request(&NewRequest {
             received: &received,
             rumor: &opened.rumor.as_json(),
             received_at: now,
             reply: &reply,
             relays: &endpoint.relays,
+            min_sats: &min_sats,
         })?;
         Ok(Outcome::Invoiced(received.id))
     }
