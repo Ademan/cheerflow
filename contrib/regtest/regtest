@@ -325,10 +325,10 @@ write_captaind_config() {
 
 		# Each Lightning receive takes VTXOs from this pool, which refills
 		# only once a block confirms, so hold enough for a few test runs.
-		# The 100000sat VTXOs cover the tests' payments without splitting
-		# a 1 BTC one.
+		# The 100000sat VTXOs cover the tests' payments. Every refill locks
+		# captaind's funds until the VTXOs expire, so none are large.
 		[vtxopool]
-		vtxo_targets = [ "10000sat:30", "100000sat:30", "100000000sat:3" ]
+		vtxo_targets = [ "10000sat:30", "100000sat:30", "1000000sat:3" ]
 		vtxo_target_issue_threshold = 50
 		vtxo_lifetime = 432
 		vtxo_pre_expiry = 12
