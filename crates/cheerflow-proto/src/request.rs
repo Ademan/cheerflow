@@ -102,13 +102,7 @@ impl Request {
         let target = ReplyTarget::from_rumor(rumor)?;
         let tags = TagList::new(&rumor.tags);
 
-        let coordinates = tags
-            .all("a")
-            .map(|a| a.coordinate(1))
-            .collect::<Result<Vec<_>, _>>()?;
-        let of_kind = |kind| coordinates.iter().filter(move |c| c.kind == kind).cloned();
-        let endpoint = at_most_one("a", of_kind(kind::ENDPOINT))?.ok_or(Error::MissingTag("a"))?;
-        let live_event = at_most_one("a", of_kind(kind::LIVE_EVENT))?;
+        let (endpoint, live_event) = coordinates(&tags)?;
 
         let amount = tags.one("amount")?.amount(1)?;
         if amount.is_zero() {
@@ -130,6 +124,13 @@ impl Request {
                 message: rumor.content.clone(),
             },
         })
+    }
+
+    /// Reads just the endpoint a request rumor names, so a service can
+    /// check it before the rest of the request. Fails exactly when
+    /// [`Request::from_rumor`] fails on the `a` tags, which it reads first.
+    pub fn endpoint_of(rumor: &UnsignedEvent) -> Result<Coordinate, Error> {
+        coordinates(&TagList::new(&rumor.tags)).map(|(endpoint, _)| endpoint)
     }
 
     /// The rumor to seal with the payer key.
@@ -191,6 +192,18 @@ impl Request {
         }
         Ok(())
     }
+}
+
+/// The endpoint (required) and live event (optional) a request names.
+fn coordinates(tags: &TagList<'_>) -> Result<(Coordinate, Option<Coordinate>), Error> {
+    let coordinates = tags
+        .all("a")
+        .map(|a| a.coordinate(1))
+        .collect::<Result<Vec<_>, _>>()?;
+    let of_kind = |kind| coordinates.iter().filter(move |c| c.kind == kind).cloned();
+    let endpoint = at_most_one("a", of_kind(kind::ENDPOINT))?.ok_or(Error::MissingTag("a"))?;
+    let live_event = at_most_one("a", of_kind(kind::LIVE_EVENT))?;
+    Ok((endpoint, live_event))
 }
 
 #[cfg(test)]
@@ -333,6 +346,25 @@ mod tests {
             received.reply_target(),
             ReplyTarget::from_rumor(&sample().to_rumor()).unwrap()
         );
+    }
+
+    #[test]
+    fn endpoint_survives_amount_errors() {
+        let mut tags = base_tags();
+        tags[3][1] = "0.00".to_owned();
+        let mut rumor = sample().to_rumor();
+        rumor.tags = Tags::from_list(tags.into_iter().map(tag).collect());
+        assert_eq!(
+            Request::from_rumor(&rumor),
+            Err(Error::AmountOutOfRange("amount"))
+        );
+        assert_eq!(Request::endpoint_of(&rumor), Ok(sample().endpoint));
+
+        let mut tags = base_tags();
+        tags.remove(1);
+        let mut rumor = sample().to_rumor();
+        rumor.tags = Tags::from_list(tags.into_iter().map(tag).collect());
+        assert_eq!(Request::endpoint_of(&rumor), Err(Error::MissingTag("a")));
     }
 
     #[test]
