@@ -7,8 +7,15 @@ use std::path::Path;
 use anyhow::{Context, bail};
 use bitcoin::Network;
 use bitcoin::bip32::Fingerprint;
+use cheerflow_proto::amount::Denomination;
+use cheerflow_proto::reply::{Reply, ReplyBody};
+use cheerflow_proto::request::ReceivedRequest;
+use nostr::event::EventId;
 use nostr::key::PublicKey;
-use rusqlite::{Connection, OptionalExtension, params};
+use nostr::nips::nip01::Coordinate;
+use nostr::types::{RelayUrl, Timestamp};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde_json::json;
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
 const SCHEMA_VERSION: i64 = 1;
@@ -130,11 +137,28 @@ impl Identity {
 }
 
 pub struct Ledger {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read by the operations still to come")
-    )]
     conn: Connection,
+}
+
+/// An Ark address in the pool, ready to offer to a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolAddress {
+    pub key_index: u32,
+    pub address: String,
+}
+
+/// A request about to be answered with an invoice: everything pipeline step
+/// 13 records.
+pub struct NewRequest<'a> {
+    pub received: &'a ReceivedRequest,
+    /// The request rumor's JSON, exactly as decrypted.
+    pub rumor: &'a str,
+    pub received_at: Timestamp,
+    /// The invoice reply, exactly as it will be sent. Its Ark addresses must
+    /// be free in the pool.
+    pub reply: &'a Reply,
+    /// Where the reply goes: the endpoint's relays.
+    pub relays: &'a [RelayUrl],
 }
 
 impl Ledger {
@@ -194,12 +218,207 @@ impl Ledger {
         }
         Ok(Ledger { conn })
     }
+
+    /// Adds an address that Bark has derived to the pool, free.
+    pub fn add_to_pool(&self, key_index: u32, address: &str, now: Timestamp) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT INTO address_pool (key_index, address, state, derived_at)
+             VALUES (?1, ?2, 'free', ?3)",
+            params![key_index, address, secs(now)],
+        )?;
+        Ok(())
+    }
+
+    /// The free address with the lowest index, if any. It stays free until a
+    /// request that offers it is recorded.
+    pub fn free_address(&self) -> anyhow::Result<Option<PoolAddress>> {
+        let found = self
+            .conn
+            .query_row(
+                "SELECT key_index, address FROM address_pool WHERE state = 'free'
+                 ORDER BY key_index LIMIT 1",
+                [],
+                |row| {
+                    Ok(PoolAddress {
+                        key_index: row.get(0)?,
+                        address: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    /// Whether a request has been answered with an invoice (pipeline step 6).
+    pub fn is_answered(&self, request: &EventId) -> anyhow::Result<bool> {
+        let found = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM requests WHERE request_id = ?1",
+                params![request.to_hex()],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Records a request and the invoice answering it, in one transaction
+    /// (pipeline step 13): the request, the invoice rumor, its destinations,
+    /// their addresses leaving the pool, the reply in the outbox and an
+    /// event. Nothing is recorded if any of it fails, including when the
+    /// request was already answered or an address isn't free.
+    pub fn record_request(&mut self, new: &NewRequest<'_>) -> anyhow::Result<()> {
+        let request = &new.received.request;
+        let ReplyBody::Invoice(invoice) = &new.reply.body else {
+            bail!("only invoices are recorded");
+        };
+        if new.reply.request != new.received.id {
+            bail!("the invoice answers another request");
+        }
+        // The quote the amount was priced with.
+        let quote = match request.amount.denomination() {
+            Denomination::Btc => None,
+            Denomination::Fiat(currency) => {
+                let quote = invoice
+                    .quotes
+                    .iter()
+                    .find(|quote| quote.currency == currency)
+                    .context("the invoice has no quote in the requested currency")?;
+                Some(
+                    json!({
+                        "rate": quote.rate.to_value_string(),
+                        "currency": quote.currency.code(),
+                        "timestamp": quote.timestamp.as_secs(),
+                        "sources": quote.sources,
+                    })
+                    .to_string(),
+                )
+            }
+        };
+        let rumor = new.reply.to_rumor();
+        let rumor_id = rumor.id.context("the invoice rumor has no id")?;
+        let request_id = new.received.id.to_hex();
+        let now = secs(new.reply.created_at);
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO requests (request_id, received_at, rumor, payer_pubkey, reply_pubkey,
+                                   endpoint, amount, denomination, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open')",
+            params![
+                request_id,
+                secs(new.received_at),
+                new.rumor,
+                request.payer.to_hex(),
+                request.reply_key.to_hex(),
+                coordinate(&request.endpoint),
+                request.amount.to_value_string(),
+                request.amount.denomination().code(),
+            ],
+        )
+        .with_context(|| format!("recording request {request_id}"))?;
+        tx.execute(
+            "INSERT INTO invoices (request_id, rumor, rumor_id, sats, quote, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                request_id,
+                rumor.as_json(),
+                rumor_id.to_hex(),
+                invoice.amount.get(),
+                quote,
+                now,
+                secs(invoice.expiration),
+            ],
+        )?;
+
+        let mut key_indices = Vec::new();
+        for destination in &invoice.ark {
+            let key_index = assign(&tx, &destination.address)?;
+            tx.execute(
+                "INSERT INTO destinations (request_id, method, key_index, state, updated_at)
+                 VALUES (?1, 'ark', ?2, 'active', ?3)",
+                params![request_id, key_index, now],
+            )?;
+            key_indices.push(key_index);
+        }
+        let payment_hash = invoice
+            .bolt11
+            .as_ref()
+            .map(|bolt11| bolt11.invoice().payment_hash().to_string());
+        if let (Some(bolt11), Some(payment_hash)) = (&invoice.bolt11, &payment_hash) {
+            tx.execute(
+                "INSERT INTO destinations (request_id, method, payment_hash, bolt11, state, updated_at)
+                 VALUES (?1, 'lightning', ?2, ?3, 'active', ?4)",
+                params![request_id, payment_hash, bolt11.as_str(), now],
+            )?;
+        }
+
+        let relays: Vec<&str> = new.relays.iter().map(RelayUrl::as_str).collect();
+        tx.execute(
+            "INSERT INTO outbox (kind, request_id, payload, created_at)
+             VALUES ('reply', ?1, ?2, ?3)",
+            params![request_id, json!({ "relays": relays }).to_string(), now],
+        )?;
+        tx.execute(
+            "INSERT INTO events (at, kind, request_id, detail) VALUES (?1, 'invoiced', ?2, ?3)",
+            params![
+                now,
+                request_id,
+                json!({
+                    "sats": invoice.amount.get(),
+                    "ark": key_indices,
+                    "lightning": payment_hash,
+                })
+                .to_string(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// Moves a free pool address to assigned, returning its key index.
+fn assign(tx: &Transaction<'_>, address: &str) -> anyhow::Result<u32> {
+    let key_index: Option<u32> = tx
+        .query_row(
+            "UPDATE address_pool SET state = 'assigned'
+             WHERE address = ?1 AND state = 'free' RETURNING key_index",
+            params![address],
+            |row| row.get(0),
+        )
+        .optional()?;
+    key_index.with_context(|| format!("{address} isn't a free address in the pool"))
+}
+
+/// Times are stored as Unix seconds.
+fn secs(time: Timestamp) -> i64 {
+    time.as_secs() as i64
+}
+
+/// An `a` tag's value, `<kind>:<pubkey>:<identifier>`.
+fn coordinate(coordinate: &Coordinate) -> String {
+    format!(
+        "{}:{}:{}",
+        coordinate.kind.as_u16(),
+        coordinate.public_key.to_hex(),
+        coordinate.identifier
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::str::FromStr;
+    use std::time::Duration;
+
+    use bitcoin::hashes::{Hash, sha256};
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use cheerflow_proto::amount::{Amount, Rate, Sats};
+    use cheerflow_proto::reply::{ArkDestination, Bolt11, Invoice, Quote};
+    use cheerflow_proto::request::Request;
+    use lightning_invoice::{Currency as LnNetwork, InvoiceBuilder, PaymentSecret};
+    use nostr::event::Kind;
+    use nostr::key::Keys;
 
     use super::*;
 
@@ -335,5 +554,287 @@ mod tests {
             "assigned twice"
         );
         insert("lightning", None, Some("h"), Some("lnbcrt1")).unwrap();
+    }
+
+    fn keys(n: u8) -> Keys {
+        Keys::parse(&format!("{n:064x}")).unwrap()
+    }
+
+    const NOW: u64 = 1_761_068_702;
+
+    /// A request for `amount` in `denomination`, as received.
+    fn request_for(amount: &str, denomination: &str) -> (ReceivedRequest, String) {
+        let request = Request {
+            payer: keys(3).public_key(),
+            created_at: Timestamp::from_secs(NOW),
+            service: keys(2).public_key(),
+            endpoint: Coordinate::new(Kind::from_u16(32842), keys(1).public_key())
+                .identifier("main"),
+            reply_key: keys(4).public_key(),
+            amount: Amount::parse(amount, denomination).unwrap(),
+            name: None,
+            live_event: None,
+            message: "gm".to_owned(),
+        };
+        let rumor = request.to_rumor();
+        let received = ReceivedRequest {
+            id: rumor.compute_id(),
+            request,
+        };
+        (received, rumor.as_json())
+    }
+
+    /// A signed BOLT11 invoice for `sats`, made reproducibly from `seed`.
+    fn bolt11(sats: u64, seed: u8) -> Bolt11 {
+        let secp = Secp256k1::new();
+        let node_key = SecretKey::from_slice(&[0x11; 32]).unwrap();
+        let text = InvoiceBuilder::new(LnNetwork::Regtest)
+            .description("cheer".to_owned())
+            .payment_hash(sha256::Hash::hash(&[seed; 32]))
+            .payment_secret(PaymentSecret([seed ^ 0xff; 32]))
+            .duration_since_epoch(Duration::from_secs(NOW))
+            .min_final_cltv_expiry_delta(144)
+            .amount_milli_satoshis(sats * 1000)
+            .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &node_key))
+            .unwrap()
+            .to_string();
+        Bolt11::parse(&text).unwrap()
+    }
+
+    fn usd_quote() -> Quote {
+        let Denomination::Fiat(currency) = Denomination::parse("USD").unwrap() else {
+            unreachable!()
+        };
+        Quote {
+            rate: Rate::parse("105000").unwrap(),
+            currency,
+            timestamp: Timestamp::from_secs(NOW - 30),
+            sources: "median:test".to_owned(),
+        }
+    }
+
+    fn invoice_reply(received: &ReceivedRequest, invoice: Invoice) -> Reply {
+        Reply::invoice(
+            &received.reply_target(),
+            Timestamp::from_secs(NOW + 1),
+            invoice,
+        )
+    }
+
+    fn ark(address: &str) -> ArkDestination {
+        ArkDestination {
+            address: address.to_owned(),
+            label: None,
+        }
+    }
+
+    fn relays() -> Vec<RelayUrl> {
+        vec![RelayUrl::parse("ws://127.0.0.1:28777").unwrap()]
+    }
+
+    /// A ledger with free pool addresses `tark-<i>` at indices 3, 4 and 5.
+    fn with_pool(temp: &TempLedger) -> Ledger {
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        for i in [5, 3, 4] {
+            ledger
+                .add_to_pool(i, &format!("tark-{i}"), Timestamp::from_secs(NOW))
+                .unwrap();
+        }
+        ledger
+    }
+
+    fn count(ledger: &Ledger, table: &str) -> i64 {
+        ledger
+            .conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn records_a_request() {
+        let temp = TempLedger::new("record");
+        let mut ledger = with_pool(&temp);
+        let (received, rumor) = request_for("5.00", "USD");
+        let free = ledger.free_address().unwrap().unwrap();
+        assert_eq!(free.key_index, 3, "the lowest index first");
+        let reply = invoice_reply(
+            &received,
+            Invoice {
+                amount: Sats::new(4762).unwrap(),
+                bolt11: Some(bolt11(4762, 1)),
+                ark: vec![ark(&free.address)],
+                quotes: vec![usd_quote()],
+                expiration: Timestamp::from_secs(NOW + 600),
+            },
+        );
+        assert!(!ledger.is_answered(&received.id).unwrap());
+        ledger
+            .record_request(&NewRequest {
+                received: &received,
+                rumor: &rumor,
+                received_at: Timestamp::from_secs(NOW),
+                reply: &reply,
+                relays: &relays(),
+            })
+            .unwrap();
+
+        assert!(ledger.is_answered(&received.id).unwrap());
+        assert_eq!(ledger.free_address().unwrap().unwrap().key_index, 4);
+        let (stored, rumor_id, quote): (String, String, String) = ledger
+            .conn
+            .query_row("SELECT rumor, rumor_id, quote FROM invoices", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        let sent = reply.to_rumor();
+        assert_eq!(stored, sent.as_json(), "stored as it will be sent");
+        assert_eq!(rumor_id, sent.id.unwrap().to_hex());
+        assert!(quote.contains("\"rate\":\"105000\""), "{quote}");
+        let methods: Vec<String> = ledger
+            .conn
+            .prepare("SELECT method FROM destinations ORDER BY method")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(methods, ["ark", "lightning"]);
+        let payload: String = ledger
+            .conn
+            .query_row(
+                "SELECT payload FROM outbox WHERE done_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(payload.contains("ws://127.0.0.1:28777"), "{payload}");
+        assert_eq!(count(&ledger, "events"), 1);
+    }
+
+    #[test]
+    fn a_btc_request_has_no_quote() {
+        let temp = TempLedger::new("btc");
+        let mut ledger = with_pool(&temp);
+        let (received, rumor) = request_for("0.00002100", "BTC");
+        let reply = invoice_reply(
+            &received,
+            Invoice {
+                amount: Sats::new(2100).unwrap(),
+                bolt11: Some(bolt11(2100, 2)),
+                ark: Vec::new(),
+                quotes: vec![usd_quote()],
+                expiration: Timestamp::from_secs(NOW + 600),
+            },
+        );
+        ledger
+            .record_request(&NewRequest {
+                received: &received,
+                rumor: &rumor,
+                received_at: Timestamp::from_secs(NOW),
+                reply: &reply,
+                relays: &relays(),
+            })
+            .unwrap();
+        let quote: Option<String> = ledger
+            .conn
+            .query_row("SELECT quote FROM invoices", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(quote, None);
+        assert_eq!(count(&ledger, "destinations"), 1);
+    }
+
+    #[test]
+    fn records_nothing_when_any_part_fails() {
+        let temp = TempLedger::new("atomic");
+        let mut ledger = with_pool(&temp);
+        let (received, rumor) = request_for("5.00", "USD");
+        let record = |ledger: &mut Ledger, addresses: &[&str]| {
+            let reply = invoice_reply(
+                &received,
+                Invoice {
+                    amount: Sats::new(4762).unwrap(),
+                    bolt11: Some(bolt11(4762, 3)),
+                    ark: addresses.iter().map(|address| ark(address)).collect(),
+                    quotes: vec![usd_quote()],
+                    expiration: Timestamp::from_secs(NOW + 600),
+                },
+            );
+            ledger.record_request(&NewRequest {
+                received: &received,
+                rumor: &rumor,
+                received_at: Timestamp::from_secs(NOW),
+                reply: &reply,
+                relays: &relays(),
+            })
+        };
+
+        // The second address isn't in the pool.
+        assert!(record(&mut ledger, &["tark-3", "tark-9"]).is_err());
+        for table in ["requests", "invoices", "destinations", "outbox", "events"] {
+            assert_eq!(count(&ledger, table), 0, "{table}");
+        }
+        assert_eq!(ledger.free_address().unwrap().unwrap().key_index, 3);
+
+        record(&mut ledger, &["tark-3"]).unwrap();
+        // A replay, even offering another address, records nothing more.
+        assert!(record(&mut ledger, &["tark-4"]).is_err());
+        assert_eq!(count(&ledger, "requests"), 1);
+        assert_eq!(ledger.free_address().unwrap().unwrap().key_index, 4);
+        // Nor can another request take an assigned address.
+        let (other, other_rumor) = request_for("6.00", "USD");
+        let reply = invoice_reply(
+            &other,
+            Invoice {
+                amount: Sats::new(5714).unwrap(),
+                bolt11: None,
+                ark: vec![ark("tark-3")],
+                quotes: vec![usd_quote()],
+                expiration: Timestamp::from_secs(NOW + 600),
+            },
+        );
+        assert!(
+            ledger
+                .record_request(&NewRequest {
+                    received: &other,
+                    rumor: &other_rumor,
+                    received_at: Timestamp::from_secs(NOW),
+                    reply: &reply,
+                    relays: &relays(),
+                })
+                .is_err()
+        );
+        assert_eq!(count(&ledger, "requests"), 1);
+    }
+
+    #[test]
+    fn refuses_a_reply_to_another_request() {
+        let temp = TempLedger::new("mismatch");
+        let mut ledger = with_pool(&temp);
+        let (received, rumor) = request_for("5.00", "USD");
+        let (other, _) = request_for("6.00", "USD");
+        let reply = invoice_reply(
+            &other,
+            Invoice {
+                amount: Sats::new(4762).unwrap(),
+                bolt11: Some(bolt11(4762, 4)),
+                ark: Vec::new(),
+                quotes: vec![usd_quote()],
+                expiration: Timestamp::from_secs(NOW + 600),
+            },
+        );
+        assert!(
+            ledger
+                .record_request(&NewRequest {
+                    received: &received,
+                    rumor: &rumor,
+                    received_at: Timestamp::from_secs(NOW),
+                    reply: &reply,
+                    relays: &relays(),
+                })
+                .is_err()
+        );
+        assert_eq!(count(&ledger, "requests"), 0);
     }
 }
