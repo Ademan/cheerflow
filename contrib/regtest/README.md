@@ -31,7 +31,7 @@ The flake is Bark's repository (`BARK_REPO`, default `../bark`) at commit `626c9
 
 The nixpkgs in that flake has strfry 1.0.4, which has no NIP-42 AUTH; AUTH arrived in 1.1.0 and was fixed through 1.1.2. `strfry.nix` imports the same nixpkgs tarball as the flake's `flake.lock`, by narHash, and swaps in the 1.1.3 source, pinned by commit and hash. Only that source is newer than the pin, and it is built, not evaluated.
 
-strfry's defaults matter to cheerflow: events are limited to 65,536 bytes of JSON, and ephemeral events (such as the 21059 wraps) older than 60 seconds are rejected. The relay's AUTH `serviceUrl` is `ws://127.0.0.1:<port>`; strfry documents it as a `wss://` URL, and AUTH over plain `ws://` hasn't been tried yet.
+strfry's defaults matter to cheerflow: events are limited to 65,536 bytes of JSON, and ephemeral events (such as the 21059 wraps) older than 60 seconds are rejected. The relay's AUTH `serviceUrl` is `ws://127.0.0.1:<port>`; strfry documents it as a `wss://` URL, but AUTH works over plain `ws://` too. strfry asks for AUTH only when a NIP-70 protected event (one with a `["-"]` tag) is published; there is no setting that requires it for reading. `cheerflow-service`'s `relays_authenticate_with_the_service_key` test relies on this.
 
 `deps` checks that `BARK_SRC` (default `../bark-0.8.0`) is at the `bark-0.8.0` commit before building captaind and bark. A worktree works:
 
