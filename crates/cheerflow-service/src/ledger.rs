@@ -9,6 +9,7 @@ use anyhow::{Context, bail};
 use bitcoin::Network;
 use bitcoin::bip32::Fingerprint;
 use cheerflow_proto::amount::{Amount, Denomination, Sats};
+use cheerflow_proto::endpoint::VtxoLimits;
 use cheerflow_proto::method::Method;
 use cheerflow_proto::receipt::ReceiptStatus;
 use cheerflow_proto::reply::{Reply, ReplyBody};
@@ -42,6 +43,10 @@ CREATE TABLE requests (
     endpoint       TEXT NOT NULL,
     amount         TEXT NOT NULL,
     denomination   TEXT NOT NULL,
+    -- The Ark VTXO limits of the endpoint the request named, in sats; NULL
+    -- max_vtxos: no cap.
+    min_vtxo       INTEGER NOT NULL,
+    max_vtxos      INTEGER CHECK (max_vtxos > 0),
     state          TEXT NOT NULL CHECK (state IN ('open', 'paid', 'expired'))
 );
 
@@ -317,6 +322,8 @@ pub struct NewRequest<'a> {
     /// The `min` each offered method's payments must reach; none for a
     /// method not listed.
     pub min_sats: &'a [(Method, Sats)],
+    /// The Ark VTXO limits of the endpoint the request named.
+    pub vtxo_limits: VtxoLimits,
 }
 
 impl Ledger {
@@ -483,8 +490,8 @@ impl Ledger {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO requests (request_id, received_at, rumor, payer_pubkey, reply_pubkey,
-                                   endpoint, amount, denomination, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open')",
+                                   endpoint, amount, denomination, min_vtxo, max_vtxos, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'open')",
             params![
                 request_id,
                 secs(new.received_at),
@@ -494,6 +501,8 @@ impl Ledger {
                 coordinate(&request.endpoint),
                 request.amount.to_value_string(),
                 request.amount.denomination().code(),
+                new.vtxo_limits.min.get(),
+                new.vtxo_limits.max,
             ],
         )
         .with_context(|| format!("recording request {request_id}"))?;
@@ -898,14 +907,33 @@ impl Ledger {
                 params![request_id, method.name()],
                 |row| row.get(0),
             )?;
-            let decision = tally(&tx, &request_id)?.credit(method, sats, min);
-            let (amount, denomination, invoiced): (String, String, u64) = tx.query_row(
-                "SELECT r.amount, r.denomination, i.sats
+            let (amount, denomination, invoiced, min_vtxo, max_vtxos): (
+                String,
+                String,
+                u64,
+                u64,
+                Option<u32>,
+            ) = tx.query_row(
+                "SELECT r.amount, r.denomination, i.sats, r.min_vtxo, r.max_vtxos
                  FROM requests r JOIN invoices i ON i.request_id = r.request_id
                  WHERE r.request_id = ?1",
                 params![request_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
             )?;
+            let vtxo_limits = VtxoLimits {
+                min: Sats::new(min_vtxo).context("a min_vtxo out of range")?,
+                max: max_vtxos,
+            };
+            let sats_paid = Sats::new(sats).context("a payment out of range")?;
+            let decision = tally(&tx, &request_id)?.credit(method, sats_paid, min, vtxo_limits);
             let requested = Amount::parse(&amount, &denomination)
                 .with_context(|| format!("request {request_id}'s amount"))?;
             let credited = Sats::new(decision.tally.total)
@@ -1248,7 +1276,7 @@ mod tests {
         ledger
             .conn
             .execute_batch(
-                "INSERT INTO requests VALUES ('r', 0, '{}', 'p', 'q', 'e', '5', 'USD', 'open');
+                "INSERT INTO requests VALUES ('r', 0, '{}', 'p', 'q', 'e', '5', 'USD', 1000, 5, 'open');
                  INSERT INTO address_pool VALUES (7, 'tark1', 'assigned', 0);",
             )
             .unwrap();
@@ -1400,6 +1428,7 @@ mod tests {
                 reply: &reply,
                 relays: &relays(),
                 min_sats: &[],
+                vtxo_limits: credit::VTXO_LIMITS,
             })
             .unwrap();
 
@@ -1459,6 +1488,7 @@ mod tests {
                 reply: &reply,
                 relays: &relays(),
                 min_sats: &[],
+                vtxo_limits: credit::VTXO_LIMITS,
             })
             .unwrap();
         let quote: Option<String> = ledger
@@ -1492,6 +1522,7 @@ mod tests {
                 reply: &reply,
                 relays: &relays(),
                 min_sats: &[],
+                vtxo_limits: credit::VTXO_LIMITS,
             })
         };
 
@@ -1528,6 +1559,7 @@ mod tests {
                     reply: &reply,
                     relays: &relays(),
                     min_sats: &[],
+                    vtxo_limits: credit::VTXO_LIMITS,
                 })
                 .is_err()
         );
@@ -1559,6 +1591,7 @@ mod tests {
                     reply: &reply,
                     relays: &relays(),
                     min_sats: &[],
+                    vtxo_limits: credit::VTXO_LIMITS,
                 })
                 .is_err()
         );
@@ -1573,6 +1606,15 @@ mod tests {
 
     /// As [`invoiced`], with these minimums.
     fn invoiced_with_min(ledger: &mut Ledger, min_sats: &[(Method, Sats)]) -> (String, String) {
+        invoiced_with(ledger, min_sats, credit::VTXO_LIMITS)
+    }
+
+    /// As [`invoiced`], with these minimums and Ark VTXO limits.
+    fn invoiced_with(
+        ledger: &mut Ledger,
+        min_sats: &[(Method, Sats)],
+        vtxo_limits: VtxoLimits,
+    ) -> (String, String) {
         let (received, rumor) = request_for("5.00", "USD");
         let bolt11 = bolt11(4762, 5);
         let payment_hash = bolt11.invoice().payment_hash().to_string();
@@ -1594,6 +1636,7 @@ mod tests {
                 reply: &reply,
                 relays: &relays(),
                 min_sats,
+                vtxo_limits,
             })
             .unwrap();
         (received.id.to_hex(), payment_hash)
@@ -1992,6 +2035,37 @@ mod tests {
         assert_eq!(credited[1].status, ReceiptStatus::Accepted);
         assert!(credited[1].alert);
         assert_eq!(credits(&ledger, &request_id).len(), 2);
+    }
+
+    #[test]
+    fn a_request_is_credited_with_its_own_vtxo_limits() {
+        let temp = TempLedger::new("credit-limits");
+        let mut ledger = with_pool(&temp);
+        let limits = VtxoLimits {
+            min: Sats::new(400).unwrap(),
+            max: Some(2),
+        };
+        let (request_id, _) = invoiced_with(&mut ledger, &[], limits);
+        // Below the floor, then two that count, then one past the cap.
+        for (id, sats) in [(1, 399), (2, 400), (3, 500), (4, 600)] {
+            let ark = movement(
+                id,
+                BarkStatus::Successful,
+                &[(Method::Ark, Some("tark-3"), sats)],
+            );
+            ledger.record_movement(&ark, LATER).unwrap();
+        }
+        ledger.credit(LATER).unwrap();
+        let counted: Vec<(u64, bool)> = ledger
+            .credits(&request_id)
+            .unwrap()
+            .iter()
+            .map(|credit| (credit.sats, credit.counted))
+            .collect();
+        assert_eq!(
+            counted,
+            [(399, false), (400, true), (500, true), (600, false)]
+        );
     }
 
     #[test]

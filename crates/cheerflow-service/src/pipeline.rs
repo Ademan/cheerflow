@@ -392,6 +392,7 @@ impl Pipeline {
             reply: &reply,
             relays: &endpoint.relays,
             min_sats: &min_sats,
+            vtxo_limits: endpoint.vtxo_limits(),
         })?;
         Ok(Outcome::Invoiced(received.id))
     }
@@ -764,6 +765,8 @@ mod tests {
                 limit(LimitKind::Min, "1.00"),
                 limit(LimitKind::Max, "100.00"),
             ],
+            min_vtxo: Some(credit::VTXO_LIMITS.min),
+            max_vtxos: credit::VTXO_LIMITS.max,
             currency: Some(Denomination::Fiat(usd())),
             max_len_message: Some(255),
             max_len_name: Some(25),
@@ -1085,6 +1088,45 @@ mod tests {
         }
         assert_eq!(fixture.ledger.free_count().unwrap(), 0);
         assert!(invoices.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn leaves_out_ark_below_min_vtxo() {
+        let mut fixture = Fixture::new("min-vtxo");
+        let mut endpoint =
+            Endpoint::from_event(&endpoint(&fixture.identity, &fixture.service, NOW)).unwrap();
+        endpoint.min_vtxo = Sats::new(2_000);
+        endpoint.created_at = Timestamp::from_secs(NOW.as_secs() + 1);
+        let event = fixture.identity.sign_event(endpoint.to_unsigned()).unwrap();
+        fixture.pipeline.add_endpoint(&event).unwrap();
+        let invoices = FakeInvoices::new();
+
+        let request = fixture.request(btc(1_999));
+        let outcome = fixture
+            .handle(&wrap_request(&request, &fixture.service), &invoices)
+            .await;
+        assert_eq!(outcome, Outcome::Invoiced(request.to_rumor().compute_id()));
+        let pending = fixture.ledger.pending_replies(NOW, 0).unwrap();
+        let rumor = nostr::event::UnsignedEvent::from_json(&pending[0].rumor).unwrap();
+        let ReplyBody::Invoice(invoice) = Reply::from_rumor(&rumor).unwrap().body else {
+            panic!("not an invoice");
+        };
+        assert!(invoice.ark.is_empty(), "Lightning only");
+        assert!(invoice.bolt11.is_some());
+        assert_eq!(fixture.ledger.free_count().unwrap(), 2, "no address taken");
+
+        // Ark alone: nothing left to offer.
+        endpoint.methods = vec![Method::Ark];
+        endpoint.created_at = Timestamp::from_secs(NOW.as_secs() + 2);
+        let event = fixture.identity.sign_event(endpoint.to_unsigned()).unwrap();
+        fixture.pipeline.add_endpoint(&event).unwrap();
+        let outcome = fixture
+            .handle(
+                &wrap_request(&fixture.request(btc(1_998)), &fixture.service),
+                &invoices,
+            )
+            .await;
+        assert_eq!(refusal(&outcome), &ErrorCode::AmountOutOfRange);
     }
 
     /// A wrap whose id has at least `bits` leading zero bits, its `nonce`

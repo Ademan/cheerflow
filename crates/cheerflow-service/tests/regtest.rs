@@ -22,7 +22,7 @@ use cheerflow_proto::reply::{ArkDestination, Bolt11, ErrorCode, Invoice, Quote, 
 use cheerflow_proto::request::{ReceivedRequest, Request};
 use cheerflow_proto::status::Status;
 use cheerflow_proto::wrap::{self, Randomness};
-use cheerflow_service::credit::VTXO_FLOOR;
+use cheerflow_service::credit::VTXO_LIMITS;
 use cheerflow_service::ledger::{DestinationState, Identity, Ledger, NewRequest};
 use cheerflow_service::outbox;
 use cheerflow_service::pipeline::{self, Outcome, Pipeline, Rates};
@@ -191,6 +191,7 @@ fn record_request_to(
             reply: &reply,
             relays: &[RelayUrl::parse(&stack()["REGTEST_RELAY_URL"]).unwrap()],
             min_sats: &[],
+            vtxo_limits: VTXO_LIMITS,
         })
         .unwrap();
     received.id.to_hex()
@@ -377,7 +378,11 @@ async fn reconcile_attributes_payments() {
         assert_eq!(credit.method, Method::Ark);
         // A payment can arrive as several VTXOs, depending on the payer's,
         // and one below the floor doesn't count.
-        assert_eq!(credit.counted, credit.sats >= VTXO_FLOOR, "{ark:?}");
+        assert_eq!(
+            credit.counted,
+            credit.sats >= VTXO_LIMITS.min.get(),
+            "{ark:?}"
+        );
         assert!(
             held.contains(&credit.payment_id),
             "{credit:?} not in {held:?}"
@@ -766,6 +771,8 @@ async fn pipeline_answers_a_viewer() {
         relays: vec![relay_url()],
         methods: vec![Method::Lightning, Method::Ark],
         limits: Vec::new(),
+        min_vtxo: Some(VTXO_LIMITS.min),
+        max_vtxos: VTXO_LIMITS.max,
         currency: None,
         max_len_message: Some(255),
         max_len_name: Some(25),
@@ -945,6 +952,8 @@ async fn the_service_runs() {
         relays: vec![relay_url()],
         methods: vec![Method::Lightning, Method::Ark],
         limits: Vec::new(),
+        min_vtxo: Some(VTXO_LIMITS.min),
+        max_vtxos: VTXO_LIMITS.max,
         currency: None,
         max_len_message: None,
         max_len_name: None,

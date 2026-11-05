@@ -7,17 +7,18 @@ use cheerflow_proto::amount::{
     Amount, Decimal, FiatAmount, LimitKind, MAX_SATS, Rate, Sats, sats_from_fiat,
 };
 use cheerflow_proto::currency::Currency;
-use cheerflow_proto::endpoint::Endpoint;
+use cheerflow_proto::endpoint::{Endpoint, VtxoLimits};
 use cheerflow_proto::method::Method;
 use cheerflow_proto::receipt::ReceiptStatus;
 
-/// F: Ark VTXOs smaller than this are recorded but don't count. Bark's Ark
-/// server announces no minimum VTXO size, and its dust limit (330 sats) is
-/// below this.
-pub const VTXO_FLOOR: u64 = 1_000;
-
-/// The most Ark VTXOs that count toward one request.
-pub const MAX_COUNTED_VTXOS: u32 = 5;
+/// The Ark VTXO limits this service's endpoints publish: F, as `min_vtxo`,
+/// and the cap, as `max_vtxos`. Bark's Ark server announces no minimum VTXO
+/// size, and its dust limit (330 sats) is below F. Requests are credited
+/// with the limits of the endpoint they named, recorded with the request.
+pub const VTXO_LIMITS: VtxoLimits = VtxoLimits {
+    min: Sats::new(1_000).unwrap(),
+    max: Some(5),
+};
 
 /// The `min` a method's payments must reach, in sats, fixed when the request
 /// is invoiced: a `BTC` limit as it is, a fiat one converted at the rate the
@@ -67,12 +68,14 @@ pub struct Decision {
 }
 
 impl Tally {
-    /// Credits a payment of `sats` by `method`, whose `min` is `min`.
-    pub fn credit(self, method: Method, sats: u64, min: u64) -> Decision {
+    /// Credits a payment of `sats` by `method`, whose `min` is `min`; an
+    /// Ark VTXO counts only within `vtxo_limits`.
+    pub fn credit(self, method: Method, sats: Sats, min: u64, vtxo_limits: VtxoLimits) -> Decision {
         let counted = match method {
             Method::Lightning => true,
-            Method::Ark => sats >= VTXO_FLOOR && self.vtxos < MAX_COUNTED_VTXOS,
+            Method::Ark => vtxo_limits.counts(sats, self.vtxos),
         };
+        let sats = sats.get();
         if !counted {
             return Decision {
                 counted,
@@ -172,6 +175,8 @@ mod tests {
                     method: None,
                 },
             ],
+            min_vtxo: None,
+            max_vtxos: None,
             currency: None,
             max_len_message: None,
             max_len_name: None,
@@ -195,7 +200,7 @@ mod tests {
 
     #[test]
     fn lightning_always_counts() {
-        let decision = Tally::default().credit(Method::Lightning, 1, 0);
+        let decision = Tally::default().credit(Method::Lightning, sats(1), 0, VTXO_LIMITS);
         assert!(decision.counted);
         assert!(decision.alert);
         assert_eq!(decision.tally.total, 1);
@@ -205,36 +210,68 @@ mod tests {
     #[test]
     fn small_vtxos_dont_count() {
         let tally = Tally::default();
-        let small = tally.credit(Method::Ark, VTXO_FLOOR - 1, 0);
+        let small = tally.credit(Method::Ark, sats(999), 0, VTXO_LIMITS);
         assert!(!small.counted);
         assert_eq!(small.tally, tally);
         assert!(!small.alert);
         assert_eq!(small.tally.status(), ReceiptStatus::BelowMin);
-        assert!(tally.credit(Method::Ark, VTXO_FLOOR, 0).counted);
+        assert!(
+            tally
+                .credit(Method::Ark, sats(1000), 0, VTXO_LIMITS)
+                .counted
+        );
     }
 
     #[test]
     fn at_most_five_vtxos_count() {
         let mut tally = Tally::default();
-        for _ in 0..MAX_COUNTED_VTXOS {
-            let decision = tally.credit(Method::Ark, 2_000, 0);
+        for _ in 0..5 {
+            let decision = tally.credit(Method::Ark, sats(2_000), 0, VTXO_LIMITS);
             assert!(decision.counted);
             tally = decision.tally;
         }
-        assert!(!tally.credit(Method::Ark, 2_000, 0).counted);
+        assert!(
+            !tally
+                .credit(Method::Ark, sats(2_000), 0, VTXO_LIMITS)
+                .counted
+        );
         // Lightning still counts.
-        assert!(tally.credit(Method::Lightning, 2_000, 0).counted);
+        assert!(
+            tally
+                .credit(Method::Lightning, sats(2_000), 0, VTXO_LIMITS)
+                .counted
+        );
+    }
+
+    #[test]
+    fn the_requests_vtxo_limits_decide() {
+        let lax = VtxoLimits {
+            min: sats(330),
+            max: None,
+        };
+        let mut tally = Tally::default();
+        for _ in 0..10 {
+            let decision = tally.credit(Method::Ark, sats(500), 0, lax);
+            assert!(decision.counted);
+            tally = decision.tally;
+        }
+        assert_eq!((tally.total, tally.vtxos), (5_000, 10));
+        assert!(!tally.credit(Method::Ark, sats(329), 0, lax).counted);
     }
 
     #[test]
     fn the_cheer_is_delivered_once_on_reaching_min() {
-        let first = Tally::default().credit(Method::Ark, 2_000, 5_000);
+        let first = Tally::default().credit(Method::Ark, sats(2_000), 5_000, VTXO_LIMITS);
         assert!(first.counted && !first.alert);
         assert_eq!(first.tally.status(), ReceiptStatus::BelowMin);
-        let second = first.tally.credit(Method::Ark, 3_000, 5_000);
+        let second = first
+            .tally
+            .credit(Method::Ark, sats(3_000), 5_000, VTXO_LIMITS);
         assert!(second.alert);
         assert_eq!(second.tally.status(), ReceiptStatus::Accepted);
-        let third = second.tally.credit(Method::Ark, 3_000, 5_000);
+        let third = second
+            .tally
+            .credit(Method::Ark, sats(3_000), 5_000, VTXO_LIMITS);
         assert!(third.counted && !third.alert);
         assert_eq!(third.tally.status(), ReceiptStatus::Accepted);
     }
@@ -242,17 +279,23 @@ mod tests {
     #[test]
     fn a_counted_method_raises_the_min_until_accepted() {
         // Lightning's min is higher than Ark's.
-        let ark = Tally::default().credit(Method::Ark, 2_000, 3_000);
-        let lightning = ark.tally.credit(Method::Lightning, 1_500, 4_000);
+        let ark = Tally::default().credit(Method::Ark, sats(2_000), 3_000, VTXO_LIMITS);
+        let lightning = ark
+            .tally
+            .credit(Method::Lightning, sats(1_500), 4_000, VTXO_LIMITS);
         assert_eq!(lightning.tally.total, 3_500);
         assert!(!lightning.alert, "short of Lightning's min");
-        let accepted = lightning.tally.credit(Method::Ark, 1_000, 3_000);
+        let accepted = lightning
+            .tally
+            .credit(Method::Ark, sats(1_000), 3_000, VTXO_LIMITS);
         assert!(accepted.alert);
         // Accepted is final, whatever min a later payment's method has.
-        let later = accepted.tally.credit(Method::Lightning, 1, 1_000_000);
+        let later = accepted
+            .tally
+            .credit(Method::Lightning, sats(1), 1_000_000, VTXO_LIMITS);
         assert_eq!(later.tally.status(), ReceiptStatus::Accepted);
         // An ignored payment's method doesn't raise the min.
-        let ignored = Tally::default().credit(Method::Ark, 10, 1_000_000);
+        let ignored = Tally::default().credit(Method::Ark, sats(10), 1_000_000, VTXO_LIMITS);
         assert_eq!(ignored.tally.min, 0);
     }
 
