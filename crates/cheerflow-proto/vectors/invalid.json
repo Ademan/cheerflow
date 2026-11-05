@@ -621,15 +621,15 @@
       "type": "endpoint"
     },
     {
-      "description": "a total that isn't the counted sum",
-      "error": "invalid",
+      "description": "an unknown status",
+      "error": "malformed_tag:status",
       "event": {
         "content": "",
         "created_at": 1761068760,
-        "id": "b8cb50b8e05d05e059045983f59451a4a81b169218fbed35a32f819b191d3197",
+        "id": "064af7932a62908d5806a16087e1b83bc192292b7b851112cf4579f49486f654",
         "kind": 2844,
         "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
-        "sig": "7f557d6d3752889a470613779ed108a6a8ecec2284864db3a16c1c2af89a38c0363b5b088a19379da4df55fecf76ed0a2c729dfa32e2936e5ae8a0f228a8bf5e",
+        "sig": "9bd2d083065a0ac50deab505cc927bda6758b35489645ad2bb7a2ea3036ca896886bf33ca3295570d37c497782db48081b2e2b5e0a982f2614904fba447c7a13",
         "tags": [
           [
             "e",
@@ -640,16 +640,70 @@
             "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
           ],
           [
-            "payment",
-            "ark",
+            "total",
             "0.00004762",
-            "abababababababababababababababababababababababababababababababab:0",
-            "counted"
+            "BTC"
+          ],
+          [
+            "status",
+            "done"
+          ]
+        ]
+      },
+      "outcome": "reject",
+      "type": "receipt"
+    },
+    {
+      "description": "a total in fiat",
+      "error": "malformed_tag:total",
+      "event": {
+        "content": "",
+        "created_at": 1761068760,
+        "id": "1406d922bc5b39759f3519e510cb1cd075f9f40355d08ad612b0b5fdc6210f82",
+        "kind": 2844,
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "sig": "1948006225a33bd9c838415d5b98af7025dd8bf5280679ef81eabb1b894b2bd5de4c7198c8eb39f9cb5f76b3ba9e5561312bf1cdebd1dc35c086b6bc7071a175",
+        "tags": [
+          [
+            "e",
+            "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086"
+          ],
+          [
+            "p",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
           ],
           [
             "total",
-            "0.00004000",
-            "BTC"
+            "5.00",
+            "USD"
+          ],
+          [
+            "status",
+            "accepted"
+          ]
+        ]
+      },
+      "outcome": "reject",
+      "type": "receipt"
+    },
+    {
+      "description": "no total",
+      "error": "missing_tag:total",
+      "event": {
+        "content": "",
+        "created_at": 1761068760,
+        "id": "7973713e7a21ffdb86e9b214095426b4494179e7b7a31315e57b93874d044964",
+        "kind": 2844,
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "sig": "e9a0e3a6003a0283f0c80d0fced7370e83b045148ef099e8c41478759dc88b86acb60ccab25c1a70536e3fa50502dd4d768cef6043b1586d5cf7c7f8ca9d2bdf",
+        "tags": [
+          [
+            "e",
+            "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086"
+          ],
+          [
+            "p",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
           ],
           [
             "status",
@@ -666,10 +720,9 @@
       "event": {
         "content": "",
         "created_at": 1761068760,
-        "id": "d98afe82d6957d3d201f49c3abed5bc8a7ae87ecdd13db371df50ef3d610f65e",
-        "kind": 2844,
+        "id": "144f2b33b7ada5a51f2eef1e7fea2bc5d0ced1e0c2759b2a189274b62876e7ea",
+        "kind": 2845,
         "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
-        "sig": "a19e5eb06de4050858c4b6e4dfcb3ecab8fcb50ee9f33ee8e2eb03dc2b1e8d9b45279cfb62bdca883251d358c6592668b4d880c3cd5e6d72ea45becb7f209cc3",
         "tags": [
           [
             "e",
@@ -694,9 +747,31 @@
             "ignored"
           ],
           [
-            "total",
-            "0.00004762",
-            "BTC"
+            "status",
+            "accepted"
+          ]
+        ]
+      },
+      "outcome": "reject",
+      "type": "acknowledgement_rumor"
+    },
+    {
+      "description": "no payments",
+      "error": "missing_tag:payment",
+      "event": {
+        "content": "",
+        "created_at": 1761068760,
+        "id": "860ba0da75944e3137d01f3720cd0893b292d4fe8ea77b4bcec2fc03f8a57b30",
+        "kind": 2845,
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "tags": [
+          [
+            "e",
+            "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086"
+          ],
+          [
+            "p",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
           ],
           [
             "status",
@@ -705,18 +780,17 @@
         ]
       },
       "outcome": "reject",
-      "type": "receipt"
+      "type": "acknowledgement_rumor"
     },
     {
-      "description": "an unknown status",
-      "error": "malformed_tag:status",
+      "description": "both a receipt and a status",
+      "error": "invalid",
       "event": {
-        "content": "",
+        "content": "{\"id\":\"1e39607bb50e5f146ad73dd3a8f7252de52e1d5f72607f14a262e7ec2abc908c\",\"pubkey\":\"c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5\",\"created_at\":1761068760,\"kind\":2844,\"tags\":[[\"e\",\"aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086\"],[\"p\",\"f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9\"],[\"total\",\"0.00004762\",\"BTC\"],[\"status\",\"accepted\"]],\"content\":\"\",\"sig\":\"4a174795ebcf9ccdd093fe8db0ee105eb126bb04645fd2a7bf0e4cbcd4ac1c380605b6ff9029923e19b580664cea82ac431fdea2698100401f13f368d576e318\"}",
         "created_at": 1761068760,
-        "id": "5b4c3a86683972fda94f05e656b06b69b58d3082991903e768b81a6d974d9651",
-        "kind": 2844,
+        "id": "22d4a9448afc2eafb43494c8fdac4503f935b8c87d6758f18ce975a58ca7fe71",
+        "kind": 2845,
         "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
-        "sig": "08592e9365c4c509fa797d8ab4b34929cd8f7fb4d2c625160e120914ba28c21723db26268a95fb205b04b5267d3d1ebedaab2ecae72ed14c7c1e6eab8d4e683f",
         "tags": [
           [
             "e",
@@ -734,18 +808,43 @@
             "counted"
           ],
           [
-            "total",
-            "0.00004762",
-            "BTC"
-          ],
-          [
             "status",
-            "done"
+            "accepted"
           ]
         ]
       },
       "outcome": "reject",
-      "type": "receipt"
+      "type": "acknowledgement_rumor"
+    },
+    {
+      "description": "neither a receipt nor a status",
+      "error": "missing_tag:status",
+      "event": {
+        "content": "",
+        "created_at": 1761068760,
+        "id": "240f0ec5e95be0c52a2a4deaf2fa41c638478fb6053528e79e00d40b6ada5424",
+        "kind": 2845,
+        "pubkey": "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+        "tags": [
+          [
+            "e",
+            "aec2d1ef4d16814d9dd55a775090cf6bd62d9cf79bf97b2ed6de7b71bcfbf086"
+          ],
+          [
+            "p",
+            "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9"
+          ],
+          [
+            "payment",
+            "ark",
+            "0.00004762",
+            "abababababababababababababababababababababababababababababababab:0",
+            "counted"
+          ]
+        ]
+      },
+      "outcome": "reject",
+      "type": "acknowledgement_rumor"
     },
     {
       "description": "the rumor's pubkey isn't the seal's author",

@@ -24,7 +24,7 @@ use crate::endpoint::Endpoint;
 use crate::error::Error;
 use crate::kind;
 use crate::method::Method;
-use crate::receipt::{Payment, Receipt, ReceiptStatus, receipt_rumor};
+use crate::receipt::{Acknowledgement, Payment, Receipt, ReceiptStatus, Statement};
 use crate::reply::tests::bolt11;
 use crate::reply::{ArkDestination, Bolt11, ErrorCode, ErrorReply, Invoice, Quote, Reply};
 use crate::request::{ReplyTarget, Request};
@@ -655,20 +655,17 @@ fn events() {
         Payment::new(Method::Ark, Sats::new(2000).unwrap(), outpoint(0), true),
         Payment::new(Method::Ark, Sats::new(2762).unwrap(), outpoint(1), true),
     ];
-    let receipt = Receipt::new(&target, RECEIPT_AT, payments, ReceiptStatus::Accepted).unwrap();
+    let receipt = Receipt::new(&target, RECEIPT_AT, &payments, ReceiptStatus::Accepted).unwrap();
     let receipt_event = wrap::sign(&cast.service, receipt.to_unsigned(), &[0xe3; 32]);
-    let (receipt_wrap, receipt_layers) = wrapped(
-        &cast.service,
-        receipt_rumor(&receipt_event),
-        &cast.reply,
-        RECEIPT_AT,
-        0x40,
-    );
-    let opened = open(&cast.reply, &receipt_wrap).unwrap();
-    assert_eq!(
-        opened.receipt_for(endpoint.service, request_id),
-        Ok(receipt)
-    );
+    let ack = Acknowledgement::with_receipt(&target, RECEIPT_AT, payments, &receipt_event);
+    let (ack_wrap, ack_layers) =
+        wrapped(&cast.service, ack.to_rumor(), &cast.reply, RECEIPT_AT, 0x40);
+    let opened = open(&cast.reply, &ack_wrap).unwrap();
+    let received = opened
+        .acknowledgement_for(endpoint.service, request_id)
+        .unwrap();
+    assert_eq!(received, ack);
+    assert_eq!(received.receipt(), Some(Ok(receipt)));
 
     check(
         "events.json",
@@ -681,7 +678,7 @@ fn events() {
             "request": { "id": request_id.to_hex(), "layers": request_layers },
             "invoice": invoice_layers,
             "error": error_layers,
-            "receipt": { "event": to_value(receipt_event.as_json()), "layers": receipt_layers },
+            "acknowledgement": { "receipt": to_value(receipt_event.as_json()), "layers": ack_layers },
         }),
     );
 }
@@ -870,20 +867,16 @@ fn invalid() {
         cases.push(json!({ "description": description, "type": "endpoint", "outcome": "reject", "event": to_value(event.as_json()), "error": error_code(&error) }));
     }
 
-    let receipt_unsigned = Receipt::new(
-        &Request::from_rumor(&request_rumor).unwrap().reply_target(),
-        RECEIPT_AT,
-        vec![Payment::new(
-            Method::Ark,
-            Sats::new(4762).unwrap(),
-            outpoint(0),
-            true,
-        )],
-        ReceiptStatus::Accepted,
-    )
-    .unwrap()
-    .to_unsigned();
-    let outpoint_0 = outpoint(0);
+    let target = Request::from_rumor(&request_rumor).unwrap().reply_target();
+    let payments = vec![Payment::new(
+        Method::Ark,
+        Sats::new(4762).unwrap(),
+        outpoint(0),
+        true,
+    )];
+    let receipt_unsigned = Receipt::new(&target, RECEIPT_AT, &payments, ReceiptStatus::Accepted)
+        .unwrap()
+        .to_unsigned();
     let signed_receipt = |extra: &[&[&str]]| {
         let mut tags = vec![vec!["e", request_id.as_str()], vec!["p", payer.as_str()]];
         tags.extend(extra.iter().map(|values| values.to_vec()));
@@ -893,34 +886,71 @@ fn invalid() {
     };
     let receipt_cases = [
         (
-            "a total that isn't the counted sum",
-            signed_receipt(&[
-                &["payment", "ark", "0.00004762", &outpoint_0, "counted"],
-                &["total", "0.00004000", "BTC"],
-                &["status", "accepted"],
-            ]),
-        ),
-        (
-            "a payment listed twice",
-            signed_receipt(&[
-                &["payment", "ark", "0.00004762", &outpoint_0, "counted"],
-                &["payment", "ark", "0.00004762", &outpoint_0, "ignored"],
-                &["total", "0.00004762", "BTC"],
-                &["status", "accepted"],
-            ]),
-        ),
-        (
             "an unknown status",
-            signed_receipt(&[
-                &["payment", "ark", "0.00004762", &outpoint_0, "counted"],
-                &["total", "0.00004762", "BTC"],
-                &["status", "done"],
-            ]),
+            signed_receipt(&[&["total", "0.00004762", "BTC"], &["status", "done"]]),
         ),
+        (
+            "a total in fiat",
+            signed_receipt(&[&["total", "5.00", "USD"], &["status", "accepted"]]),
+        ),
+        ("no total", signed_receipt(&[&["status", "accepted"]])),
     ];
     for (description, event) in receipt_cases {
         let error = Receipt::from_event(&event).unwrap_err();
         cases.push(json!({ "description": description, "type": "receipt", "outcome": "reject", "event": to_value(event.as_json()), "error": error_code(&error) }));
+    }
+
+    let ack_rumor = Acknowledgement::new(
+        &target,
+        RECEIPT_AT,
+        payments,
+        Statement::Status(ReceiptStatus::Accepted),
+    )
+    .to_rumor();
+    let outpoint_0 = outpoint(0);
+    let ack = |extra: &[&[&str]], content: &str| {
+        let mut tags = vec![vec!["e", request_id.as_str()], vec!["p", payer.as_str()]];
+        tags.extend(extra.iter().map(|values| values.to_vec()));
+        let mut rumor = ack_rumor.clone();
+        rumor.content = content.to_owned();
+        retagged(&rumor, tags)
+    };
+    let receipt_json =
+        signed_receipt(&[&["total", "0.00004762", "BTC"], &["status", "accepted"]]).as_json();
+    let ack_cases = [
+        (
+            "a payment listed twice",
+            ack(
+                &[
+                    &["payment", "ark", "0.00004762", &outpoint_0, "counted"],
+                    &["payment", "ark", "0.00004762", &outpoint_0, "ignored"],
+                    &["status", "accepted"],
+                ],
+                "",
+            ),
+        ),
+        ("no payments", ack(&[&["status", "accepted"]], "")),
+        (
+            "both a receipt and a status",
+            ack(
+                &[
+                    &["payment", "ark", "0.00004762", &outpoint_0, "counted"],
+                    &["status", "accepted"],
+                ],
+                &receipt_json,
+            ),
+        ),
+        (
+            "neither a receipt nor a status",
+            ack(
+                &[&["payment", "ark", "0.00004762", &outpoint_0, "counted"]],
+                "",
+            ),
+        ),
+    ];
+    for (description, rumor) in ack_cases {
+        let error = Acknowledgement::from_rumor(&rumor).unwrap_err();
+        cases.push(json!({ "description": description, "type": "acknowledgement_rumor", "outcome": "reject", "event": to_value(rumor.as_json()), "error": error_code(&error) }));
     }
 
     // Wraps built by hand around a seal of our choosing, to the service.

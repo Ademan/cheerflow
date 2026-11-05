@@ -6,8 +6,11 @@ use nostr::event::Kind;
 pub const REQUEST: Kind = Kind::from_u16(2842);
 /// A cheer invoice or error: a rumor from the service key to the reply key.
 pub const REPLY: Kind = Kind::from_u16(2843);
-/// A cheer receipt: a signed event, and the rumor that carries it.
+/// A cheer receipt: a signed event, carried in an acknowledgement.
 pub const RECEIPT: Kind = Kind::from_u16(2844);
+/// A payment acknowledgement: a rumor from the service key to the reply
+/// key.
+pub const ACKNOWLEDGEMENT: Kind = Kind::from_u16(2845);
 /// The service's status: replaceable, signed by the service key.
 pub const STATUS: Kind = Kind::from_u16(12842);
 /// A cheer endpoint: addressable, signed by the recipient's identity key.

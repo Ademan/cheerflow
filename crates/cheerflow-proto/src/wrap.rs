@@ -147,8 +147,8 @@ pub struct Opened {
     pub author: PublicKey,
     /// The rumor, with its `id` replaced by the one computed from it.
     pub rumor: UnsignedEvent,
-    /// The seal, kept as evidence: revealing it with the reply key proves
-    /// what the author sent.
+    /// The seal, kept as evidence: revealing it with the conversation key
+    /// between its author and the recipient proves what the author sent.
     pub seal: Event,
 }
 
