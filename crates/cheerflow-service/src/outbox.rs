@@ -1,11 +1,16 @@
 //! Sending replies at least once (`ledger-and-recovery.md` §3, principle 4):
 //! a reply is recorded in the ledger's outbox with its request (pipeline
-//! step 13) and stays there until a relay accepts it. Each attempt wraps the
-//! stored rumor afresh, so a resend after a crash is the same rumor with the
-//! same id (crash points C and D).
+//! step 13), or with its credit for a payment acknowledgement, and stays
+//! there until a relay accepts it. Each attempt wraps the stored rumor
+//! afresh, so a resend after a crash is the same rumor with the same id
+//! (crash points C and D). An acknowledgement's rumor, with the signed
+//! receipt inside, is built and stored before its first attempt.
 
+use anyhow::Context;
+use cheerflow_proto::receipt::{Acknowledgement, Receipt};
+use cheerflow_proto::request::ReplyTarget;
 use cheerflow_proto::wrap::{self, Randomness};
-use nostr::event::UnsignedEvent;
+use nostr::event::{SignEvent, UnsignedEvent};
 use nostr::key::{Keys, PublicKey};
 use nostr::types::{RelayUrl, Timestamp};
 
@@ -15,6 +20,10 @@ use crate::relay::Relays;
 /// Replies whose invoice has less validity left than this aren't sent: too
 /// little time for the viewer to pay.
 pub const RESEND_MARGIN: u64 = 2 * 60;
+
+/// Acknowledgements of credits older than this aren't sent: the viewer has
+/// most likely stopped listening, and wraps aren't stored by relays.
+pub const ACKNOWLEDGEMENT_WINDOW: u64 = 60 * 60;
 
 /// What [`flush`] did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +43,13 @@ pub async fn flush(
     now: Timestamp,
 ) -> anyhow::Result<Flushed> {
     let mut flushed = Flushed::default();
-    for reply in ledger.pending_replies(now, RESEND_MARGIN)? {
+    for mut reply in ledger.pending_replies(now, RESEND_MARGIN, ACKNOWLEDGEMENT_WINDOW)? {
+        if reply.rumor.is_none() {
+            let credit = reply.acknowledges.context("a reply without a rumor")?;
+            let rumor = acknowledgement(ledger, keys, credit)?.as_json();
+            ledger.store_rumor(reply.id, &rumor)?;
+            reply.rumor = Some(rumor);
+        }
         match send(&reply, relays, keys, now).await {
             Ok(accepted) => {
                 ledger.reply_sent(reply.id, &accepted, now)?;
@@ -56,7 +71,7 @@ async fn send(
     keys: &Keys,
     now: Timestamp,
 ) -> anyhow::Result<Vec<String>> {
-    let rumor = UnsignedEvent::from_json(&reply.rumor)?;
+    let rumor = UnsignedEvent::from_json(reply.rumor.as_ref().context("no rumor")?)?;
     let reply_key = PublicKey::from_hex(&reply.reply_key)?;
     let urls = reply
         .relays
@@ -64,6 +79,27 @@ async fn send(
         .map(|relay| RelayUrl::parse(relay))
         .collect::<Result<Vec<_>, _>>()?;
     send_rumor(relays, keys, rumor, reply_key, &urls, now).await
+}
+
+/// The payment acknowledgement for credit `credit`, carrying a receipt
+/// signed with the service key.
+pub fn acknowledgement(ledger: &Ledger, keys: &Keys, credit: i64) -> anyhow::Result<UnsignedEvent> {
+    let parts = ledger.acknowledgement(credit)?;
+    let target = ReplyTarget {
+        request: parts.request,
+        payer: parts.payer,
+        reply_key: parts.reply_key,
+        service: keys.public_key(),
+    };
+    let receipt = Receipt::new(&target, parts.at, &parts.payments, parts.status)
+        .context("a total out of range")?;
+    anyhow::ensure!(
+        receipt.total == parts.total,
+        "credit {credit}'s total isn't the sum of the counted payments"
+    );
+    let receipt = keys.sign_event(receipt.to_unsigned())?;
+    let ack = Acknowledgement::with_receipt(&target, parts.at, parts.payments, &receipt);
+    Ok(ack.to_rumor())
 }
 
 /// Seals `rumor` with the service key, wraps it to `reply_key` and publishes

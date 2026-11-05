@@ -831,9 +831,10 @@ mod tests {
         assert_eq!(fixture.ledger.free_address().unwrap().unwrap().key_index, 5);
         assert_eq!(fixture.ledger.unpaid_invoices(NOW).unwrap(), 1);
 
-        let pending = fixture.ledger.pending_replies(NOW, 0).unwrap();
+        let pending = fixture.ledger.pending_replies(NOW, 0, 3600).unwrap();
         assert_eq!(pending.len(), 1);
-        let rumor = nostr::event::UnsignedEvent::from_json(&pending[0].rumor).unwrap();
+        let rumor =
+            nostr::event::UnsignedEvent::from_json(pending[0].rumor.as_ref().unwrap()).unwrap();
         let reply = Reply::from_rumor(&rumor).unwrap();
         let ReplyBody::Invoice(invoice) = reply.body else {
             panic!("not an invoice");
@@ -1106,8 +1107,9 @@ mod tests {
             .handle(&wrap_request(&request, &fixture.service), &invoices)
             .await;
         assert_eq!(outcome, Outcome::Invoiced(request.to_rumor().compute_id()));
-        let pending = fixture.ledger.pending_replies(NOW, 0).unwrap();
-        let rumor = nostr::event::UnsignedEvent::from_json(&pending[0].rumor).unwrap();
+        let pending = fixture.ledger.pending_replies(NOW, 0, 3600).unwrap();
+        let rumor =
+            nostr::event::UnsignedEvent::from_json(pending[0].rumor.as_ref().unwrap()).unwrap();
         let ReplyBody::Invoice(invoice) = Reply::from_rumor(&rumor).unwrap().body else {
             panic!("not an invoice");
         };

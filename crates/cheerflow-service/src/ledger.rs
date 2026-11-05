@@ -11,7 +11,7 @@ use bitcoin::bip32::Fingerprint;
 use cheerflow_proto::amount::{Amount, Denomination, Sats};
 use cheerflow_proto::endpoint::VtxoLimits;
 use cheerflow_proto::method::Method;
-use cheerflow_proto::receipt::ReceiptStatus;
+use cheerflow_proto::receipt::{Payment, ReceiptStatus};
 use cheerflow_proto::reply::{Reply, ReplyBody};
 use cheerflow_proto::request::ReceivedRequest;
 use nostr::event::EventId;
@@ -144,16 +144,25 @@ CREATE TABLE credits (
 );
 CREATE INDEX credits_request ON credits (request_id);
 
--- Nostr replies to send at least once.
+-- Nostr replies to send at least once: invoices and errors ('reply'), and
+-- payment acknowledgements.
 CREATE TABLE outbox (
     id             INTEGER PRIMARY KEY,
-    kind           TEXT NOT NULL CHECK (kind IN ('reply')),
+    kind           TEXT NOT NULL CHECK (kind IN ('reply', 'acknowledgement')),
     request_id     TEXT NOT NULL REFERENCES requests,
+    -- The credit an acknowledgement is for.
+    credit_id      INTEGER UNIQUE REFERENCES credits,
+    -- An acknowledgement's rumor, with its signed receipt, stored when first
+    -- built so every resend is the same. NULL until then, and for replies,
+    -- whose rumor is the invoice's.
+    rumor          TEXT,
     payload        TEXT NOT NULL,
     created_at     INTEGER NOT NULL,
     attempts       INTEGER NOT NULL DEFAULT 0,
     last_attempt   INTEGER,
-    done_at        INTEGER
+    done_at        INTEGER,
+    CHECK ((kind = 'acknowledgement') = (credit_id IS NOT NULL)),
+    CHECK (kind = 'acknowledgement' OR rumor IS NULL)
 );
 CREATE INDEX outbox_pending ON outbox (done_at) WHERE done_at IS NULL;
 
@@ -248,8 +257,12 @@ impl DestinationState {
 pub struct PendingReply {
     pub id: i64,
     pub request_id: String,
-    /// The invoice rumor, JSON, exactly as recorded.
-    pub rumor: String,
+    /// The rumor, JSON, exactly as recorded: the invoice's, or an
+    /// acknowledgement's once built. `None` for an acknowledgement not yet
+    /// built.
+    pub rumor: Option<String>,
+    /// For an acknowledgement, the credit it's for.
+    pub acknowledges: Option<i64>,
     /// The key to wrap the reply to.
     pub reply_key: String,
     pub relays: Vec<String>,
@@ -305,6 +318,21 @@ pub struct Credit {
     /// What the request is credited as after this payment; `None` if out
     /// of range.
     pub credited: Option<Amount>,
+}
+
+/// What a payment acknowledgement says, from the ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcknowledgementParts {
+    pub request: EventId,
+    pub payer: PublicKey,
+    pub reply_key: PublicKey,
+    /// Every payment credited so far, in the order they were credited.
+    pub payments: Vec<Payment>,
+    /// The request's counted total and status after the last of them.
+    pub total: Sats,
+    pub status: ReceiptStatus,
+    /// When the last of them was credited.
+    pub at: Timestamp,
 }
 
 /// A request about to be answered with an invoice: everything pipeline step
@@ -684,35 +712,45 @@ impl Ledger {
         Ok(expired.len() as u32)
     }
 
-    /// Replies not yet sent whose invoice is still valid for at least
-    /// `margin` seconds after `now`, oldest first. One closer to expiry isn't
-    /// worth sending: the request expires unanswered (crash point C).
+    /// Replies not yet sent, oldest first: invoices still valid for at least
+    /// `margin` seconds after `now`, and acknowledgements of credits made at
+    /// most `window` seconds before `now`. An invoice closer to expiry isn't
+    /// worth sending: the request expires unanswered (crash point C). An
+    /// older acknowledgement is unlikely to find the viewer still listening.
     pub fn pending_replies(
         &self,
         now: Timestamp,
         margin: u64,
+        window: u64,
     ) -> anyhow::Result<Vec<PendingReply>> {
         let mut statement = self.conn.prepare(
-            "SELECT o.id, o.request_id, i.rumor, r.reply_pubkey, o.payload, o.attempts
+            "SELECT o.id, o.request_id,
+                    CASE o.kind WHEN 'reply' THEN i.rumor ELSE o.rumor END,
+                    o.credit_id, r.reply_pubkey, o.payload, o.attempts
              FROM outbox o
              JOIN invoices i ON i.request_id = o.request_id
              JOIN requests r ON r.request_id = o.request_id
-             WHERE o.done_at IS NULL AND o.kind = 'reply' AND i.expires_at >= ?1
+             LEFT JOIN credits c ON c.id = o.credit_id
+             WHERE o.done_at IS NULL
+               AND ((o.kind = 'reply' AND i.expires_at >= ?1)
+                    OR (o.kind = 'acknowledgement' AND c.credited_at >= ?2))
              ORDER BY o.id",
         )?;
-        let rows = statement.query_map(params![secs(now) + margin as i64], |row| {
+        let (now, margin, window) = (secs(now), margin as i64, window as i64);
+        let rows = statement.query_map(params![now + margin, now - window], |row| {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
                 row.get(2)?,
                 row.get(3)?,
-                row.get::<_, String>(4)?,
-                row.get(5)?,
+                row.get(4)?,
+                row.get::<_, String>(5)?,
+                row.get(6)?,
             ))
         })?;
         let mut replies = Vec::new();
         for row in rows {
-            let (id, request_id, rumor, reply_key, payload, attempts) = row?;
+            let (id, request_id, rumor, acknowledges, reply_key, payload, attempts) = row?;
             let payload: serde_json::Value = serde_json::from_str(&payload)?;
             let relays = payload["relays"]
                 .as_array()
@@ -725,12 +763,90 @@ impl Ledger {
                 id,
                 request_id,
                 rumor,
+                acknowledges,
                 reply_key,
                 relays,
                 attempts,
             });
         }
         Ok(replies)
+    }
+
+    /// What the acknowledgement of credit `credit_id` says: every payment
+    /// credited to its request up to and including that one, and the
+    /// request's total and status after it.
+    pub fn acknowledgement(&self, credit_id: i64) -> anyhow::Result<AcknowledgementParts> {
+        let (request_id, payer, reply_key, total, status, at): (
+            String,
+            String,
+            String,
+            u64,
+            String,
+            u64,
+        ) = self
+            .conn
+            .query_row(
+                "SELECT c.request_id, r.payer_pubkey, r.reply_pubkey, c.total_sats, c.status,
+                        c.credited_at
+                 FROM credits c JOIN requests r ON r.request_id = c.request_id
+                 WHERE c.id = ?1",
+                params![credit_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .with_context(|| format!("reading credit {credit_id}"))?;
+        let mut statement = self.conn.prepare(
+            "SELECT method, sats, payment_id, counted FROM credits
+             WHERE request_id = ?1 AND id <= ?2 ORDER BY id",
+        )?;
+        let payments = statement
+            .query_map(params![request_id, credit_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?,
+                ))
+            })?
+            .map(|row| {
+                let (method, sats, id, counted) = row?;
+                let method = Method::from_name(&method).context("an unknown method")?;
+                let sats = Sats::new(sats).context("a payment out of range")?;
+                Ok(Payment::new(method, sats, id, counted))
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok(AcknowledgementParts {
+            request: EventId::from_hex(&request_id)?,
+            payer: PublicKey::from_hex(&payer)?,
+            reply_key: PublicKey::from_hex(&reply_key)?,
+            payments,
+            total: Sats::new(total).context("a total out of range")?,
+            status: match status.as_str() {
+                "accepted" => ReceiptStatus::Accepted,
+                "below_min" => ReceiptStatus::BelowMin,
+                _ => bail!("unknown credit status {status}"),
+            },
+            at: Timestamp::from_secs(at),
+        })
+    }
+
+    /// Stores an acknowledgement's rumor when first built, so resends send
+    /// the same one. Keeps a rumor already stored.
+    pub fn store_rumor(&self, outbox_id: i64, rumor: &str) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET rumor = ?2
+             WHERE id = ?1 AND kind = 'acknowledgement' AND rumor IS NULL",
+            params![outbox_id, rumor],
+        )?;
+        Ok(())
     }
 
     /// Records that a reply reached at least one relay.
@@ -976,6 +1092,13 @@ impl Ledger {
                     })
                     .to_string(),
                 ],
+            )?;
+            // Acknowledge it, to the relays the invoice went to.
+            tx.execute(
+                "INSERT INTO outbox (kind, request_id, credit_id, payload, created_at)
+                 SELECT 'acknowledgement', ?1, ?2, payload, ?3 FROM outbox
+                 WHERE request_id = ?1 AND kind = 'reply'",
+                params![request_id, id, secs(now)],
             )?;
             ids.push(id);
         }
@@ -2129,7 +2252,7 @@ mod tests {
         let mut ledger = with_pool(&temp);
         let (request_id, _) = invoiced(&mut ledger);
 
-        let pending = ledger.pending_replies(LATER, 120).unwrap();
+        let pending = ledger.pending_replies(LATER, 120, 3600).unwrap();
         assert_eq!(pending.len(), 1);
         let reply = &pending[0];
         assert_eq!(reply.request_id, request_id);
@@ -2139,30 +2262,92 @@ mod tests {
             .conn
             .query_row("SELECT rumor FROM invoices", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(reply.rumor, stored);
+        assert_eq!(reply.rumor, Some(stored));
+        assert_eq!(reply.acknowledges, None);
 
         // The invoice expires at NOW + 600: too close to bother at NOW + 481.
         assert_eq!(
             ledger
-                .pending_replies(Timestamp::from_secs(NOW + 480), 120)
+                .pending_replies(Timestamp::from_secs(NOW + 480), 120, 3600)
                 .unwrap()
                 .len(),
             1
         );
         assert!(
             ledger
-                .pending_replies(Timestamp::from_secs(NOW + 481), 120)
+                .pending_replies(Timestamp::from_secs(NOW + 481), 120, 3600)
                 .unwrap()
                 .is_empty()
         );
 
         ledger.reply_failed(reply.id, "no relay", LATER).unwrap();
-        let pending = ledger.pending_replies(LATER, 120).unwrap();
+        let pending = ledger.pending_replies(LATER, 120, 3600).unwrap();
         assert_eq!(pending[0].attempts, 1);
 
         ledger
             .reply_sent(reply.id, &["ws://127.0.0.1:28777".to_owned()], LATER)
             .unwrap();
-        assert!(ledger.pending_replies(LATER, 120).unwrap().is_empty());
+        assert!(ledger.pending_replies(LATER, 120, 3600).unwrap().is_empty());
+    }
+
+    #[test]
+    fn each_credit_is_acknowledged() {
+        let temp = TempLedger::new("acknowledge");
+        let mut ledger = with_pool(&temp);
+        let (request_id, _) = invoiced(&mut ledger);
+        let reply = ledger.pending_replies(LATER, 120, 3600).unwrap().remove(0);
+        let relays = ["ws://127.0.0.1:28777".to_owned()];
+        ledger.reply_sent(reply.id, &relays, LATER).unwrap();
+
+        // One that counts, then one below the floor.
+        for (id, sats) in [(1, 2000), (2, 500)] {
+            let ark = movement(
+                id,
+                BarkStatus::Successful,
+                &[(Method::Ark, Some("tark-3"), sats)],
+            );
+            ledger.record_movement(&ark, LATER).unwrap();
+        }
+        let credits = ledger.credit(LATER).unwrap();
+        assert_eq!(credits.len(), 2);
+        let pending = ledger.pending_replies(LATER, 120, 3600).unwrap();
+        assert_eq!(pending.len(), 2);
+        for (ack, credit) in pending.iter().zip(&credits) {
+            assert_eq!(ack.acknowledges, Some(credit.id));
+            assert_eq!(ack.request_id, request_id);
+            assert_eq!(ack.rumor, None, "built when first sent");
+            assert_eq!(ack.relays, relays, "where the invoice went");
+            assert_eq!(ack.reply_key, keys(4).public_key().to_hex());
+        }
+
+        // Each lists the payments credited up to its own.
+        let first = ledger.acknowledgement(credits[0].id).unwrap();
+        assert_eq!(first.payments.len(), 1);
+        let second = ledger.acknowledgement(credits[1].id).unwrap();
+        assert_eq!(second.request.to_hex(), request_id);
+        assert_eq!(second.reply_key, keys(4).public_key());
+        assert_eq!(second.payments[0], first.payments[0]);
+        assert_eq!(
+            (second.payments[1].amount.get(), second.payments[1].counted),
+            (500, false)
+        );
+        assert_eq!(second.total.get(), 2000);
+        assert_eq!(second.status, ReceiptStatus::Accepted);
+        assert_eq!(second.at, LATER);
+
+        // The rumor is stored once, and resent as stored.
+        ledger.store_rumor(pending[0].id, "first").unwrap();
+        ledger.store_rumor(pending[0].id, "second").unwrap();
+        let pending = ledger.pending_replies(LATER, 120, 3600).unwrap();
+        assert_eq!(pending[0].rumor.as_deref(), Some("first"));
+
+        // Not sent once the viewer has probably stopped listening.
+        let much_later = Timestamp::from_secs(LATER.as_secs() + 3601);
+        assert!(
+            ledger
+                .pending_replies(much_later, 120, 3600)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

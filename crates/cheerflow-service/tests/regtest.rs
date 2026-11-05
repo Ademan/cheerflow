@@ -17,7 +17,7 @@ use cheerflow_proto::currency::Currency;
 use cheerflow_proto::endpoint::Endpoint;
 use cheerflow_proto::kind;
 use cheerflow_proto::method::Method;
-use cheerflow_proto::receipt::ReceiptStatus;
+use cheerflow_proto::receipt::{self, ReceiptStatus};
 use cheerflow_proto::reply::{ArkDestination, Bolt11, ErrorCode, Invoice, Quote, Reply, ReplyBody};
 use cheerflow_proto::request::{ReceivedRequest, Request};
 use cheerflow_proto::status::Status;
@@ -1050,6 +1050,41 @@ async fn the_service_runs() {
         assert!(Instant::now() < deadline, "not paid in time");
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+
+    // The viewer is acknowledged, with a receipt, once every part of the
+    // payment is credited.
+    let mut acks = Vec::new();
+    let receipt = loop {
+        let wrap = wait_for(&mut notifications, |event| event.kind == kind::WRAP).await;
+        let opened = wrap::open(&reply_keys, &wrap).unwrap();
+        if opened.rumor.kind != kind::ACKNOWLEDGEMENT {
+            continue;
+        }
+        acks.push(
+            opened
+                .acknowledgement_for(service_keys.public_key(), id)
+                .unwrap(),
+        );
+        let found = receipt::latest(&acks).unwrap();
+        assert!(found.problems.is_empty(), "{:?}", found.problems);
+        let listed: u64 = found
+            .acknowledgement
+            .payments
+            .iter()
+            .map(|payment| payment.amount.get())
+            .sum();
+        if found.status == Some(ReceiptStatus::Accepted) && listed == 21_000 {
+            break found.receipt.unwrap();
+        }
+    };
+    assert_eq!(
+        (receipt.service, receipt.payer, receipt.request),
+        (service_keys.public_key(), payer.public_key(), id)
+    );
+    assert_eq!(
+        receipt.total,
+        receipt::latest(&acks).unwrap().acknowledgement.total()
+    );
 
     commands.send(run::Command::Shutdown).await.unwrap();
     wait_for(&mut notifications, status(false)).await;

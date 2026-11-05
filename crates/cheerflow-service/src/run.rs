@@ -212,7 +212,11 @@ impl<R: Rates> Runner<R> {
         let Service { wallet, ledger } = &mut self.service;
         match reconcile::pass(wallet, ledger, Timestamp::now()).await {
             Ok(credits) if credits.is_empty() => {}
-            Ok(credits) => self.report(Report::Credited(credits)),
+            Ok(credits) => {
+                self.report(Report::Credited(credits));
+                // Acknowledge them now rather than at the next maintenance.
+                self.flush().await;
+            }
             Err(error) => self.fail("reconcile", error),
         }
     }
