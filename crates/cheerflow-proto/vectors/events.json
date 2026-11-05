@@ -3,10 +3,10 @@
   "endpoint": {
     "content": "Cheers show up on stream!",
     "created_at": 1761000000,
-    "id": "0a8d2f567d7922e009d78100a8f238709478210d0faf3fa3ce1787a3bf31cd8e",
+    "id": "00e8bb5afd25c09abf06b8fa2602e6ca9d9cc9702853c6a3b217e1af28195b0b",
     "kind": 32842,
     "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
-    "sig": "7dbcea10829620839fc5b1315f658cf1b9b1f5da485123b1f5254881b96f3d1af7a985f093dc878be4f4aa901739aabae19da9ae04dd8a7e70b85e9d62453d8f",
+    "sig": "c19dd17cbf3dbad0a995e276f079c8cd7fb0f12dc1f249c9a41f08df151cb43ba0ed968c0aca074714f94ccf816b967e4f86e73d1fe59d1bf46627e99036050c",
     "tags": [
       [
         "d",
@@ -40,6 +40,15 @@
         "0.01000000",
         "BTC",
         "lightning"
+      ],
+      [
+        "min_vtxo",
+        "0.00001000",
+        "BTC"
+      ],
+      [
+        "max_vtxos",
+        "5"
       ],
       [
         "currency",

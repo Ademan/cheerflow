@@ -387,6 +387,8 @@ mod tests {
             methods: Vec::new(),
             limits: Vec::new(),
             currency: None,
+            min_vtxo: None,
+            max_vtxos: None,
             max_len_message: Some(13),
             max_len_name: Some(11),
             pow: None,

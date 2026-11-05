@@ -27,6 +27,12 @@ pub struct Endpoint {
     pub methods: Vec<Method>,
     /// Limits in known denominations, for no method or a known one.
     pub limits: Vec<Limit>,
+    /// `min_vtxo`: the smallest Ark VTXO that counts toward a request, if
+    /// given. See [`Endpoint::vtxo_limits`] for the default.
+    pub min_vtxo: Option<Sats>,
+    /// `max_vtxos`: the most Ark VTXOs that count toward one request, if
+    /// given; at least 1.
+    pub max_vtxos: Option<u32>,
     /// The preferred denomination for quotes and display, if one is given:
     /// a fiat currency, or `BTC` to show amounts in bitcoin.
     pub currency: Option<Denomination>,
@@ -109,6 +115,23 @@ impl Endpoint {
             }
         }
 
+        // Repeated, the most restrictive applies. A `min_vtxo` in fiat is
+        // ignored.
+        let mut min_vtxo: Option<Sats> = None;
+        for values in tags.all("min_vtxo") {
+            if let Amount::Btc(sats) = values.amount(1)? {
+                min_vtxo = min_vtxo.max(Some(sats));
+            }
+        }
+        let mut max_vtxos: Option<u32> = None;
+        for values in tags.all("max_vtxos") {
+            let n: u32 = values.uint(1)?;
+            if n == 0 {
+                return Err(values.malformed());
+            }
+            max_vtxos = Some(max_vtxos.map_or(n, |max| max.min(n)));
+        }
+
         let currency = match tags.optional("currency")? {
             None => None,
             Some(values) => match Denomination::parse(values.get(1)?) {
@@ -144,6 +167,8 @@ impl Endpoint {
             relays,
             methods,
             limits,
+            min_vtxo,
+            max_vtxos,
             currency,
             max_len_message,
             max_len_name,
@@ -170,6 +195,13 @@ impl Endpoint {
                 .map(|method| tag(["method", method.name()])),
         );
         tags.extend(self.limits.iter().map(limit_tag));
+        if let Some(min_vtxo) = self.min_vtxo {
+            let value = Amount::Btc(min_vtxo).to_value_string();
+            tags.push(tag(["min_vtxo", &value, "BTC"]));
+        }
+        if let Some(max_vtxos) = self.max_vtxos {
+            tags.push(tag(["max_vtxos", &max_vtxos.to_string()]));
+        }
         if let Some(currency) = self.currency {
             tags.push(tag(["currency", currency.code()]));
         }
@@ -207,10 +239,19 @@ impl Endpoint {
         self.expiration.is_some_and(|expiration| expiration < now)
     }
 
+    /// Which Ark VTXOs count toward a request, with the defaults for tags
+    /// left out.
+    pub fn vtxo_limits(&self) -> VtxoLimits {
+        VtxoLimits {
+            min: self.min_vtxo.unwrap_or(VtxoLimits::DEFAULT_MIN),
+            max: self.max_vtxos,
+        }
+    }
+
     /// Whether a request for `requested`, worth `sats`, passes every limit
-    /// applying to `method` (see [`Limit::check`]). `rate_for` gives the rate
-    /// for a limit's currency. `None` if some limit needs a rate it doesn't
-    /// give and no limit fails.
+    /// applying to `method` (see [`Limit::check`]), and for Ark, is at least
+    /// `min_vtxo`. `rate_for` gives the rate for a limit's currency. `None`
+    /// if some limit needs a rate it doesn't give and no limit fails.
     pub fn passes_limits(
         &self,
         method: Method,
@@ -218,6 +259,10 @@ impl Endpoint {
         sats: Sats,
         rate_for: impl Fn(Currency) -> Option<Rate>,
     ) -> Option<bool> {
+        // No Ark payment of less could count.
+        if method == Method::Ark && sats < self.vtxo_limits().min {
+            return Some(false);
+        }
         let mut result = Some(true);
         for limit in self.limits.iter().filter(|limit| limit.applies_to(method)) {
             let rate = match limit.amount {
@@ -231,6 +276,27 @@ impl Endpoint {
             }
         }
         result
+    }
+}
+
+/// Which Ark VTXOs count toward one request: none smaller than `min`, and
+/// at most `max` of them, over all the request's payments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VtxoLimits {
+    pub min: Sats,
+    /// `None`: no limit.
+    pub max: Option<u32>,
+}
+
+impl VtxoLimits {
+    /// `min_vtxo` when an endpoint leaves it out: 330 sats, the dust limit
+    /// for a Taproot output.
+    pub const DEFAULT_MIN: Sats = Sats::new(330).unwrap();
+
+    /// Whether an Ark VTXO of `sats` counts, when `counted` of the request's
+    /// VTXOs already have.
+    pub fn counts(&self, sats: Sats, counted: u32) -> bool {
+        sats >= self.min && self.max.is_none_or(|max| counted < max)
     }
 }
 
@@ -277,6 +343,8 @@ mod tests {
                     method: Some(Method::Lightning),
                 },
             ],
+            min_vtxo: Some(Sats::new(1000).unwrap()),
+            max_vtxos: Some(5),
             currency: Some(Denomination::Fiat(usd)),
             max_len_message: Some(255),
             max_len_name: Some(25),
@@ -319,6 +387,8 @@ mod tests {
             "BTC".into(),
             "lightning".into()
         ]));
+        assert!(tags.contains(&vec!["min_vtxo".into(), "0.00001000".into(), "BTC".into()]));
+        assert!(tags.contains(&vec!["max_vtxos".into(), "5".into()]));
         assert_eq!(
             crate::tags::format_coordinate(&endpoint.coordinate()),
             format!("32842:{}:", identity.public_key().to_hex())
@@ -494,6 +564,81 @@ mod tests {
     }
 
     #[test]
+    fn vtxo_limits() {
+        let (identity, service) = (test_keys(1), test_keys(2));
+        let endpoint = sample(&identity, &service);
+        let service_hex = service.public_key().to_hex();
+        let parse = |extra: Vec<Vec<&str>>| {
+            let mut tags = base_tags(&service_hex);
+            tags.extend(extra);
+            Endpoint::from_event(&with_tags(&identity, &endpoint, tags))
+        };
+        let sats = |n| Sats::new(n).unwrap();
+
+        // Absent: dust, and no cap.
+        let parsed = parse(vec![]).unwrap();
+        assert_eq!((parsed.min_vtxo, parsed.max_vtxos), (None, None));
+        assert_eq!(
+            parsed.vtxo_limits(),
+            VtxoLimits {
+                min: sats(330),
+                max: None
+            }
+        );
+        // Repeated: the highest floor and the lowest cap.
+        let parsed = parse(vec![
+            vec!["min_vtxo", "0.00001", "BTC"],
+            vec!["min_vtxo", "0.00000500", "BTC"],
+            vec!["max_vtxos", "5"],
+            vec!["max_vtxos", "3"],
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed.vtxo_limits(),
+            VtxoLimits {
+                min: sats(1000),
+                max: Some(3)
+            }
+        );
+        // A fiat floor is ignored.
+        let parsed = parse(vec![vec!["min_vtxo", "1.00", "USD"]]).unwrap();
+        assert_eq!(parsed.min_vtxo, None);
+        for (tags, error) in [
+            (
+                vec![vec!["min_vtxo", "0.000000001", "BTC"]],
+                Error::MalformedTag("min_vtxo"),
+            ),
+            (
+                vec![vec!["min_vtxo", "0.00001"]],
+                Error::MalformedTag("min_vtxo"),
+            ),
+            (
+                vec![vec!["max_vtxos", "0"]],
+                Error::MalformedTag("max_vtxos"),
+            ),
+            (
+                vec![vec!["max_vtxos", "05"]],
+                Error::MalformedTag("max_vtxos"),
+            ),
+        ] {
+            assert_eq!(parse(tags), Err(error));
+        }
+
+        let limits = VtxoLimits {
+            min: sats(1000),
+            max: Some(2),
+        };
+        assert!(!limits.counts(sats(999), 0));
+        assert!(limits.counts(sats(1000), 1));
+        assert!(!limits.counts(sats(1000), 2));
+        let uncapped = VtxoLimits {
+            max: None,
+            ..limits
+        };
+        assert!(uncapped.counts(sats(1000), u32::MAX));
+    }
+
+    #[test]
     fn expiry() {
         let endpoint = sample(&test_keys(1), &test_keys(2));
         let expiration = endpoint.expiration.unwrap();
@@ -545,6 +690,17 @@ mod tests {
         assert_eq!(
             endpoint.passes_limits(Method::Ark, &btc, sats(999), rate),
             Some(false)
+        );
+        // No Ark below `min_vtxo` (1,000 sats), whatever the other limits.
+        let small = Amount::Btc(sats(999));
+        assert_eq!(
+            endpoint.passes_limits(Method::Ark, &small, sats(999), rate),
+            Some(false)
+        );
+        assert_eq!(
+            endpoint.passes_limits(Method::Lightning, &small, sats(999), rate),
+            Some(false),
+            "below the 1.00 USD minimum"
         );
         // A failing limit wins over one that can't be checked.
         assert_eq!(

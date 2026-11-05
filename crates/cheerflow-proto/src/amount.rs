@@ -162,8 +162,12 @@ pub struct Sats(u64);
 impl Sats {
     pub const ZERO: Sats = Sats(0);
 
-    pub fn new(sats: u64) -> Option<Sats> {
-        (sats <= MAX_SATS).then_some(Sats(sats))
+    pub const fn new(sats: u64) -> Option<Sats> {
+        if sats <= MAX_SATS {
+            Some(Sats(sats))
+        } else {
+            None
+        }
     }
 
     pub fn get(self) -> u64 {

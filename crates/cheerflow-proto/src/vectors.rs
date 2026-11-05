@@ -543,6 +543,8 @@ fn endpoint(cast: &Cast) -> Endpoint {
                 method: Some(Method::Lightning),
             },
         ],
+        min_vtxo: Some(Sats::new(1000).unwrap()),
+        max_vtxos: Some(5),
         currency: Some(Denomination::Fiat(usd)),
         max_len_message: Some(255),
         max_len_name: Some(25),
@@ -853,6 +855,14 @@ fn invalid() {
             signed_endpoint(&[base[0], &["p", &service], base[2], base[3]]),
         ),
         ("no relay", signed_endpoint(&[base[0], base[1], base[3]])),
+        (
+            "max_vtxos of 0",
+            signed_endpoint(&[base[0], base[1], base[2], base[3], &["max_vtxos", "0"]]),
+        ),
+        (
+            "min_vtxo without a denomination",
+            signed_endpoint(&[base[0], base[1], base[2], base[3], &["min_vtxo", "0.00001"]]),
+        ),
         ("a bad signature", tampered),
     ];
     for (description, event) in endpoint_cases {

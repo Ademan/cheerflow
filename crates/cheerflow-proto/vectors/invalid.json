@@ -511,6 +511,82 @@
       "type": "endpoint"
     },
     {
+      "description": "max_vtxos of 0",
+      "error": "malformed_tag:max_vtxos",
+      "event": {
+        "content": "Cheers show up on stream!",
+        "created_at": 1761000000,
+        "id": "1f8a92de385281b69b73ee3aa30769fec07648e7837359acda9df0b85da92c41",
+        "kind": 32842,
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "sig": "2d72e0c760e5921f574a599bebeba5a684a33a6462c86827c5baa9ffbc27741a061d6365e064af1572cb4e535c6be0361b965cbaa7e502df38b6862e287bc2ae",
+        "tags": [
+          [
+            "d",
+            ""
+          ],
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "",
+            "service"
+          ],
+          [
+            "relay",
+            "wss://relay.example.com"
+          ],
+          [
+            "method",
+            "ark"
+          ],
+          [
+            "max_vtxos",
+            "0"
+          ]
+        ]
+      },
+      "outcome": "reject",
+      "type": "endpoint"
+    },
+    {
+      "description": "min_vtxo without a denomination",
+      "error": "malformed_tag:min_vtxo",
+      "event": {
+        "content": "Cheers show up on stream!",
+        "created_at": 1761000000,
+        "id": "0a344ebe10575f42b7470f71b2637f2214fa4575666da0037dcb9323b2e92f61",
+        "kind": 32842,
+        "pubkey": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+        "sig": "59a8f8c7bc26e591cf89da7a11a80db0d5f1a7ac15fec462e643f8ae49119097243cc149d9c881064f544cfa0f906e491a0a31a6130c3d03f93a126d6a03586b",
+        "tags": [
+          [
+            "d",
+            ""
+          ],
+          [
+            "p",
+            "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "",
+            "service"
+          ],
+          [
+            "relay",
+            "wss://relay.example.com"
+          ],
+          [
+            "method",
+            "ark"
+          ],
+          [
+            "min_vtxo",
+            "0.00001"
+          ]
+        ]
+      },
+      "outcome": "reject",
+      "type": "endpoint"
+    },
+    {
       "description": "a bad signature",
       "error": "bad_signature",
       "event": {
