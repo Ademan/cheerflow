@@ -119,6 +119,7 @@ impl Refused {
             self.target.reply_key,
             &self.relays,
             now,
+            None,
         )
         .await
     }

@@ -716,7 +716,8 @@ impl Ledger {
     /// `margin` seconds after `now`, and acknowledgements of credits made at
     /// most `window` seconds before `now`. An invoice closer to expiry isn't
     /// worth sending: the request expires unanswered (crash point C). An
-    /// older acknowledgement is unlikely to find the viewer still listening.
+    /// older acknowledgement would be past the time relays are asked to keep
+    /// it for.
     pub fn pending_replies(
         &self,
         now: Timestamp,
@@ -2341,7 +2342,7 @@ mod tests {
         let pending = ledger.pending_replies(LATER, 120, 3600).unwrap();
         assert_eq!(pending[0].rumor.as_deref(), Some("first"));
 
-        // Not sent once the viewer has probably stopped listening.
+        // Not sent once past the time relays are asked to keep it for.
         let much_later = Timestamp::from_secs(LATER.as_secs() + 3601);
         assert!(
             ledger

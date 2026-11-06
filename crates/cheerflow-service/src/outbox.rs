@@ -4,7 +4,8 @@
 //! there until a relay accepts it. Each attempt wraps the stored rumor
 //! afresh, so a resend after a crash is the same rumor with the same id
 //! (crash points C and D). An acknowledgement's rumor, with the signed
-//! receipt inside, is built and stored before its first attempt.
+//! receipt inside, is built and stored before its first attempt, and goes
+//! in a stored wrap with an expiration rather than an ephemeral one.
 
 use anyhow::Context;
 use cheerflow_proto::receipt::{Acknowledgement, Receipt};
@@ -21,9 +22,10 @@ use crate::relay::Relays;
 /// little time for the viewer to pay.
 pub const RESEND_MARGIN: u64 = 2 * 60;
 
-/// Acknowledgements of credits older than this aren't sent: the viewer has
-/// most likely stopped listening, and wraps aren't stored by relays.
-pub const ACKNOWLEDGEMENT_WINDOW: u64 = 60 * 60;
+/// How long relays are asked to keep an acknowledgement, from when it's
+/// sent; also how long after its credit one is still sent. Mainly for the
+/// relays' benefit, letting them discard stale wraps.
+pub const ACKNOWLEDGEMENT_LIFETIME: u64 = 7 * 24 * 60 * 60;
 
 /// What [`flush`] did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +45,7 @@ pub async fn flush(
     now: Timestamp,
 ) -> anyhow::Result<Flushed> {
     let mut flushed = Flushed::default();
-    for mut reply in ledger.pending_replies(now, RESEND_MARGIN, ACKNOWLEDGEMENT_WINDOW)? {
+    for mut reply in ledger.pending_replies(now, RESEND_MARGIN, ACKNOWLEDGEMENT_LIFETIME)? {
         if reply.rumor.is_none() {
             let credit = reply.acknowledges.context("a reply without a rumor")?;
             let rumor = acknowledgement(ledger, keys, credit)?.as_json();
@@ -78,7 +80,11 @@ async fn send(
         .iter()
         .map(|relay| RelayUrl::parse(relay))
         .collect::<Result<Vec<_>, _>>()?;
-    send_rumor(relays, keys, rumor, reply_key, &urls, now).await
+    // Acknowledgements are stored, so a viewer can fetch them later.
+    let expiration = reply
+        .acknowledges
+        .map(|_| Timestamp::from_secs(now.as_secs() + ACKNOWLEDGEMENT_LIFETIME));
+    send_rumor(relays, keys, rumor, reply_key, &urls, now, expiration).await
 }
 
 /// The payment acknowledgement for credit `credit`, carrying a receipt
@@ -103,7 +109,8 @@ pub fn acknowledgement(ledger: &Ledger, keys: &Keys, credit: i64) -> anyhow::Res
 }
 
 /// Seals `rumor` with the service key, wraps it to `reply_key` and publishes
-/// it to `urls`. Returns the relays that accepted it; fails if none did.
+/// it to `urls`: in an ephemeral wrap, or in a stored one expiring at
+/// `expiration`. Returns the relays that accepted it; fails if none did.
 pub async fn send_rumor(
     relays: &Relays,
     keys: &Keys,
@@ -111,9 +118,16 @@ pub async fn send_rumor(
     reply_key: PublicKey,
     urls: &[RelayUrl],
     now: Timestamp,
+    expiration: Option<Timestamp>,
 ) -> anyhow::Result<Vec<String>> {
-    let wrap = wrap::seal_and_wrap(keys, rumor, reply_key, now, &Randomness::generate())?
-        .sign(&wrap::random_bytes());
+    let randomness = Randomness::generate();
+    let wrap = match expiration {
+        None => wrap::seal_and_wrap(keys, rumor, reply_key, now, &randomness)?,
+        Some(expiration) => {
+            wrap::seal_and_store(keys, rumor, reply_key, now, expiration, &randomness)?
+        }
+    }
+    .sign(&wrap::random_bytes());
     let published = relays.publish(&wrap, urls).await?;
     if published.accepted.is_empty() {
         let reasons: Vec<String> = published

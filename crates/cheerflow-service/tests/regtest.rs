@@ -973,7 +973,7 @@ async fn the_service_runs() {
     client
         .subscribe(
             Filter::new()
-                .kind(kind::WRAP)
+                .kinds([kind::WRAP, kind::STORED_WRAP])
                 .pubkey(reply_keys.public_key()),
         )
         .await
@@ -1053,9 +1053,17 @@ async fn the_service_runs() {
 
     // The viewer is acknowledged, with a receipt, once every part of the
     // payment is credited.
+    // They come in stored wraps, with an expiration.
     let mut acks = Vec::new();
     let receipt = loop {
-        let wrap = wait_for(&mut notifications, |event| event.kind == kind::WRAP).await;
+        let wrap = wait_for(&mut notifications, |event| event.kind == kind::STORED_WRAP).await;
+        let expiration = wrap
+            .tags
+            .iter()
+            .find(|tag| tag.as_slice()[0] == "expiration")
+            .map(|tag| tag.as_slice()[1].parse::<u64>().unwrap())
+            .expect("an expiration");
+        assert!(expiration > Timestamp::now().as_secs() + 6 * 86_400);
         let opened = wrap::open(&reply_keys, &wrap).unwrap();
         if opened.rumor.kind != kind::ACKNOWLEDGEMENT {
             continue;
