@@ -5,14 +5,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bark::secret::Secret;
 use bark::{Config, Wallet};
 use bitcoin::bip32::Fingerprint;
 use bitcoin::{Amount, Network};
-use cheerflow_proto::amount::{Amount as RequestAmount, Sats};
+use cheerflow_proto::amount::{Amount as RequestAmount, Rate, Sats};
 use cheerflow_proto::currency::Currency;
 use cheerflow_proto::endpoint::Endpoint;
 use cheerflow_proto::kind;
@@ -23,6 +23,7 @@ use cheerflow_proto::request::{ReceivedRequest, Request};
 use cheerflow_proto::status::Status;
 use cheerflow_proto::wrap::{self, Randomness};
 use cheerflow_service::credit::VTXO_LIMITS;
+use cheerflow_service::delivery::{ALERT_AGE, Settings, identifier};
 use cheerflow_service::ledger::{DestinationState, Identity, Ledger, NewRequest};
 use cheerflow_service::outbox;
 use cheerflow_service::pipeline::{self, Outcome, Pipeline, Rates};
@@ -30,6 +31,7 @@ use cheerflow_service::pool::{self, PoolSize};
 use cheerflow_service::reconcile;
 use cheerflow_service::relay::Relays;
 use cheerflow_service::run::{self, Report};
+use cheerflow_service::sink::{Delivery, MockSink, Post};
 use cheerflow_service::startup::{self, LEDGER_FILE};
 use cheerflow_service::wallet::{self, Setup};
 use nostr::event::{Event, EventBuilder, FinalizeEvent, Kind, SignEvent, Tag};
@@ -730,6 +732,31 @@ async fn relays_authenticate_with_the_service_key() {
     relays.shutdown().await;
 }
 
+/// $100,000 per BTC, for converting donations.
+struct UsdRates;
+
+impl Rates for UsdRates {
+    async fn quotes(&self, currencies: &[Currency], now: Timestamp) -> HashMap<Currency, Quote> {
+        currencies
+            .iter()
+            .filter(|currency| currency.code() == "USD")
+            .map(|&currency| {
+                let quote = Quote {
+                    rate: Rate::parse("100000").unwrap(),
+                    currency,
+                    timestamp: now,
+                    sources: "fixed".to_owned(),
+                };
+                (currency, quote)
+            })
+            .collect()
+    }
+
+    async fn currencies(&self, _: Timestamp) -> Vec<Currency> {
+        vec![Currency::from_code("USD").unwrap()]
+    }
+}
+
 /// No rates: the pipeline test's endpoint is priced in BTC.
 struct NoRates;
 
@@ -998,11 +1025,21 @@ async fn the_service_runs() {
 
     let (commands, command_receiver) = tokio::sync::mpsc::channel(8);
     let (report_sender, mut reports) = tokio::sync::mpsc::channel(256);
+    let sink = Arc::new(MockSink::new());
+    let delivery = Delivery {
+        sink: sink.clone(),
+        settings: Settings {
+            currency: None,
+            alert_age: ALERT_AGE,
+            salt: [5; 32],
+        },
+    };
     let running = tokio::spawn(run::run(
         service,
         service_keys.clone(),
         pipeline,
-        NoRates,
+        UsdRates,
+        delivery,
         size,
         command_receiver,
         report_sender,
@@ -1094,6 +1131,33 @@ async fn the_service_runs() {
         receipt::latest(&acks).unwrap().acknowledgement.total()
     );
 
+    // The cheer reaches the sink, the alert first, with the message, under a
+    // salted payer key. The amount is checked against the credits below.
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let cents = |posts: &[(String, Post)]| -> u64 {
+        posts
+            .iter()
+            .map(|(_, post)| post.amount.replace('.', "").parse::<u64>().unwrap())
+            .sum()
+    };
+    while sink.posted().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "not delivered in time: {:?}",
+            sink.posted()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let posts = sink.posted();
+    let first = &posts[0].1;
+    assert!(first.alert);
+    assert_eq!(first.currency.code(), "USD");
+    assert_eq!(
+        (first.name.as_str(), first.message.as_str()),
+        ("Anonymous", "line one\nline two")
+    );
+    assert_eq!(first.identifier, identifier(&[5; 32], &payer.public_key()));
+
     commands.send(run::Command::Shutdown).await.unwrap();
     wait_for(&mut notifications, status(false)).await;
     let service = running.await.unwrap().unwrap();
@@ -1123,4 +1187,18 @@ async fn the_service_runs() {
         21_000
     );
     assert_eq!(credited.iter().filter(|credit| credit.alert).count(), 1);
+    // Every counted sat is posted once, at $100,000 per BTC: a cent per 10
+    // sats, each donation rounded half up on its own. (Bark may split the
+    // payment so that a piece below min_vtxo doesn't count.)
+    let counted: u64 = credited
+        .iter()
+        .filter(|credit| credit.counted)
+        .map(|credit| credit.sats)
+        .sum();
+    let posts = sink.posted();
+    let rounding = posts.len() as u64 - 1;
+    assert!(
+        cents(&posts).abs_diff((counted + 5) / 10) <= rounding,
+        "{counted} sats counted, {posts:?}"
+    );
 }

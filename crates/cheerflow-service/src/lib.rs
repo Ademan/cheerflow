@@ -7,5 +7,6 @@ pub mod pool;
 pub mod reconcile;
 pub mod relay;
 pub mod run;
+pub mod sink;
 pub mod startup;
 pub mod wallet;

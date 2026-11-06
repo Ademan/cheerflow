@@ -1263,6 +1263,164 @@ impl Ledger {
     }
 }
 
+impl Ledger {
+    /// Donations to `sink` not yet settled: `pending`, and `posting` ones
+    /// whose outcome is unknown, oldest first.
+    pub fn open_posts(&self, sink: &str) -> anyhow::Result<Vec<OpenPost>> {
+        let mut statement = self.conn.prepare(
+            "SELECT d.id, d.state, d.name, d.message, d.identifier, d.currency, d.amount,
+                    d.alert, d.sent_created_at, r.received_at
+             FROM deliveries d JOIN requests r ON r.request_id = d.request_id
+             WHERE d.sink = ?1 AND d.state IN ('pending', 'posting')
+             ORDER BY d.id",
+        )?;
+        let rows = statement.query_map(params![sink], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, bool>(7)?,
+                row.get::<_, Option<u64>>(8)?,
+                row.get::<_, u64>(9)?,
+            ))
+        })?;
+        let mut posts = Vec::new();
+        for row in rows {
+            let (id, state, name, message, identifier, currency, amount, alert, sent, received) =
+                row?;
+            posts.push(OpenPost {
+                id,
+                posting: state == "posting",
+                name,
+                message,
+                identifier,
+                currency: Currency::from_code(&currency).context("a delivery's currency")?,
+                amount,
+                alert,
+                sent_created_at: sent.map(Timestamp::from_secs),
+                request_received_at: Timestamp::from_secs(received),
+            });
+        }
+        Ok(posts)
+    }
+
+    /// Records the intent to post donation `id` before posting it: its
+    /// state becomes `posting`, with the `created_at` it is sent with and
+    /// whether it alerts after all. The `created_at` is distinct from every
+    /// other sent to `sink`, so the donation can be found again: the one it
+    /// was given before, if any, else the later of `now` and one second
+    /// after the latest.
+    pub fn start_post(
+        &mut self,
+        sink: &str,
+        id: i64,
+        alert: bool,
+        now: Timestamp,
+    ) -> anyhow::Result<Timestamp> {
+        let tx = self.conn.transaction()?;
+        let given: Option<u64> = tx.query_row(
+            "SELECT sent_created_at FROM deliveries WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?;
+        let created_at = match given {
+            Some(given) => given,
+            None => {
+                let latest: Option<u64> = tx.query_row(
+                    "SELECT max(sent_created_at) FROM deliveries WHERE sink = ?1",
+                    params![sink],
+                    |row| row.get(0),
+                )?;
+                latest.map_or(now.as_secs(), |latest| now.as_secs().max(latest + 1))
+            }
+        };
+        tx.execute(
+            "UPDATE deliveries
+             SET state = 'posting', sent_created_at = ?2, attempts = attempts + 1,
+                 last_attempt = ?3,
+                 reason = CASE WHEN alert AND NOT ?4 THEN 'old' ELSE reason END,
+                 alert = alert AND ?4
+             WHERE id = ?1 AND state IN ('pending', 'posting')",
+            params![id, created_at, secs(now), alert],
+        )?;
+        tx.commit()?;
+        Ok(Timestamp::from_secs(created_at))
+    }
+
+    /// Records how posting donation `id` ended.
+    pub fn end_post(
+        &mut self,
+        id: i64,
+        outcome: &PostOutcome,
+        now: Timestamp,
+    ) -> anyhow::Result<()> {
+        let (state, remote_id, error) = match outcome {
+            PostOutcome::Posted(remote_id) => ("posted", Some(remote_id.as_str()), None),
+            PostOutcome::Retry(error) => ("pending", None, Some(error.as_str())),
+            PostOutcome::Unknown(error) => ("posting", None, Some(error.as_str())),
+            PostOutcome::Failed(error) => ("failed", None, Some(error.as_str())),
+            PostOutcome::Review(error) => ("review", None, Some(error.as_str())),
+        };
+        let tx = self.conn.transaction()?;
+        let request_id: String = tx.query_row(
+            "UPDATE deliveries
+             SET state = ?2, remote_id = coalesce(?3, remote_id), last_error = ?4,
+                 posted_at = CASE WHEN ?2 = 'posted' THEN ?5 ELSE posted_at END
+             WHERE id = ?1
+             RETURNING request_id",
+            params![id, state, remote_id, error, secs(now)],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO events (at, kind, request_id, detail) VALUES (?1, 'post', ?2, ?3)",
+            params![
+                secs(now),
+                request_id,
+                json!({ "delivery": id, "state": state, "remote_id": remote_id, "error": error })
+                    .to_string(),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// A donation to post, or to find again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPost {
+    pub id: i64,
+    /// Posting was started; whether the sink created it is unknown.
+    pub posting: bool,
+    pub name: String,
+    pub message: String,
+    pub identifier: String,
+    pub currency: Currency,
+    /// As the sink takes it, e.g. `"5.00"`.
+    pub amount: String,
+    pub alert: bool,
+    pub sent_created_at: Option<Timestamp>,
+    pub request_received_at: Timestamp,
+}
+
+/// How an attempt to post a donation, or to find it again, ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostOutcome {
+    /// The sink has it, with this id.
+    Posted(String),
+    /// Certainly not created, and worth trying again: back to `pending`.
+    Retry(String),
+    /// Maybe created: stays `posting`, to be looked for before any retry.
+    Unknown(String),
+    /// Refused by the sink: not retried.
+    Failed(String),
+    /// Not found after a post that may have been created: for the streamer.
+    Review(String),
+}
+
 /// Credits `c` with no delivery to sink `?1`.
 const UNDELIVERED: &str =
     "NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.credit_id = c.id AND d.sink = ?1)";
@@ -2784,5 +2942,208 @@ mod tests {
             .query_row("SELECT name FROM deliveries", [], |row| row.get(0))
             .unwrap();
         assert_eq!(name, "Anonymous");
+    }
+
+    /// Rates for tests whose requests need none.
+    struct NoRates;
+
+    impl crate::pipeline::Rates for NoRates {
+        async fn quotes(
+            &self,
+            _: &[Currency],
+            _: Timestamp,
+        ) -> std::collections::HashMap<Currency, Quote> {
+            std::collections::HashMap::new()
+        }
+
+        async fn currencies(&self, _: Timestamp) -> Vec<Currency> {
+            Vec::new()
+        }
+    }
+
+    /// A $5 request paid in full by Ark at `LATER`: one alert to post.
+    fn paid(temp: &TempLedger) -> Ledger {
+        let mut ledger = with_pool(temp);
+        invoiced_with_min(&mut ledger, &[(Method::Ark, Sats::new(3000).unwrap())]);
+        let ark = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-3"), 4762)],
+        );
+        ledger.record_movement(&ark, LATER).unwrap();
+        ledger.credit(LATER).unwrap();
+        ledger
+    }
+
+    fn mock_delivery() -> crate::sink::Delivery<crate::sink::MockSink> {
+        crate::sink::Delivery {
+            sink: crate::sink::MockSink::new(),
+            settings: delivery_settings(),
+        }
+    }
+
+    fn pass(
+        ledger: &mut Ledger,
+        delivery: &crate::sink::Delivery<crate::sink::MockSink>,
+        now: Timestamp,
+    ) -> crate::sink::Delivered {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(crate::sink::pass(ledger, &NoRates, delivery, now))
+            .unwrap()
+    }
+
+    fn delivery_state(ledger: &Ledger) -> (String, Option<String>, i64) {
+        ledger
+            .conn
+            .query_row(
+                "SELECT state, remote_id, attempts FROM deliveries",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn posts_each_donation_once() {
+        let temp = TempLedger::new("post");
+        let mut ledger = paid(&temp);
+        let delivery = mock_delivery();
+        let delivered = pass(&mut ledger, &delivery, LATER);
+        assert_eq!((delivered.prepared, delivered.posted), (1, 1));
+        let posted = delivery.sink.posted();
+        assert_eq!(posted.len(), 1);
+        let post = &posted[0].1;
+        assert_eq!(
+            (post.amount.as_str(), post.currency.code()),
+            ("5.00", "USD")
+        );
+        assert_eq!(
+            (post.name.as_str(), post.message.as_str()),
+            ("Anonymous", "gm")
+        );
+        assert!(post.alert);
+        assert_eq!(post.created_at, LATER);
+        assert_eq!(
+            delivery_state(&ledger),
+            ("posted".to_owned(), Some("1".to_owned()), 1)
+        );
+        assert!(pass(&mut ledger, &delivery, LATER).is_empty());
+        assert_eq!(delivery.sink.posted().len(), 1);
+    }
+
+    #[test]
+    fn created_at_is_distinct_per_post() {
+        let temp = TempLedger::new("post-created-at");
+        let mut ledger = with_pool(&temp);
+        let (_, hash) = invoiced_with_min(&mut ledger, &[(Method::Ark, Sats::new(1000).unwrap())]);
+        let ark = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-3"), 2000)],
+        );
+        let ln = movement(
+            2,
+            BarkStatus::Successful,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        ledger.record_movement(&ark, LATER).unwrap();
+        ledger.record_movement(&ln, LATER).unwrap();
+        ledger.credit(LATER).unwrap();
+        let delivery = mock_delivery();
+        assert_eq!(pass(&mut ledger, &delivery, LATER).posted, 2);
+        let times: Vec<u64> = delivery
+            .sink
+            .posted()
+            .iter()
+            .map(|(_, post)| post.created_at.as_secs())
+            .collect();
+        assert_eq!(times, [NOW + 60, NOW + 61]);
+    }
+
+    #[test]
+    fn an_unavailable_sink_is_tried_again() {
+        let temp = TempLedger::new("post-retry");
+        let mut ledger = paid(&temp);
+        let delivery = mock_delivery();
+        delivery
+            .sink
+            .fail_next(crate::sink::MockFailure::Unavailable);
+        assert_eq!(pass(&mut ledger, &delivery, LATER).retry, 1);
+        assert_eq!(delivery_state(&ledger), ("pending".to_owned(), None, 1));
+        assert_eq!(pass(&mut ledger, &delivery, LATER).posted, 1);
+        assert_eq!(delivery.sink.posted().len(), 1);
+    }
+
+    #[test]
+    fn a_post_whose_response_was_lost_is_found_not_posted_again() {
+        let temp = TempLedger::new("post-lost");
+        let mut ledger = paid(&temp);
+        let delivery = mock_delivery();
+        delivery
+            .sink
+            .fail_next(crate::sink::MockFailure::LostResponse);
+        assert_eq!(pass(&mut ledger, &delivery, LATER).retry, 1);
+        assert_eq!(delivery_state(&ledger).0, "posting");
+        let later = Timestamp::from_secs(NOW + 120);
+        assert_eq!(pass(&mut ledger, &delivery, later).posted, 1);
+        assert_eq!(
+            delivery_state(&ledger),
+            ("posted".to_owned(), Some("1".to_owned()), 1)
+        );
+        assert_eq!(delivery.sink.posted().len(), 1);
+    }
+
+    #[test]
+    fn an_uncertain_post_not_found_goes_to_review() {
+        let temp = TempLedger::new("post-review");
+        let mut ledger = paid(&temp);
+        let delivery = mock_delivery();
+        delivery.sink.fail_next(crate::sink::MockFailure::Timeout);
+        pass(&mut ledger, &delivery, LATER);
+        assert_eq!(pass(&mut ledger, &delivery, LATER).review, 1);
+        assert_eq!(delivery_state(&ledger).0, "review");
+        assert!(delivery.sink.posted().is_empty());
+        assert!(
+            pass(&mut ledger, &delivery, LATER).is_empty(),
+            "not retried"
+        );
+    }
+
+    #[test]
+    fn a_refused_post_fails() {
+        let temp = TempLedger::new("post-refused");
+        let mut ledger = paid(&temp);
+        let delivery = mock_delivery();
+        delivery.sink.fail_next(crate::sink::MockFailure::Rejected);
+        assert_eq!(pass(&mut ledger, &delivery, LATER).failed, 1);
+        assert_eq!(delivery_state(&ledger).0, "failed");
+        assert!(
+            pass(&mut ledger, &delivery, LATER).is_empty(),
+            "not retried"
+        );
+    }
+
+    #[test]
+    fn a_donation_posted_late_doesnt_alert() {
+        let temp = TempLedger::new("post-late");
+        let mut ledger = paid(&temp);
+        let delivery = mock_delivery();
+        delivery
+            .sink
+            .fail_next(crate::sink::MockFailure::Unavailable);
+        pass(&mut ledger, &delivery, LATER);
+        // Streamlabs comes back an hour after the request.
+        let hour = Timestamp::from_secs(NOW + delivery::ALERT_AGE);
+        assert_eq!(pass(&mut ledger, &delivery, hour).posted, 1);
+        assert!(!delivery.sink.posted()[0].1.alert);
+        let (alert, reason): (bool, String) = ledger
+            .conn
+            .query_row("SELECT alert, reason FROM deliveries", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((alert, reason.as_str()), (false, "old"));
     }
 }

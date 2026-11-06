@@ -17,6 +17,7 @@ use crate::pipeline::{Outcome, Pipeline, Rates};
 use crate::pool::{self, PoolSize};
 use crate::reconcile;
 use crate::relay::{HEARTBEAT_INTERVAL, Published, Relays};
+use crate::sink::{self, Delivered, Delivery, Sink};
 use crate::startup::Service;
 
 /// How often the ledger is reconciled with Bark, the pool topped up and
@@ -43,6 +44,8 @@ pub enum Report {
     /// Payments credited to their requests.
     Credited(Vec<Credit>),
     Flushed(Flushed),
+    /// Donations prepared and posted to the sink.
+    Delivered(Delivered),
     Status {
         accepting: bool,
         published: Published,
@@ -61,11 +64,15 @@ pub enum Report {
 /// Reports go to `reports` if there is room: a slow reader loses reports
 /// rather than slowing the loop. Fails if the ledger fails while handling a
 /// request, or if the relays or Bark's notifications stop.
+// Each argument is a separate part the caller assembles; a struct would
+// only move the list.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     service: Service,
     keys: Keys,
     pipeline: Pipeline,
     rates: impl Rates,
+    delivery: Delivery<impl Sink>,
     pool_size: PoolSize,
     mut commands: mpsc::Receiver<Command>,
     reports: mpsc::Sender<Report>,
@@ -77,6 +84,7 @@ pub async fn run(
         keys,
         pipeline,
         rates,
+        delivery,
         pool_size,
         relays,
         reports,
@@ -84,6 +92,7 @@ pub async fn run(
     };
     runner.publish_status().await;
     runner.flush().await;
+    runner.deliver().await;
 
     let mut heartbeat = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
     let mut maintenance = interval_at(Instant::now() + MAINTENANCE_INTERVAL, MAINTENANCE_INTERVAL);
@@ -127,11 +136,12 @@ pub async fn run(
     Ok(runner.service)
 }
 
-struct Runner<R> {
+struct Runner<R, S> {
     service: Service,
     keys: Keys,
     pipeline: Pipeline,
     rates: R,
+    delivery: Delivery<S>,
     pool_size: PoolSize,
     relays: Relays,
     reports: mpsc::Sender<Report>,
@@ -141,7 +151,7 @@ struct Runner<R> {
     last_status: Timestamp,
 }
 
-impl<R: Rates> Runner<R> {
+impl<R: Rates, S: Sink> Runner<R, S> {
     async fn handle(&mut self, wrap: &Event) -> anyhow::Result<()> {
         let now = Timestamp::now();
         let outcome = self
@@ -214,10 +224,27 @@ impl<R: Rates> Runner<R> {
             Ok(credits) if credits.is_empty() => {}
             Ok(credits) => {
                 self.report(Report::Credited(credits));
-                // Acknowledge them now rather than at the next maintenance.
+                // Acknowledge and deliver them now rather than at the next
+                // maintenance.
                 self.flush().await;
+                self.deliver().await;
             }
             Err(error) => self.fail("reconcile", error),
+        }
+    }
+
+    async fn deliver(&mut self) {
+        let delivered = sink::pass(
+            &mut self.service.ledger,
+            &self.rates,
+            &self.delivery,
+            Timestamp::now(),
+        )
+        .await;
+        match delivered {
+            Ok(delivered) if delivered.is_empty() => {}
+            Ok(delivered) => self.report(Report::Delivered(delivered)),
+            Err(error) => self.fail("delivery", error),
         }
     }
 
@@ -232,6 +259,7 @@ impl<R: Rates> Runner<R> {
         self.reconcile().await;
         self.top_up().await;
         self.flush().await;
+        self.deliver().await;
     }
 
     fn report(&self, report: Report) {
