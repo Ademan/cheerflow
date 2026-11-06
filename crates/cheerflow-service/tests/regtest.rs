@@ -734,11 +734,11 @@ async fn relays_authenticate_with_the_service_key() {
 struct NoRates;
 
 impl Rates for NoRates {
-    fn quote(&self, _: Currency) -> Option<Quote> {
-        None
+    async fn quotes(&self, _: &[Currency], _: Timestamp) -> HashMap<Currency, Quote> {
+        HashMap::new()
     }
 
-    fn currencies(&self) -> Vec<Currency> {
+    async fn currencies(&self, _: Timestamp) -> Vec<Currency> {
         Vec::new()
     }
 }

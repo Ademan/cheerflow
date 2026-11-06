@@ -58,10 +58,35 @@ impl Default for Settings {
 
 /// Exchange rates, from the rate oracle outside tests.
 pub trait Rates {
-    /// The current quote for `currency`, if there is one.
-    fn quote(&self, currency: Currency) -> Option<Quote>;
-    /// Every currency a quote can be had for.
-    fn currencies(&self) -> Vec<Currency>;
+    /// Current quotes for those of `currencies` that can be priced, fetched
+    /// together if they need fetching.
+    fn quotes(
+        &self,
+        currencies: &[Currency],
+        now: Timestamp,
+    ) -> impl Future<Output = HashMap<Currency, Quote>> + Send;
+    /// Every currency a quote can be had for now, without fetching.
+    fn currencies(&self, now: Timestamp) -> impl Future<Output = Vec<Currency>> + Send;
+}
+
+/// The oracle fetches on demand, so an idle service makes no calls.
+impl<F> Rates for cheerflow_rates::Oracle<F>
+where
+    F: cheerflow_rates::Fetch + Sync,
+{
+    async fn quotes(&self, currencies: &[Currency], now: Timestamp) -> HashMap<Currency, Quote> {
+        cheerflow_rates::Oracle::quotes(self, currencies, now.as_secs())
+            .await
+            .into_iter()
+            .collect()
+    }
+
+    async fn currencies(&self, now: Timestamp) -> Vec<Currency> {
+        cheerflow_rates::Oracle::currencies(self, now.as_secs())
+            .await
+            .into_iter()
+            .collect()
+    }
 }
 
 /// Where Lightning invoices come from: Bark, outside tests.
@@ -294,13 +319,19 @@ impl Pipeline {
         }
 
         // 10. Price.
-        let quotes = Quotes::fetch(rates, request, endpoint);
+        let quotes = Quotes::fetch(rates, request, endpoint, now).await;
         let sats = match &request.amount {
             Amount::Btc(sats) => *sats,
             Amount::Fiat(fiat) => {
                 let Some(quote) = quotes.get(fiat.currency()) else {
                     let mut accepted = vec![Denomination::Btc];
-                    accepted.extend(rates.currencies().into_iter().map(Denomination::Fiat));
+                    accepted.extend(
+                        rates
+                            .currencies(now)
+                            .await
+                            .into_iter()
+                            .map(Denomination::Fiat),
+                    );
                     return Ok(refuse.with(
                         ErrorCode::UnsupportedCurrency(accepted),
                         "no rate for the currency",
@@ -429,7 +460,12 @@ struct Quotes(HashMap<Currency, Quote>);
 impl Quotes {
     /// Quotes for the request's currency, the endpoint's and every fiat
     /// limit's.
-    fn fetch(rates: &impl Rates, request: &Request, endpoint: &Endpoint) -> Quotes {
+    async fn fetch(
+        rates: &impl Rates,
+        request: &Request,
+        endpoint: &Endpoint,
+        now: Timestamp,
+    ) -> Quotes {
         let mut currencies = HashSet::new();
         let mut add = |amount: &Amount| {
             if let Amount::Fiat(fiat) = amount {
@@ -443,12 +479,8 @@ impl Quotes {
         if let Some(Denomination::Fiat(currency)) = endpoint.currency {
             currencies.insert(currency);
         }
-        Quotes(
-            currencies
-                .into_iter()
-                .filter_map(|currency| Some((currency, rates.quote(currency)?)))
-                .collect(),
-        )
+        let currencies: Vec<Currency> = currencies.into_iter().collect();
+        Quotes(rates.quotes(&currencies, now).await)
     }
 
     fn get(&self, currency: Currency) -> Option<&Quote> {
@@ -594,16 +626,23 @@ mod tests {
     struct FixedRates;
 
     impl Rates for FixedRates {
-        fn quote(&self, currency: Currency) -> Option<Quote> {
-            (currency == usd()).then(|| Quote {
-                rate: Rate::parse("100000.00").unwrap(),
-                currency,
-                timestamp: NOW,
-                sources: "fixed".to_owned(),
-            })
+        async fn quotes(&self, currencies: &[Currency], _: Timestamp) -> HashMap<Currency, Quote> {
+            currencies
+                .iter()
+                .filter(|&&currency| currency == usd())
+                .map(|&currency| {
+                    let quote = Quote {
+                        rate: Rate::parse("100000.00").unwrap(),
+                        currency,
+                        timestamp: NOW,
+                        sources: "fixed".to_owned(),
+                    };
+                    (currency, quote)
+                })
+                .collect()
         }
 
-        fn currencies(&self) -> Vec<Currency> {
+        async fn currencies(&self, _: Timestamp) -> Vec<Currency> {
             vec![usd()]
         }
     }
@@ -1014,6 +1053,38 @@ mod tests {
                 .await;
             assert_eq!(refusal(&outcome), &ErrorCode::AmountOutOfRange);
         }
+        assert!(invoices.calls.lock().unwrap().is_empty());
+    }
+
+    /// Every rate source down.
+    struct Unreachable;
+
+    impl cheerflow_rates::Fetch for Unreachable {
+        async fn get(&self, _: &str) -> Result<String, cheerflow_rates::FetchError> {
+            Err(cheerflow_rates::FetchError("timed out".to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn without_any_rate_a_fiat_request_may_only_switch_to_btc() {
+        let mut fixture = Fixture::new("no-rates");
+        let invoices = FakeInvoices::new();
+        let oracle = cheerflow_rates::Oracle::new(
+            Unreachable,
+            cheerflow_rates::Source::native_defaults(),
+            cheerflow_rates::Timing::default(),
+        );
+        let wrap = wrap_request(&fixture.request(dollars("5.00")), &fixture.service);
+        let outcome = fixture
+            .pipeline
+            .handle(&wrap, NOW, &mut fixture.ledger, &oracle, &invoices)
+            .await
+            .unwrap();
+        assert_eq!(
+            refusal(&outcome),
+            &ErrorCode::UnsupportedCurrency(vec![Denomination::Btc])
+        );
+        assert_eq!(oracle.take_failures().await.len(), 5);
         assert!(invoices.calls.lock().unwrap().is_empty());
     }
 
