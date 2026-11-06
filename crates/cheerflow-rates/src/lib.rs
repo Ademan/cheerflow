@@ -1,14 +1,15 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! BTC exchange rates for Cheerflow (`cheerflow-wallet.md` §3.11): several
+//! keyless sources, combined by the median and 1% rule, cached, with
+//! failing sources skipped. Shared by the streamer's app and the SPA; only
+//! the sources differ ([`Source::native_defaults`],
+//! [`Source::browser_defaults`]).
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+mod aggregate;
+mod fetch;
+mod number;
+mod oracle;
+mod source;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use fetch::{Fetch, FetchError, Http, MaybeSend, TIMEOUT};
+pub use oracle::{Failure, Oracle, Timing};
+pub use source::{Request, Source};

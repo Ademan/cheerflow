@@ -1108,6 +1108,14 @@ dependencies = [
 [[package]]
 name = "cheerflow-rates"
 version = "0.1.0"
+dependencies = [
+ "cheerflow-proto",
+ "futures-util",
+ "nostr",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "cheerflow-service"
