@@ -6,6 +6,7 @@
         "seal_created_at": 1760982296,
         "seal_nonce": "4141414141414141414141414141414141414141414141414141414141414141",
         "wrap_aux": "4444444444444444444444444444444444444444444444444444444444444444",
+        "wrap_created_at": 1761065096,
         "wrap_nonce": "4242424242424242424242424242424242424242424242424242424242424242",
         "wrap_secret_key": "4040404040404040404040404040404040404040404040404040404040404040"
       },
@@ -51,15 +52,19 @@
       },
       "wrap": {
         "content": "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",
-        "created_at": 1761068760,
-        "id": "4cdc38285010e3e040f47b82489db2e22101728177a5354c790410b7484425ee",
-        "kind": 21059,
+        "created_at": 1761065096,
+        "id": "1d61060ffb8783ae52b3bc19da1451f8362bfefa46df8bc166a603e1ecd28a87",
+        "kind": 1059,
         "pubkey": "50d1203e168650a52be58141df7b5be8e11f9c38e3ef76bffc9a8225039fcb97",
-        "sig": "906d6d9a46fb66cf19160f26c7190388ab761281fb61462c2aff751dd6b9330c61dbf1a49e3432a24b47759589f4853ba585c3b9779e2eb45f6759999de543ee",
+        "sig": "5c5b73e223028fabbf8021a71456a5c8e4d272d9c7d020697ab8421dd683d74212106c6ffe1dcbb14f1908b4de60c33a40051b993b4f9edb2dface31086f135b",
         "tags": [
           [
             "p",
             "e493dbf1c10d80f3581e4904930b1404cc6c13900ee0758474fa94abe8c4cd13"
+          ],
+          [
+            "expiration",
+            "1761673560"
           ]
         ]
       }
@@ -92,7 +97,7 @@
       ]
     }
   },
-  "description": "One cheer from start to finish. Keys are secret keys in hex. Each wrapped message gives its rumor (with the computed id), seal and kind-21059 wrap, and the random inputs used: the wrap's one-time secret key, the NIP-44 nonces, the seal's created_at, and the BIP-340 auxiliary randomness for the seal's and wrap's signatures. The invoice's ark address is a placeholder and isn't a real address.",
+  "description": "One cheer from start to finish. Keys are secret keys in hex. Each wrapped message gives its rumor (with the computed id), seal and wrap (kind 21059, or kind 1059 with an expiration for the acknowledgement), and the random inputs used: the wrap's one-time secret key, the NIP-44 nonces, the seal's and wrap's created_at, and the BIP-340 auxiliary randomness for the seal's and wrap's signatures. The invoice's ark address is a placeholder and isn't a real address.",
   "endpoint": {
     "content": "Cheers show up on stream!",
     "created_at": 1761000000,
@@ -178,6 +183,7 @@
       "seal_created_at": 1760982254,
       "seal_nonce": "3131313131313131313131313131313131313131313131313131313131313131",
       "wrap_aux": "3434343434343434343434343434343434343434343434343434343434343434",
+      "wrap_created_at": 1761068702,
       "wrap_nonce": "3232323232323232323232323232323232323232323232323232323232323232",
       "wrap_secret_key": "3030303030303030303030303030303030303030303030303030303030303030"
     },
@@ -240,6 +246,7 @@
       "seal_created_at": 1760982270,
       "seal_nonce": "2121212121212121212121212121212121212121212121212121212121212121",
       "wrap_aux": "2424242424242424242424242424242424242424242424242424242424242424",
+      "wrap_created_at": 1761068702,
       "wrap_nonce": "2222222222222222222222222222222222222222222222222222222222222222",
       "wrap_secret_key": "2020202020202020202020202020202020202020202020202020202020202020"
     },
@@ -323,6 +330,7 @@
         "seal_created_at": 1760982284,
         "seal_nonce": "1111111111111111111111111111111111111111111111111111111111111111",
         "wrap_aux": "1414141414141414141414141414141414141414141414141414141414141414",
+        "wrap_created_at": 1761068700,
         "wrap_nonce": "1212121212121212121212121212121212121212121212121212121212121212",
         "wrap_secret_key": "1010101010101010101010101010101010101010101010101010101010101010"
       },

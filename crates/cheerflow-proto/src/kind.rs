@@ -15,8 +15,11 @@ pub const ACKNOWLEDGEMENT: Kind = Kind::from_u16(2845);
 pub const STATUS: Kind = Kind::from_u16(12842);
 /// A cheer endpoint: addressable, signed by the recipient's identity key.
 pub const ENDPOINT: Kind = Kind::from_u16(32842);
-/// The ephemeral gift wrap that carries requests and replies.
+/// The ephemeral gift wrap that carries requests, invoices and errors.
 pub const WRAP: Kind = Kind::from_u16(21059);
+/// The stored gift wrap (NIP-59's own) that carries payment
+/// acknowledgements, with an expiration.
+pub const STORED_WRAP: Kind = Kind::from_u16(1059);
 /// The NIP-59 seal inside a wrap.
 pub const SEAL: Kind = Kind::from_u16(13);
 /// A NIP-53 live event.

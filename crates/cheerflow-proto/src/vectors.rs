@@ -31,7 +31,7 @@ use crate::request::{ReplyTarget, Request};
 use crate::status::Status;
 use crate::tags::{format_coordinate, tag};
 use crate::test_keys;
-use crate::wrap::{self, Randomness, open, seal_and_wrap};
+use crate::wrap::{self, Randomness, open, seal_and_store, seal_and_wrap};
 
 /// Compares `value` with `vectors/<name>`, or writes it there.
 fn check(name: &str, value: &Value) {
@@ -486,6 +486,7 @@ fn randomness(seed: u8) -> Randomness {
         wrap_nonce: [seed ^ 0x02; 32],
         seal_delay: 86_400 + u64::from(seed),
         seal_aux: [seed ^ 0x03; 32],
+        wrap_delay: 3_600 + u64::from(seed),
     }
 }
 
@@ -493,7 +494,8 @@ fn wrap_aux(seed: u8) -> [u8; 32] {
     [seed ^ 0x04; 32]
 }
 
-/// Wraps `rumor` deterministically and describes every layer.
+/// Wraps `rumor` deterministically, in an ephemeral wrap, and describes
+/// every layer.
 fn wrapped(
     author: &Keys,
     rumor: UnsignedEvent,
@@ -501,10 +503,31 @@ fn wrapped(
     now: Timestamp,
     seed: u8,
 ) -> (Event, Value) {
+    wrapped_as(author, rumor, recipient, now, seed, None)
+}
+
+/// As [`wrapped`], or in a stored wrap expiring at `expiration`.
+fn wrapped_as(
+    author: &Keys,
+    rumor: UnsignedEvent,
+    recipient: &Keys,
+    now: Timestamp,
+    seed: u8,
+    expiration: Option<Timestamp>,
+) -> (Event, Value) {
     let r = randomness(seed);
-    let wrap = seal_and_wrap(author, rumor.clone(), recipient.public_key(), now, &r)
-        .unwrap()
-        .sign(&wrap_aux(seed));
+    let unsigned = match expiration {
+        None => seal_and_wrap(author, rumor.clone(), recipient.public_key(), now, &r),
+        Some(expiration) => seal_and_store(
+            author,
+            rumor.clone(),
+            recipient.public_key(),
+            now,
+            expiration,
+            &r,
+        ),
+    };
+    let wrap = unsigned.unwrap().sign(&wrap_aux(seed));
     let opened = open(recipient, &wrap).unwrap();
     let description = json!({
         "rumor": to_value(opened.rumor.as_json()),
@@ -515,6 +538,7 @@ fn wrapped(
             "seal_nonce": r.seal_nonce.to_lower_hex_string(),
             "wrap_nonce": r.wrap_nonce.to_lower_hex_string(),
             "seal_created_at": now.as_secs() - r.seal_delay,
+            "wrap_created_at": wrap.created_at.as_secs(),
             "seal_aux": r.seal_aux.to_lower_hex_string(),
             "wrap_aux": wrap_aux(seed).to_lower_hex_string(),
         },
@@ -658,8 +682,16 @@ fn events() {
     let receipt = Receipt::new(&target, RECEIPT_AT, &payments, ReceiptStatus::Accepted).unwrap();
     let receipt_event = wrap::sign(&cast.service, receipt.to_unsigned(), &[0xe3; 32]);
     let ack = Acknowledgement::with_receipt(&target, RECEIPT_AT, payments, &receipt_event);
-    let (ack_wrap, ack_layers) =
-        wrapped(&cast.service, ack.to_rumor(), &cast.reply, RECEIPT_AT, 0x40);
+    let expiration = RECEIPT_AT + Duration::from_secs(7 * 86_400);
+    let (ack_wrap, ack_layers) = wrapped_as(
+        &cast.service,
+        ack.to_rumor(),
+        &cast.reply,
+        RECEIPT_AT,
+        0x40,
+        Some(expiration),
+    );
+    assert_eq!(ack_wrap.kind, kind::STORED_WRAP);
     let opened = open(&cast.reply, &ack_wrap).unwrap();
     let received = opened
         .acknowledgement_for(endpoint.service, request_id)
@@ -670,7 +702,7 @@ fn events() {
     check(
         "events.json",
         &json!({
-            "description": "One cheer from start to finish. Keys are secret keys in hex. Each wrapped message gives its rumor (with the computed id), seal and kind-21059 wrap, and the random inputs used: the wrap's one-time secret key, the NIP-44 nonces, the seal's created_at, and the BIP-340 auxiliary randomness for the seal's and wrap's signatures. The invoice's ark address is a placeholder and isn't a real address.",
+            "description": "One cheer from start to finish. Keys are secret keys in hex. Each wrapped message gives its rumor (with the computed id), seal and wrap (kind 21059, or kind 1059 with an expiration for the acknowledgement), and the random inputs used: the wrap's one-time secret key, the NIP-44 nonces, the seal's and wrap's created_at, and the BIP-340 auxiliary randomness for the seal's and wrap's signatures. The invoice's ark address is a placeholder and isn't a real address.",
             "keys": keys,
             "endpoint": to_value(endpoint_event.as_json()),
             "endpoint_coordinate": format_coordinate(&endpoint.coordinate()),

@@ -1,10 +1,11 @@
-//! Sealing and wrapping rumors (NIP-59), in the ephemeral `kind:21059` wrap,
-//! and opening them again.
+//! Sealing and wrapping rumors (NIP-59), in the ephemeral `kind:21059` wrap
+//! or, for payment acknowledgements, the stored `kind:1059` wrap with an
+//! expiration, and opening them again.
 //!
-//! The seal and NIP-44 encryption are rust-nostr's. The wrap is built here,
-//! since rust-nostr builds only `kind:1059` wraps, with timestamps up to two
-//! days in the past. Every random input is passed in ([`Randomness`]), so
-//! test vectors are reproducible.
+//! The seal and NIP-44 encryption are rust-nostr's. The wraps are built
+//! here, since rust-nostr builds only `kind:1059` wraps, without an
+//! expiration. Every random input is passed in ([`Randomness`]), so test
+//! vectors are reproducible.
 
 use nostr::event::{Event, EventId, UnsignedEvent};
 use nostr::key::{Keys, PublicKey, SecretKey};
@@ -17,7 +18,8 @@ use crate::kind;
 use crate::reply::Reply;
 use crate::tags::{TagList, tag};
 
-/// NIP-59's range for a seal's `created_at`: up to two days before now.
+/// NIP-59's range for a seal's `created_at`, and a stored wrap's: up to two
+/// days before now.
 pub const SEAL_TWEAK_SECONDS: u64 = 2 * 24 * 60 * 60;
 
 /// The longest wrap `content` [`open`] will decrypt, in bytes. A request or
@@ -37,18 +39,22 @@ pub struct Randomness {
     pub seal_delay: u64,
     /// Auxiliary randomness for the seal's BIP-340 signature.
     pub seal_aux: [u8; 32],
+    /// How far before `now` to date a stored wrap; less than
+    /// [`SEAL_TWEAK_SECONDS`]. An ephemeral wrap is dated `now`.
+    pub wrap_delay: u64,
 }
 
 impl Randomness {
     /// Fresh randomness from the operating system.
     pub fn generate() -> Randomness {
-        let delay = u64::from_le_bytes(random_bytes()[..8].try_into().expect("8 bytes"));
+        let delay = || u64::from_le_bytes(random_bytes()[..8].try_into().expect("8 bytes"));
         Randomness {
             wrap_key: SecretKey::generate(),
             seal_nonce: random_bytes(),
             wrap_nonce: random_bytes(),
-            seal_delay: delay % SEAL_TWEAK_SECONDS,
+            seal_delay: delay() % SEAL_TWEAK_SECONDS,
             seal_aux: random_bytes(),
+            wrap_delay: delay() % SEAL_TWEAK_SECONDS,
         }
     }
 }
@@ -75,13 +81,41 @@ impl UnsignedWrap {
 }
 
 /// Seals `rumor` with `author` (whose public key must be the rumor's) and
-/// wraps the seal to `recipient`, dated `now`.
+/// wraps the seal to `recipient` in an ephemeral `kind:21059`, dated `now`.
 pub fn seal_and_wrap(
+    author: &Keys,
+    rumor: UnsignedEvent,
+    recipient: PublicKey,
+    now: Timestamp,
+    randomness: &Randomness,
+) -> Result<UnsignedWrap, Error> {
+    seal_and_wrap_as(author, rumor, recipient, now, randomness, None)
+}
+
+/// As [`seal_and_wrap`], but in a stored `kind:1059` wrap, as payment
+/// acknowledgements are sent: dated up to two days before `now` as NIP-59
+/// describes, and expiring ([NIP-40]) at `expiration`, which is counted from
+/// `now`, not from the wrap's date.
+///
+/// [NIP-40]: https://github.com/nostr-protocol/nips/blob/master/40.md
+pub fn seal_and_store(
+    author: &Keys,
+    rumor: UnsignedEvent,
+    recipient: PublicKey,
+    now: Timestamp,
+    expiration: Timestamp,
+    randomness: &Randomness,
+) -> Result<UnsignedWrap, Error> {
+    seal_and_wrap_as(author, rumor, recipient, now, randomness, Some(expiration))
+}
+
+fn seal_and_wrap_as(
     author: &Keys,
     mut rumor: UnsignedEvent,
     recipient: PublicKey,
     now: Timestamp,
     randomness: &Randomness,
+    expiration: Option<Timestamp>,
 ) -> Result<UnsignedWrap, Error> {
     if rumor.pubkey != author.public_key() {
         return Err(Error::Invalid("the rumor's pubkey isn't the author's"));
@@ -110,13 +144,17 @@ pub fn seal_and_wrap(
         &seal.as_json(),
         randomness.wrap_nonce,
     )?;
-    let event = UnsignedEvent::new(
-        keys.public_key(),
-        now,
-        kind::WRAP,
-        [tag(["p", &recipient.to_hex()])],
-        content,
-    );
+    let mut tags = vec![tag(["p", &recipient.to_hex()])];
+    let (kind, created_at) = match expiration {
+        None => (kind::WRAP, now),
+        Some(expiration) => {
+            tags.push(tag(["expiration", &expiration.as_secs().to_string()]));
+            let delay = randomness.wrap_delay;
+            let created_at = Timestamp::from_secs(now.as_secs().saturating_sub(delay));
+            (kind::STORED_WRAP, created_at)
+        }
+    };
+    let event = UnsignedEvent::new(keys.public_key(), created_at, kind, tags, content);
     Ok(UnsignedWrap { event, keys })
 }
 
@@ -152,18 +190,18 @@ pub struct Opened {
     pub seal: Event,
 }
 
-/// Opens a wrap addressed to `recipient`. Checks the wrap's content size
-/// ([`MAX_WRAP_CONTENT`]), kind, signature and that one of its `p` tags is
+/// Opens a wrap addressed to `recipient`, ephemeral or stored. Checks the
+/// wrap's content size ([`MAX_WRAP_CONTENT`]), kind, signature and that one of its `p` tags is
 /// `recipient` (others, such as decoys, are ignored and needn't be valid
 /// keys); the seal's kind, signature and empty
 /// tags; and that the rumor's `pubkey` is the seal's author. Doesn't check
-/// timestamps.
+/// timestamps or expiration.
 pub fn open(recipient: &Keys, wrap: &Event) -> Result<Opened, Error> {
     // First, since verifying the signature also costs time in the size.
     if wrap.content.len() > MAX_WRAP_CONTENT {
         return Err(Error::Invalid("the wrap is too large"));
     }
-    if wrap.kind != kind::WRAP {
+    if wrap.kind != kind::WRAP && wrap.kind != kind::STORED_WRAP {
         return Err(Error::WrongKind(wrap.kind.as_u16()));
     }
     let recipient_hex = recipient.public_key().to_hex();
@@ -238,6 +276,7 @@ mod tests {
             wrap_nonce: [seed.wrapping_add(2); 32],
             seal_delay: 3600,
             seal_aux: [seed.wrapping_add(3); 32],
+            wrap_delay: 7200,
         }
     }
 
@@ -278,6 +317,36 @@ mod tests {
             open(&author, &wrap),
             Err(Error::Invalid("the wrap isn't addressed to this key"))
         );
+    }
+
+    #[test]
+    fn stored() {
+        let (author, recipient) = (test_keys(3), test_keys(2));
+        let expiration = NOW + 7 * 86_400;
+        let wrap = seal_and_store(
+            &author,
+            rumor(&author),
+            recipient.public_key(),
+            NOW,
+            expiration,
+            &randomness(9),
+        )
+        .unwrap()
+        .sign(&[5; 32]);
+        assert_eq!(wrap.kind, kind::STORED_WRAP);
+        assert_eq!(wrap.created_at, NOW - 7200);
+        let tags: Vec<Vec<String>> = wrap.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+        assert_eq!(
+            tags,
+            [
+                vec!["p".to_owned(), recipient.public_key().to_hex()],
+                vec!["expiration".to_owned(), expiration.as_secs().to_string()],
+            ]
+        );
+        let opened = open(&recipient, &wrap).unwrap();
+        assert_eq!(opened.author, author.public_key());
+        assert_eq!(opened.id(), rumor(&author).compute_id());
+        assert!(Randomness::generate().wrap_delay < SEAL_TWEAK_SECONDS);
     }
 
     #[test]
@@ -354,10 +423,10 @@ mod tests {
             &randomness(9),
         )
         .unwrap();
-        unsigned.event.kind = nostr::event::Kind::GiftWrap;
+        unsigned.event.kind = nostr::event::Kind::TextNote;
         assert_eq!(
             open(&recipient, &unsigned.sign(&[5; 32])),
-            Err(Error::WrongKind(1059))
+            Err(Error::WrongKind(1))
         );
         let mut unsigned = seal_and_wrap(
             &author,
