@@ -9,12 +9,13 @@ use anyhow::{Context, bail};
 use bitcoin::Network;
 use bitcoin::bip32::Fingerprint;
 use cheerflow_proto::amount::{Amount, Denomination, Sats};
+use cheerflow_proto::currency::Currency;
 use cheerflow_proto::endpoint::VtxoLimits;
 use cheerflow_proto::method::Method;
 use cheerflow_proto::receipt::{Payment, ReceiptStatus};
-use cheerflow_proto::reply::{Reply, ReplyBody};
+use cheerflow_proto::reply::{Quote, Reply, ReplyBody};
 use cheerflow_proto::request::ReceivedRequest;
-use nostr::event::EventId;
+use nostr::event::{EventId, UnsignedEvent};
 use nostr::key::PublicKey;
 use nostr::nips::nip01::Coordinate;
 use nostr::types::{RelayUrl, Timestamp};
@@ -22,9 +23,10 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::json;
 
 use crate::credit::{self, Tally};
+use crate::delivery::{self, Decision, Undelivered};
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -174,6 +176,55 @@ CREATE TABLE events (
     request_id     TEXT,
     detail         TEXT NOT NULL
 );
+";
+
+/// Schema version 2: what each credit became on a sink, such as
+/// Streamlabs (`cheerflow-wallet.md` §3.10.2, `phase-c-findings.md` C10).
+const DELIVERIES: &str = "
+-- One row per credit and sink, once decided: posted (with everything the
+-- post sends, fixed when prepared) or skipped. A credit with no row is
+-- undecided, e.g. below min while its request can still reach it.
+CREATE TABLE deliveries (
+    id             INTEGER PRIMARY KEY,
+    credit_id      INTEGER NOT NULL REFERENCES credits,
+    sink           TEXT NOT NULL,
+    request_id     TEXT NOT NULL REFERENCES requests,
+    state          TEXT NOT NULL CHECK (state IN
+                       ('pending', 'posting', 'posted', 'failed', 'review', 'skipped')),
+    -- Why it was skipped, or why it alerts or doesn't.
+    reason         TEXT NOT NULL,
+    name           TEXT,
+    message        TEXT,
+    identifier     TEXT,
+    currency       TEXT,
+    -- In minor units of `currency`, and as Streamlabs takes it (\"5.00\").
+    amount_minor   INTEGER CHECK (amount_minor > 0),
+    amount         TEXT,
+    -- The request's counted sats this donation covers.
+    sats           INTEGER,
+    alert          INTEGER CHECK (alert IN (0, 1)),
+    -- The rate the sats were converted at, as in `invoices.quote`; NULL when
+    -- the amount is the request's own credited fiat.
+    quote          TEXT,
+    prepared_at    INTEGER NOT NULL,
+    -- The `created_at` sent with the post, to find it again after an
+    -- ambiguous failure.
+    sent_created_at INTEGER,
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    last_attempt   INTEGER,
+    last_error     TEXT,
+    -- The sink's id for the donation, once known.
+    remote_id      TEXT,
+    posted_at      INTEGER,
+    UNIQUE (sink, credit_id),
+    CHECK ((state = 'skipped') = (amount_minor IS NULL)),
+    CHECK (state = 'skipped' OR (name IS NOT NULL AND message IS NOT NULL
+        AND identifier IS NOT NULL AND currency IS NOT NULL AND amount IS NOT NULL
+        AND sats IS NOT NULL AND alert IS NOT NULL))
+);
+CREATE INDEX deliveries_request ON deliveries (request_id, sink);
+CREATE INDEX deliveries_open ON deliveries (sink, state)
+    WHERE state IN ('pending', 'posting');
 ";
 
 /// What a ledger belongs to. A ledger opened with a different identity is
@@ -380,6 +431,7 @@ impl Ledger {
             0 => {
                 let tx = conn.transaction()?;
                 tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(DELIVERIES)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -389,7 +441,13 @@ impl Ledger {
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
-            SCHEMA_VERSION => {
+            1 | SCHEMA_VERSION => {
+                if version == 1 {
+                    let tx = conn.transaction()?;
+                    tx.execute_batch(DELIVERIES)?;
+                    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                    tx.commit()?;
+                }
                 for (key, expected) in identity.entries() {
                     let found: Option<String> = conn
                         .query_row(
@@ -499,15 +557,7 @@ impl Ledger {
                     .iter()
                     .find(|quote| quote.currency == currency)
                     .context("the invoice has no quote in the requested currency")?;
-                Some(
-                    json!({
-                        "rate": quote.rate.to_value_string(),
-                        "currency": quote.currency.code(),
-                        "timestamp": quote.timestamp.as_secs(),
-                        "sources": quote.sources,
-                    })
-                    .to_string(),
-                )
+                Some(quote_json(quote))
             }
         };
         let rumor = new.reply.to_rumor();
@@ -1115,6 +1165,198 @@ impl Ledger {
     pub fn credits(&self, request_id: &str) -> anyhow::Result<Vec<Credit>> {
         read_credits(&self.conn, "c.request_id = ?1", params![request_id])
     }
+
+    /// Whether some credit has no delivery to `sink` yet, so preparing may
+    /// need a rate.
+    pub fn has_undelivered(&self, sink: &str) -> anyhow::Result<bool> {
+        Ok(self.conn.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM credits c WHERE {UNDELIVERED})"),
+            params![sink],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Decides every credit with no delivery to `sink` yet, in the order
+    /// they were made (`delivery::decide`), and records each decision that
+    /// isn't to wait: a donation to post, `pending`, or a skip. `quote` is
+    /// the current rate for the settings' fallback currency, if one could be
+    /// had. Returns every decision, by credit id.
+    pub fn prepare_deliveries(
+        &mut self,
+        sink: &str,
+        settings: &delivery::Settings,
+        quote: Option<&Quote>,
+        now: Timestamp,
+        grace: u64,
+    ) -> anyhow::Result<Vec<(i64, Decision)>> {
+        let tx = self.conn.transaction()?;
+        let ids: Vec<i64> = tx
+            .prepare(&format!(
+                "SELECT c.id FROM credits c WHERE {UNDELIVERED} ORDER BY c.id"
+            ))?
+            .query_map(params![sink], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut decisions = Vec::new();
+        for id in ids {
+            let undelivered = undelivered(&tx, sink, id, now, grace)?;
+            let decision = delivery::decide(&undelivered, settings, quote, now);
+            let request_id = &undelivered.credit.request_id;
+            match &decision {
+                Decision::Wait(_) => {}
+                Decision::Skip(reason) => {
+                    tx.execute(
+                        "INSERT INTO deliveries (credit_id, sink, request_id, state, reason,
+                                                 prepared_at)
+                         VALUES (?1, ?2, ?3, 'skipped', ?4, ?5)",
+                        params![id, sink, request_id, reason, secs(now)],
+                    )?;
+                }
+                Decision::Post(donation) => {
+                    tx.execute(
+                        "INSERT INTO deliveries (credit_id, sink, request_id, state, reason, name,
+                                                 message, identifier, currency, amount_minor,
+                                                 amount, sats, alert, quote, prepared_at)
+                         VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                                 ?13, ?14)",
+                        params![
+                            id,
+                            sink,
+                            request_id,
+                            donation.reason,
+                            donation.name,
+                            donation.message,
+                            donation.identifier,
+                            donation.currency.code(),
+                            donation.amount_minor,
+                            donation.amount(),
+                            donation.sats,
+                            donation.alert,
+                            donation.rate.as_ref().map(quote_json),
+                            secs(now),
+                        ],
+                    )?;
+                }
+            }
+            if !matches!(decision, Decision::Wait(_)) {
+                let detail = match &decision {
+                    Decision::Post(donation) => json!({
+                        "sink": sink,
+                        "credit": id,
+                        "post": donation.amount(),
+                        "currency": donation.currency.code(),
+                        "alert": donation.alert,
+                        "reason": donation.reason,
+                    }),
+                    Decision::Skip(reason) => json!({ "sink": sink, "credit": id, "skip": reason }),
+                    Decision::Wait(_) => unreachable!(),
+                };
+                tx.execute(
+                    "INSERT INTO events (at, kind, request_id, detail)
+                     VALUES (?1, 'delivery', ?2, ?3)",
+                    params![secs(now), request_id, detail.to_string()],
+                )?;
+            }
+            decisions.push((id, decision));
+        }
+        tx.commit()?;
+        Ok(decisions)
+    }
+}
+
+/// Credits `c` with no delivery to sink `?1`.
+const UNDELIVERED: &str =
+    "NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.credit_id = c.id AND d.sink = ?1)";
+
+/// What deciding credit `credit_id`'s delivery to `sink` needs.
+fn undelivered(
+    tx: &Transaction<'_>,
+    sink: &str,
+    credit_id: i64,
+    now: Timestamp,
+    grace: u64,
+) -> anyhow::Result<Undelivered> {
+    let credit = read_credits(tx, "c.id = ?1", params![credit_id])?
+        .pop()
+        .context("no such credit")?;
+    let request_id = &credit.request_id;
+    let (received_at, rumor, amount, denomination, expires_at): (u64, String, String, String, i64) =
+        tx.query_row(
+            "SELECT r.received_at, r.rumor, r.amount, r.denomination, i.expires_at
+             FROM requests r JOIN invoices i ON i.request_id = r.request_id
+             WHERE r.request_id = ?1",
+            params![request_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )?;
+    let rumor = UnsignedEvent::from_json(&rumor).context("a stored request rumor")?;
+    let request = cheerflow_proto::request::Request::from_rumor(&rumor)
+        .context("a stored request")?
+        .request;
+    let min_sats: u64 = tx.query_row(
+        "SELECT coalesce(max(min_sats), 0) FROM destinations
+         WHERE request_id = ?1 AND method = ?2",
+        params![request_id, credit.method.name()],
+        |row| row.get(0),
+    )?;
+    let alert_follows: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM credits WHERE request_id = ?1 AND alert AND id > ?2)",
+        params![request_id, credit_id],
+        |row| row.get(0),
+    )?;
+    let posted_sats: u64 = tx.query_row(
+        "SELECT coalesce(sum(sats), 0) FROM deliveries
+         WHERE request_id = ?1 AND sink = ?2 AND state != 'skipped'",
+        params![request_id, sink],
+        |row| row.get(0),
+    )?;
+    let posted: Option<(String, u64)> = tx
+        .query_row(
+            "SELECT currency, sum(amount_minor) FROM deliveries
+             WHERE request_id = ?1 AND sink = ?2 AND state != 'skipped'
+             GROUP BY currency ORDER BY min(id) LIMIT 1",
+            params![request_id, sink],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let posted = posted
+        .map(|(code, minor)| {
+            Currency::from_code(&code)
+                .map(|currency| (currency, minor))
+                .context("a delivery's currency")
+        })
+        .transpose()?;
+    Ok(Undelivered {
+        requested: Amount::parse(&amount, &denomination)
+            .with_context(|| format!("request {request_id}'s amount"))?,
+        credit,
+        request_received_at: Timestamp::from_secs(received_at),
+        name: request.name,
+        message: request.message,
+        payer: request.payer,
+        min_sats,
+        expired: expires_at < secs(now) - grace as i64,
+        alert_follows,
+        posted_sats,
+        posted,
+    })
+}
+
+/// A quote as `invoices.quote` and `deliveries.quote` store it.
+fn quote_json(quote: &Quote) -> String {
+    json!({
+        "rate": quote.rate.to_value_string(),
+        "currency": quote.currency.code(),
+        "timestamp": quote.timestamp.as_secs(),
+        "sources": quote.sources,
+    })
+    .to_string()
 }
 
 /// What a request has been credited so far.
@@ -2350,5 +2592,197 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    fn delivery_settings() -> delivery::Settings {
+        delivery::Settings {
+            currency: None,
+            alert_age: delivery::ALERT_AGE,
+            salt: [9; 32],
+        }
+    }
+
+    /// Each delivery to `sink`: credit id, state, reason, amount, message,
+    /// alert.
+    #[allow(clippy::type_complexity)]
+    fn deliveries(
+        ledger: &Ledger,
+    ) -> Vec<(
+        i64,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<bool>,
+    )> {
+        ledger
+            .conn
+            .prepare(
+                "SELECT credit_id, state, reason, amount, message, alert FROM deliveries
+                 WHERE sink = 'mock' ORDER BY credit_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn row(
+        credit: i64,
+        state: &str,
+        reason: &str,
+        posted: Option<(&str, &str, bool)>,
+    ) -> (
+        i64,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<bool>,
+    ) {
+        (
+            credit,
+            state.to_owned(),
+            reason.to_owned(),
+            posted.map(|p| p.0.to_owned()),
+            posted.map(|p| p.1.to_owned()),
+            posted.map(|p| p.2),
+        )
+    }
+
+    #[test]
+    fn migrates_a_version_1_ledger() {
+        let temp = TempLedger::new("migrate");
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger
+            .conn
+            .execute_batch(
+                "DROP INDEX deliveries_request; DROP INDEX deliveries_open;
+                 DROP TABLE deliveries; PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        let version: i64 = ledger
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        assert_eq!(count(&ledger, "deliveries"), 0);
+    }
+
+    #[test]
+    fn prepares_each_credit_once() {
+        let temp = TempLedger::new("deliveries");
+        let mut ledger = with_pool(&temp);
+        let min_sats = [
+            (Method::Ark, Sats::new(3000).unwrap()),
+            (Method::Lightning, Sats::new(4000).unwrap()),
+        ];
+        let (_, hash) = invoiced_with_min(&mut ledger, &min_sats);
+        // Short of min, then a VTXO below the floor, then enough.
+        for (id, sats) in [(1, 2000), (2, 500), (3, 1500)] {
+            let ark = movement(
+                id,
+                BarkStatus::Successful,
+                &[(Method::Ark, Some("tark-3"), sats)],
+            );
+            ledger.record_movement(&ark, LATER).unwrap();
+        }
+        ledger.credit(LATER).unwrap();
+        assert!(ledger.has_undelivered("mock").unwrap());
+        let settings = delivery_settings();
+        let prepare = |ledger: &mut Ledger| {
+            ledger
+                .prepare_deliveries("mock", &settings, None, LATER, 60)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(prepare(&mut ledger), 3);
+        assert_eq!(
+            deliveries(&ledger),
+            [
+                row(1, "skipped", "in_alert", None),
+                row(2, "skipped", "not_counted", None),
+                // The alert includes the first payment: $3.67 for 3,500 of
+                // the 4,762 sats invoiced at $5.
+                row(3, "pending", "fresh", Some(("3.67", "gm", true))),
+            ]
+        );
+        assert!(!ledger.has_undelivered("mock").unwrap());
+        assert_eq!(prepare(&mut ledger), 0, "each credit once");
+
+        // A later Lightning payment meeting its min alone: its own share,
+        // with the message.
+        let done = movement(
+            4,
+            BarkStatus::Successful,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        ledger.record_movement(&done, LATER).unwrap();
+        ledger.credit(LATER).unwrap();
+        assert_eq!(prepare(&mut ledger), 1);
+        assert_eq!(
+            deliveries(&ledger)[3],
+            row(4, "pending", "fresh", Some(("5.00", "gm", true)))
+        );
+        let (sats, quote, identifier): (u64, Option<String>, String) = ledger
+            .conn
+            .query_row(
+                "SELECT sats, quote, identifier FROM deliveries WHERE credit_id = 4",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((sats, quote), (4762, None));
+        assert_eq!(
+            identifier,
+            delivery::identifier(&[9; 32], &keys(3).public_key())
+        );
+    }
+
+    #[test]
+    fn below_min_waits_until_the_invoice_expires() {
+        let temp = TempLedger::new("deliveries-below");
+        let mut ledger = with_pool(&temp);
+        invoiced_with_min(&mut ledger, &[(Method::Ark, Sats::new(3000).unwrap())]);
+        let ark = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-3"), 2000)],
+        );
+        ledger.record_movement(&ark, LATER).unwrap();
+        ledger.credit(LATER).unwrap();
+        let settings = delivery_settings();
+
+        // The invoice expires at NOW + 600; the grace is 60 s.
+        let decisions = ledger
+            .prepare_deliveries("mock", &settings, None, Timestamp::from_secs(NOW + 660), 60)
+            .unwrap();
+        assert_eq!(decisions, [(1, Decision::Wait("may_reach_min"))]);
+        assert!(deliveries(&ledger).is_empty());
+
+        ledger
+            .prepare_deliveries("mock", &settings, None, Timestamp::from_secs(NOW + 661), 60)
+            .unwrap();
+        assert_eq!(
+            deliveries(&ledger),
+            [row(1, "pending", "below_min", Some(("2.10", "", false)))]
+        );
+        let name: String = ledger
+            .conn
+            .query_row("SELECT name FROM deliveries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(name, "Anonymous");
     }
 }
