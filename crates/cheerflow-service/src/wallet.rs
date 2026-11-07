@@ -21,12 +21,15 @@ const USER_AGENT: &str = "cheerflow/0.1.0";
 const MNEMONIC_FILE: &str = "mnemonic";
 const DB_FILE: &str = "db.sqlite";
 
-/// The run of unused VTXO keys a recovery scan crosses before giving up.
-/// Bark's default is 250; the pool alone may keep 1,000 addresses free
+/// The run of unused VTXO keys the wallet's own key scans (the mailbox
+/// scans of a seed restore, imports) cross before giving up. Bark's default
+/// is 250; the pool alone may keep 1,000 addresses free
 /// (`cheerflow-wallet.md` §3.16), and unpaid requests leave more unused
-/// keys (`phase-c-findings.md` C5). Only this wallet uses it: the server
-/// isn't told. A scan that matches nothing derives this many keys, about
-/// half a second and 1 MB on a 2023 laptop CPU.
+/// keys. The server isn't told it: its xpub scan has its own stop run, a
+/// whole empty block of 10,000 keys (`phase-c-findings.md` C5), which this
+/// matches. So a run of 10,000 or more unused keys can stop either scan. A
+/// scan that matches nothing derives this many keys, about half a second
+/// and 1 MB on a 2023 laptop CPU.
 pub const GAP_LIMIT: u32 = 10_000;
 
 /// The platform's per-user data directory (e.g. `$XDG_DATA_HOME` on Linux),
