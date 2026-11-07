@@ -8,6 +8,8 @@ name = "cheerflow"
 path = "src/main.rs"
 
 [dependencies]
+cheerflow-proto = { workspace = true }
+cheerflow-rates = { workspace = true }
 cheerflow-service = { workspace = true }
 anyhow = { workspace = true }
 ark-lib = { workspace = true }
@@ -16,6 +18,7 @@ bitcoin = { workspace = true }
 clap = { workspace = true }
 futures-util = { workspace = true }
 env_logger = "0.11"
+nostr = { workspace = true }
 nostr-sdk = { workspace = true }
 rustls = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "time", "io-std", "io-util"] }

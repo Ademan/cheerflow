@@ -14,6 +14,8 @@ use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use nostr_sdk::prelude::*;
 
+mod serve;
+
 const DEFAULT_RELAY: &str = "wss://nos.lol";
 
 /// A Bark wallet on Second's signet Ark server, with a Nostr client.
@@ -69,6 +71,9 @@ enum Command {
         #[arg(default_value = DEFAULT_RELAY)]
         relay: String,
     },
+    /// Run the service: answer cheers on the given relays, with keys from
+    /// the wallet's seed, until `quit` or Ctrl-C
+    Serve(serve::Args),
 }
 
 #[derive(Clone, Copy)]
@@ -117,6 +122,7 @@ async fn main() -> anyhow::Result<()> {
             send(&open(&datadir, false).await?, &destination, amount).await
         }
         Command::Watch { relay } => watch(&datadir, &relay).await,
+        Command::Serve(args) => serve::serve(&datadir, args).await,
     }
 }
 
