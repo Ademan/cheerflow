@@ -14,7 +14,7 @@ use crate::fetch::{Fetch, FetchError};
 use crate::number::{Units, to_rate};
 use crate::source::Source;
 
-/// Times in seconds (`cheerflow-wallet.md` §3.15).
+/// Times in seconds (`cheerflow-wallet.md` §3.16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timing {
     /// A rate younger than this is used as it is, without fetching.
