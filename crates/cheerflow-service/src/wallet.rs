@@ -90,11 +90,16 @@ pub async fn open(datadir: &Path, run_daemon: bool) -> anyhow::Result<Wallet> {
 /// Opens the wallet in `datadir`. With `run_daemon`, Bark's background tasks
 /// (syncing, mailbox, claiming Lightning receives) run until it is dropped.
 pub async fn open_with(datadir: &Path, setup: &Setup, run_daemon: bool) -> anyhow::Result<Wallet> {
-    let mnemonic_path = datadir.join(MNEMONIC_FILE);
-    let words = std::fs::read_to_string(&mnemonic_path)
-        .with_context(|| format!("no wallet in {}; run `create`", datadir.display()))?;
-    let mnemonic = bip39::Mnemonic::from_str(words.trim())?;
+    let mnemonic = mnemonic(datadir)?;
     open_mnemonic(datadir, setup, &mnemonic, run_daemon, false).await
+}
+
+/// The wallet's mnemonic, from `datadir/mnemonic`: the seed the service's
+/// own keys are derived from too ([`crate::keys`]).
+pub fn mnemonic(datadir: &Path) -> anyhow::Result<bip39::Mnemonic> {
+    let words = std::fs::read_to_string(datadir.join(MNEMONIC_FILE))
+        .with_context(|| format!("no wallet in {}; run `create`", datadir.display()))?;
+    Ok(bip39::Mnemonic::from_str(words.trim())?)
 }
 
 async fn open_mnemonic(

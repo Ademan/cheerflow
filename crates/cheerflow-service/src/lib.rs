@@ -1,5 +1,6 @@
 pub mod credit;
 pub mod delivery;
+pub mod keys;
 pub mod ledger;
 pub mod outbox;
 pub mod pipeline;
