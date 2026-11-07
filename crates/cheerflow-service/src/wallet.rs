@@ -21,6 +21,14 @@ const USER_AGENT: &str = "cheerflow/0.1.0";
 const MNEMONIC_FILE: &str = "mnemonic";
 const DB_FILE: &str = "db.sqlite";
 
+/// The run of unused VTXO keys a recovery scan crosses before giving up.
+/// Bark's default is 250; the pool alone may keep 1,000 addresses free
+/// (`cheerflow-wallet.md` §3.16), and unpaid requests leave more unused
+/// keys (`phase-c-findings.md` C5). Only this wallet uses it: the server
+/// isn't told. A scan that matches nothing derives this many keys, about
+/// half a second and 1 MB on a 2023 laptop CPU.
+pub const GAP_LIMIT: u32 = 10_000;
+
 /// The platform's per-user data directory (e.g. `$XDG_DATA_HOME` on Linux),
 /// then `cheerflow/<network>`.
 pub fn default_datadir() -> anyhow::Result<PathBuf> {
@@ -45,6 +53,7 @@ impl Setup {
                 server_address: SERVER.to_owned(),
                 esplora_address: Some(ESPLORA.to_owned()),
                 user_agent: Some(USER_AGENT.to_owned()),
+                vtxo_key_gap_limit: GAP_LIMIT,
                 ..Config::network_default(NETWORK)
             },
         }
