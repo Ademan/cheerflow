@@ -38,6 +38,9 @@ pub enum PostError {
     Unavailable(String),
     /// Refused for good, e.g. a value the sink won't take.
     Rejected(String),
+    /// Refused because the token is expired or revoked (401, 403): not
+    /// created, and worth retrying once the streamer reconnects.
+    Unauthorized(String),
     /// Sent, but whether it was created is unknown (a timeout, a dropped
     /// connection, a server error).
     Unknown(String),
@@ -77,6 +80,14 @@ pub struct Delivery<S> {
     pub settings: Settings,
 }
 
+/// How long after an uncertain post to look for the donation, and post it
+/// again if it isn't there (`cheerflow-wallet.md` §3.10.2).
+pub const RECHECK_AFTER: u64 = 60;
+
+/// A donation not posted this long after it was prepared is stuck: it goes
+/// to the review queue (§3.17), while retries continue.
+pub const STUCK_AFTER: u64 = 60 * 60;
+
 /// What one pass did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Delivered {
@@ -85,18 +96,22 @@ pub struct Delivered {
     pub skipped: u32,
     /// Donations now on the sink.
     pub posted: u32,
-    /// Donations left for later, for the streamer, or refused.
+    /// Donations left to try again.
     pub retry: u32,
-    pub review: u32,
+    /// Refused by the sink: for the review queue.
     pub failed: u32,
+    /// Newly stuck: for the review queue.
+    pub stuck: u32,
+    /// The sink refused the token: the streamer must reconnect it.
+    pub reconnect: bool,
 }
 
 /// Prepares a donation for each newly decidable credit, then posts every
-/// open donation: those whose earlier post may have succeeded are looked
-/// for first, and a missing one goes to review rather than being posted
-/// twice. A donation alerts only if its request is still recent when
-/// posted. Errors from the sink are recorded per donation; only the ledger
-/// failing fails the pass.
+/// open donation. One whose earlier post may have succeeded is looked for
+/// [`RECHECK_AFTER`] that post, and posted again if it isn't there. A
+/// donation alerts only if its request is still recent when posted. Errors
+/// from the sink are recorded per donation; only the ledger failing fails
+/// the pass.
 pub async fn pass<S: Sink>(
     ledger: &mut Ledger,
     rates: &impl Rates,
@@ -128,42 +143,70 @@ pub async fn pass<S: Sink>(
             .as_secs()
             .saturating_sub(open.request_received_at.as_secs())
             < delivery.settings.alert_age;
-        let outcome = if open.posting {
-            find_again(&delivery.sink, &open).await
-        } else {
-            let created_at = ledger.start_post(sink, open.id, open.alert && fresh, now)?;
-            let post = to_post(&open, created_at, open.alert && fresh);
-            match delivery.sink.post(&post).await {
-                Ok(id) => PostOutcome::Posted(id),
-                Err(PostError::Unavailable(error)) => PostOutcome::Retry(error),
-                Err(PostError::Rejected(error)) => PostOutcome::Failed(error),
-                Err(PostError::Unknown(error)) => PostOutcome::Unknown(error),
+        let outcome = match (open.posting, open.sent_created_at) {
+            (true, Some(created_at)) => {
+                let since = open.last_attempt.map_or(0, |at| at.as_secs());
+                if now.as_secs().saturating_sub(since) < RECHECK_AFTER {
+                    continue;
+                }
+                match delivery
+                    .sink
+                    .find(&to_post(&open, created_at, open.alert))
+                    .await
+                {
+                    Ok(Some(id)) => PostOutcome::Posted(id),
+                    // Not there: post it again, with the same created_at.
+                    Ok(None) => {
+                        post(ledger, &delivery.sink, &open, fresh, now, &mut delivered).await?
+                    }
+                    Err(error) => {
+                        delivered.reconnect |= matches!(error, PostError::Unauthorized(_));
+                        PostOutcome::Unknown(format!("looking for it: {}", message(&error)))
+                    }
+                }
             }
+            _ => post(ledger, &delivery.sink, &open, fresh, now, &mut delivered).await?,
         };
         match &outcome {
             PostOutcome::Posted(_) => delivered.posted += 1,
             PostOutcome::Retry(_) | PostOutcome::Unknown(_) => delivered.retry += 1,
-            PostOutcome::Review(_) => delivered.review += 1,
             PostOutcome::Failed(_) => delivered.failed += 1,
         }
         ledger.end_post(open.id, &outcome, now)?;
     }
+    delivered.stuck = ledger.flag_stuck(sink, now, STUCK_AFTER)?;
     Ok(delivered)
 }
 
-/// Settles a donation whose post may have succeeded: found → posted; not
-/// found → review (posting again could show it twice); can't tell → still
-/// unknown.
-async fn find_again(sink: &impl Sink, open: &OpenPost) -> PostOutcome {
-    let Some(created_at) = open.sent_created_at else {
-        return PostOutcome::Review("posting without a created_at".to_owned());
-    };
-    match sink.find(&to_post(open, created_at, open.alert)).await {
-        Ok(Some(id)) => PostOutcome::Posted(id),
-        Ok(None) => PostOutcome::Review("not found after an uncertain post".to_owned()),
-        Err(
-            PostError::Unavailable(error) | PostError::Unknown(error) | PostError::Rejected(error),
-        ) => PostOutcome::Unknown(error),
+/// Posts `open`, recording the intent first.
+async fn post(
+    ledger: &mut Ledger,
+    sink: &impl Sink,
+    open: &OpenPost,
+    fresh: bool,
+    now: Timestamp,
+    delivered: &mut Delivered,
+) -> anyhow::Result<PostOutcome> {
+    let alert = open.alert && fresh;
+    let created_at = ledger.start_post(sink.name(), open.id, alert, now)?;
+    Ok(match sink.post(&to_post(open, created_at, alert)).await {
+        Ok(id) => PostOutcome::Posted(id),
+        Err(PostError::Unavailable(error)) => PostOutcome::Retry(error),
+        Err(PostError::Unauthorized(error)) => {
+            delivered.reconnect = true;
+            PostOutcome::Retry(error)
+        }
+        Err(PostError::Rejected(error)) => PostOutcome::Failed(error),
+        Err(PostError::Unknown(error)) => PostOutcome::Unknown(error),
+    })
+}
+
+fn message(error: &PostError) -> &str {
+    match error {
+        PostError::Unavailable(m)
+        | PostError::Rejected(m)
+        | PostError::Unauthorized(m)
+        | PostError::Unknown(m) => m,
     }
 }
 
@@ -197,6 +240,7 @@ struct MockState {
 pub enum MockFailure {
     Unavailable,
     Rejected,
+    Unauthorized,
     /// Creates the donation, then reports the outcome unknown, as a lost
     /// response would.
     LostResponse,
@@ -237,6 +281,7 @@ impl Sink for MockSink {
             None => Ok(create(&mut state)),
             Some(MockFailure::Unavailable) => Err(PostError::Unavailable("no token".into())),
             Some(MockFailure::Rejected) => Err(PostError::Rejected("invalid amount".into())),
+            Some(MockFailure::Unauthorized) => Err(PostError::Unauthorized("token expired".into())),
             Some(MockFailure::LostResponse) => {
                 create(&mut state);
                 Err(PostError::Unknown("connection reset".into()))

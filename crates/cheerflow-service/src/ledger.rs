@@ -26,7 +26,7 @@ use crate::credit::{self, Tally};
 use crate::delivery::{self, Decision, Undelivered};
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -216,6 +216,9 @@ CREATE TABLE deliveries (
     -- The sink's id for the donation, once known.
     remote_id      TEXT,
     posted_at      INTEGER,
+    -- When it was found still unposted an hour after it was prepared: in the
+    -- review queue (cheerflow-wallet.md §3.17), while retries continue.
+    stuck_since    INTEGER,
     UNIQUE (sink, credit_id),
     CHECK ((state = 'skipped') = (amount_minor IS NULL)),
     CHECK (state = 'skipped' OR (name IS NOT NULL AND message IS NOT NULL
@@ -226,6 +229,9 @@ CREATE INDEX deliveries_request ON deliveries (request_id, sink);
 CREATE INDEX deliveries_open ON deliveries (sink, state)
     WHERE state IN ('pending', 'posting');
 ";
+
+/// Schema version 3: deliveries can be stuck.
+const STUCK: &str = "ALTER TABLE deliveries ADD COLUMN stuck_since INTEGER;";
 
 /// What a ledger belongs to. A ledger opened with a different identity is
 /// refused: paired with the wrong wallet, it would misattribute everything.
@@ -441,10 +447,13 @@ impl Ledger {
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
-            1 | SCHEMA_VERSION => {
-                if version == 1 {
+            1 | 2 | SCHEMA_VERSION => {
+                if version < SCHEMA_VERSION {
                     let tx = conn.transaction()?;
-                    tx.execute_batch(DELIVERIES)?;
+                    match version {
+                        1 => tx.execute_batch(DELIVERIES)?,
+                        _ => tx.execute_batch(STUCK)?,
+                    }
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
                 }
@@ -1269,7 +1278,7 @@ impl Ledger {
     pub fn open_posts(&self, sink: &str) -> anyhow::Result<Vec<OpenPost>> {
         let mut statement = self.conn.prepare(
             "SELECT d.id, d.state, d.name, d.message, d.identifier, d.currency, d.amount,
-                    d.alert, d.sent_created_at, r.received_at
+                    d.alert, d.sent_created_at, r.received_at, d.last_attempt
              FROM deliveries d JOIN requests r ON r.request_id = d.request_id
              WHERE d.sink = ?1 AND d.state IN ('pending', 'posting')
              ORDER BY d.id",
@@ -1286,12 +1295,24 @@ impl Ledger {
                 row.get::<_, bool>(7)?,
                 row.get::<_, Option<u64>>(8)?,
                 row.get::<_, u64>(9)?,
+                row.get::<_, Option<u64>>(10)?,
             ))
         })?;
         let mut posts = Vec::new();
         for row in rows {
-            let (id, state, name, message, identifier, currency, amount, alert, sent, received) =
-                row?;
+            let (
+                id,
+                state,
+                name,
+                message,
+                identifier,
+                currency,
+                amount,
+                alert,
+                sent,
+                received,
+                last,
+            ) = row?;
             posts.push(OpenPost {
                 id,
                 posting: state == "posting",
@@ -1303,6 +1324,7 @@ impl Ledger {
                 alert,
                 sent_created_at: sent.map(Timestamp::from_secs),
                 request_received_at: Timestamp::from_secs(received),
+                last_attempt: last.map(Timestamp::from_secs),
             });
         }
         Ok(posts)
@@ -1363,7 +1385,6 @@ impl Ledger {
             PostOutcome::Retry(error) => ("pending", None, Some(error.as_str())),
             PostOutcome::Unknown(error) => ("posting", None, Some(error.as_str())),
             PostOutcome::Failed(error) => ("failed", None, Some(error.as_str())),
-            PostOutcome::Review(error) => ("review", None, Some(error.as_str())),
         };
         let tx = self.conn.transaction()?;
         let request_id: String = tx.query_row(
@@ -1389,6 +1410,33 @@ impl Ledger {
     }
 }
 
+impl Ledger {
+    /// Marks donations to `sink` still not posted `limit` seconds after they
+    /// were prepared as stuck, once. Returns how many were newly marked.
+    pub fn flag_stuck(&mut self, sink: &str, now: Timestamp, limit: u64) -> anyhow::Result<u32> {
+        let tx = self.conn.transaction()?;
+        let stuck: Vec<(i64, String)> = tx
+            .prepare(
+                "UPDATE deliveries SET stuck_since = ?2
+                 WHERE sink = ?1 AND state IN ('pending', 'posting') AND stuck_since IS NULL
+                   AND prepared_at <= ?3
+                 RETURNING id, request_id",
+            )?
+            .query_map(params![sink, secs(now), secs(now) - limit as i64], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (id, request_id) in &stuck {
+            tx.execute(
+                "INSERT INTO events (at, kind, request_id, detail) VALUES (?1, 'stuck', ?2, ?3)",
+                params![secs(now), request_id, json!({ "delivery": id }).to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(stuck.len() as u32)
+    }
+}
+
 /// A donation to post, or to find again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenPost {
@@ -1404,6 +1452,7 @@ pub struct OpenPost {
     pub alert: bool,
     pub sent_created_at: Option<Timestamp>,
     pub request_received_at: Timestamp,
+    pub last_attempt: Option<Timestamp>,
 }
 
 /// How an attempt to post a donation, or to find it again, ended.
@@ -1415,10 +1464,8 @@ pub enum PostOutcome {
     Retry(String),
     /// Maybe created: stays `posting`, to be looked for before any retry.
     Unknown(String),
-    /// Refused by the sink: not retried.
+    /// Refused by the sink: not retried; for the review queue.
     Failed(String),
-    /// Not found after a post that may have been created: for the streamer.
-    Review(String),
 }
 
 /// Credits `c` with no delivery to sink `?1`.
@@ -2835,8 +2882,28 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(count(&ledger, "deliveries"), 0);
+    }
+
+    #[test]
+    fn migrates_a_version_2_ledger() {
+        let temp = TempLedger::new("migrate-2");
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger
+            .conn
+            .execute_batch(
+                "ALTER TABLE deliveries DROP COLUMN stuck_since; PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger
+            .conn
+            .query_row("SELECT count(stuck_since) FROM deliveries", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
     }
 
     #[test]
@@ -3096,19 +3163,64 @@ mod tests {
     }
 
     #[test]
-    fn an_uncertain_post_not_found_goes_to_review() {
-        let temp = TempLedger::new("post-review");
+    fn an_uncertain_post_not_found_is_posted_again_after_a_delay() {
+        let temp = TempLedger::new("post-again");
         let mut ledger = paid(&temp);
         let delivery = mock_delivery();
         delivery.sink.fail_next(crate::sink::MockFailure::Timeout);
         pass(&mut ledger, &delivery, LATER);
-        assert_eq!(pass(&mut ledger, &delivery, LATER).review, 1);
-        assert_eq!(delivery_state(&ledger).0, "review");
-        assert!(delivery.sink.posted().is_empty());
-        assert!(
-            pass(&mut ledger, &delivery, LATER).is_empty(),
-            "not retried"
+        assert_eq!(delivery_state(&ledger).0, "posting");
+        // Too soon to look.
+        let soon = Timestamp::from_secs(LATER.as_secs() + crate::sink::RECHECK_AFTER - 1);
+        assert!(pass(&mut ledger, &delivery, soon).is_empty());
+        // Still absent a minute later: posted again, with the same created_at.
+        let minute = Timestamp::from_secs(LATER.as_secs() + crate::sink::RECHECK_AFTER);
+        assert_eq!(pass(&mut ledger, &delivery, minute).posted, 1);
+        assert_eq!(
+            delivery_state(&ledger),
+            ("posted".to_owned(), Some("1".to_owned()), 2)
         );
+        let posted = delivery.sink.posted();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].1.created_at, LATER);
+    }
+
+    #[test]
+    fn an_expired_token_is_retried_and_asks_for_reconnection() {
+        let temp = TempLedger::new("post-token");
+        let mut ledger = paid(&temp);
+        let delivery = mock_delivery();
+        delivery
+            .sink
+            .fail_next(crate::sink::MockFailure::Unauthorized);
+        let delivered = pass(&mut ledger, &delivery, LATER);
+        assert!(delivered.reconnect);
+        assert_eq!((delivered.retry, delivered.failed), (1, 0));
+        assert_eq!(delivery_state(&ledger).0, "pending");
+        assert_eq!(pass(&mut ledger, &delivery, LATER).posted, 1);
+    }
+
+    #[test]
+    fn a_donation_not_posted_within_an_hour_is_stuck_but_retried() {
+        let temp = TempLedger::new("post-stuck");
+        let mut ledger = paid(&temp);
+        let delivery = mock_delivery();
+        for _ in 0..3 {
+            delivery
+                .sink
+                .fail_next(crate::sink::MockFailure::Unavailable);
+        }
+        assert_eq!(pass(&mut ledger, &delivery, LATER).stuck, 0);
+        let hour = Timestamp::from_secs(LATER.as_secs() + crate::sink::STUCK_AFTER);
+        assert_eq!(pass(&mut ledger, &delivery, hour).stuck, 1);
+        assert_eq!(pass(&mut ledger, &delivery, hour).stuck, 0, "once");
+        let stuck: Option<u64> = ledger
+            .conn
+            .query_row("SELECT stuck_since FROM deliveries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stuck, Some(hour.as_secs()));
+        // Retries go on.
+        assert_eq!(pass(&mut ledger, &delivery, hour).posted, 1);
     }
 
     #[test]
