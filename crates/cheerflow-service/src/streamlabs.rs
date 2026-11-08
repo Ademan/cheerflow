@@ -394,6 +394,12 @@ impl<T: Transport + Send + Sync> Sink for Streamlabs<T> {
             let listed = parse_donations(&response.body)
                 .ok_or_else(|| PostError::Unknown("an unreadable donation list".into()))?;
             if let Some(found) = listed.iter().find(|listed| listed.matches(post)) {
+                for field in found.rewritten(post) {
+                    eprintln!(
+                        "streamlabs: donation {} came back with a different {field} than was posted",
+                        found.id
+                    );
+                }
                 return Ok(Some(found.id.clone()));
             }
             // Newest first: stop once past the time it was sent.
@@ -452,16 +458,31 @@ pub struct Listed {
     pub amount: String,
     pub currency: String,
     pub name: String,
+    /// Empty when Streamlabs lists none.
+    pub message: String,
 }
 
 impl Listed {
     /// The post this donation was created by: the same `created_at`, which
-    /// this app keeps distinct among its posts, amount and currency. Not the
-    /// name, which Streamlabs may tidy: a miss posts the donation twice.
+    /// this app keeps distinct among its posts, amount and currency. Free
+    /// text (name, message) isn't compared: if Streamlabs rewrote it, a miss
+    /// would post the donation twice ([`Listed::rewritten`] reports it).
     pub fn matches(&self, post: &Post) -> bool {
         self.created_at == post.created_at.as_secs()
             && same_amount(&self.amount, &post.amount)
             && self.currency.eq_ignore_ascii_case(post.currency.code())
+    }
+
+    /// The free-text fields that differ from what `post` sent, for a warning.
+    pub fn rewritten(&self, post: &Post) -> Vec<&'static str> {
+        let mut fields = Vec::new();
+        if self.name != post.name {
+            fields.push("name");
+        }
+        if self.message != post.message {
+            fields.push("message");
+        }
+        fields
     }
 }
 
@@ -478,6 +499,7 @@ pub fn parse_donations(body: &str) -> Option<Vec<Listed>> {
             amount: text("amount")?,
             currency: text("currency").unwrap_or_default(),
             name: text("name").unwrap_or_default(),
+            message: text("message").unwrap_or_default(),
         });
     }
     Some(listed)
@@ -749,6 +771,14 @@ mod tests {
         };
         assert!(listed[1].matches(&wanted));
         assert!(!listed[0].matches(&wanted));
+        // The name and message don't decide a match, but differences show.
+        assert_eq!(listed[1].rewritten(&wanted), vec!["name", "message"]);
+        let same = Post {
+            name: "JoeGamer".into(),
+            message: String::new(),
+            ..wanted
+        };
+        assert!(listed[1].matches(&same) && listed[1].rewritten(&same).is_empty());
         assert!(same_amount("50", "50.00") && same_amount("0.5", ".50"));
         assert!(!same_amount("5", "50") && !same_amount("5", "x"));
     }
