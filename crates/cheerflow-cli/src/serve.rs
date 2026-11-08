@@ -1,10 +1,11 @@
 //! `cheerflow serve`: the headless service on the wallet in DATADIR, with
 //! its keys derived from the wallet's seed, its default endpoint signed by
 //! the seed's NIP-06 identity, live rates, and donations going to an
-//! in-memory sink until the Streamlabs adapter exists.
+//! in-memory sink, or to Streamlabs once connected.
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use cheerflow_proto::amount::{Amount, Denomination, Limit, LimitKind};
@@ -19,14 +20,16 @@ use cheerflow_service::pipeline::{self, Outcome, Pipeline};
 use cheerflow_service::pool::PoolSize;
 use cheerflow_service::relay::Relays;
 use cheerflow_service::run::{self, Command, Report};
-use cheerflow_service::sink::{Delivery, MockSink};
-use cheerflow_service::startup;
+use cheerflow_service::sink::{Delivery, MockSink, Sink};
+use cheerflow_service::startup::{self, Service};
+use cheerflow_service::streamlabs::{self, Account, Credentials, Streamlabs};
 use cheerflow_service::wallet::Setup;
 use nostr::key::Keys;
 use nostr::nips::nip19::{Nip19Coordinate, ToBech32};
 use nostr::prelude::SignEvent;
 use nostr::types::{RelayUrl, Timestamp};
 use tokio::io::AsyncBufReadExt;
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 /// The installation's account and its service key's rotation: always the
@@ -67,10 +70,96 @@ pub struct Args {
     /// Accept cheers at once, rather than starting paused
     #[arg(long)]
     accept: bool,
+    /// Post donations to Streamlabs (connect it first with
+    /// `streamlabs-connect`), rather than only keeping them in memory
+    #[arg(long)]
+    streamlabs: bool,
+}
+
+/// `cheerflow streamlabs-connect`.
+#[derive(clap::Args)]
+pub struct ConnectArgs {
+    /// Your Streamlabs app's client id
+    #[arg(long)]
+    client_id: String,
+    /// The port of the app's redirect URI, http://localhost:PORT/streamlabs
+    #[arg(long, default_value_t = 8435)]
+    port: u16,
+}
+
+/// Connects the streamer's own Streamlabs app (`cheerflow-wallet.md`
+/// §3.10.1, option 1): asks for its secret, sends the streamer to approve
+/// it, takes the code from the redirect and saves the token in DATADIR.
+pub async fn connect(datadir: &Path, args: ConnectArgs) -> anyhow::Result<()> {
+    let path = streamlabs::REDIRECT_PATH;
+    let redirect_uri = format!("http://localhost:{}{path}", args.port);
+    println!("Your Streamlabs app's redirect URI must be exactly {redirect_uri}");
+    println!("Paste the app's client secret, then press Enter:");
+    let mut secret = String::new();
+    tokio::io::BufReader::new(tokio::io::stdin())
+        .read_line(&mut secret)
+        .await?;
+    let credentials = Credentials {
+        client_id: args.client_id,
+        client_secret: secret.trim().to_owned(),
+        redirect_uri,
+    };
+    if credentials.client_secret.is_empty() {
+        anyhow::bail!("no client secret");
+    }
+
+    // A browser may take localhost for either loopback address.
+    let mut listeners = Vec::new();
+    for address in [
+        format!("127.0.0.1:{}", args.port),
+        format!("[::1]:{}", args.port),
+    ] {
+        if let Ok(listener) = TcpListener::bind(&address).await {
+            listeners.push(listener);
+        }
+    }
+    if listeners.is_empty() {
+        anyhow::bail!("port {} is in use; pass another with --port", args.port);
+    }
+    let state = Keys::generate().secret_key().to_secret_hex();
+    println!("Open this in your browser and approve the app:");
+    println!("{}", streamlabs::authorize_url(&credentials, &state));
+    // Streamlabs' codes last 5 minutes.
+    let code = tokio::time::timeout(
+        Duration::from_secs(10 * 60),
+        streamlabs::wait_for_code(&listeners, path, &state),
+    )
+    .await
+    .context("no answer from the browser within 10 minutes")??;
+
+    let http = streamlabs::Http::new()?;
+    let token = streamlabs::exchange_code(&http, &credentials, &code).await?;
+    let account = Account { credentials, token };
+    std::fs::create_dir_all(datadir)?;
+    account.save(&datadir.join(streamlabs::ACCOUNT_FILE))?;
+    println!(
+        "Connected{}; saved in {}",
+        if account.token.refresh.is_some() {
+            ""
+        } else {
+            " (no refresh token)"
+        },
+        datadir.join(streamlabs::ACCOUNT_FILE).display()
+    );
+    Ok(())
 }
 
 pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
     let setup = Setup::signet();
+    // Before starting anything.
+    let account = if args.streamlabs {
+        Some(
+            Account::load(datadir)?
+                .context("Streamlabs isn't connected; run `streamlabs-connect` first")?,
+        )
+    } else {
+        None
+    };
     let currency = args
         .currency
         .as_deref()
@@ -143,47 +232,90 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
     let mut pipeline = Pipeline::new(derived.service.clone(), settings, now);
     pipeline.add_endpoint(&event)?;
     let rates = Oracle::new(Http::new()?, Source::native_defaults(), Timing::default());
-    let sink = Arc::new(MockSink::new());
-    let delivery = Delivery {
-        sink: sink.clone(),
-        settings: delivery::Settings {
-            currency,
-            alert_age: ALERT_AGE,
-            salt: derived.salt,
-        },
+    let settings = delivery::Settings {
+        currency,
+        alert_age: ALERT_AGE,
+        salt: derived.salt,
+    };
+    let parts = Parts {
+        service,
+        keys: derived.service,
+        pipeline,
+        pool_size,
+        accept: args.accept,
     };
 
+    if let Some(account) = account {
+        let sink = Streamlabs::new(
+            streamlabs::Http::new()?,
+            account,
+            Some(datadir.join(streamlabs::ACCOUNT_FILE)),
+        );
+        println!("Posting donations to Streamlabs.");
+        let delivery = Delivery { sink, settings };
+        run_until_stopped(parts, rates, delivery, |_| {}).await
+    } else {
+        let sink = Arc::new(MockSink::new());
+        println!("Posting donations to memory only (pass --streamlabs to post them).");
+        let delivery = Delivery {
+            sink: sink.clone(),
+            settings,
+        };
+        let mut posted = 0;
+        let show = move |report: &Report| {
+            if let Report::Delivered(_) = report {
+                for (id, post) in sink.posted().into_iter().skip(posted) {
+                    println!("  posted {id}: {post:?}");
+                    posted += 1;
+                }
+            }
+        };
+        run_until_stopped(parts, rates, delivery, show).await
+    }
+}
+
+/// What the service runs with, besides its rates and sink.
+struct Parts {
+    service: Service,
+    keys: Keys,
+    pipeline: Pipeline,
+    pool_size: PoolSize,
+    accept: bool,
+}
+
+/// Runs the service, taking commands from stdin, until it stops.
+/// `after_report` sees every report once it's printed.
+async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
+    parts: Parts,
+    rates: Oracle<Http>,
+    delivery: Delivery<S>,
+    mut after_report: impl FnMut(&Report),
+) -> anyhow::Result<()> {
     let (commands, command_receiver) = mpsc::channel(8);
     let (report_sender, mut reports) = mpsc::channel(256);
     let mut running = tokio::spawn(run::run(
-        service,
-        derived.service,
-        pipeline,
+        parts.service,
+        parts.keys,
+        parts.pipeline,
         rates,
         delivery,
-        pool_size,
+        parts.pool_size,
         command_receiver,
         report_sender,
     ));
-    if args.accept {
+    if parts.accept {
         commands.send(Command::Accept).await?;
     }
     println!("Type `accept`, `pause` or `quit` (or Ctrl-C).");
 
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut stdin_open = true;
-    let mut posted = 0;
     let result = loop {
         tokio::select! {
             result = &mut running => break result,
             Some(report) = reports.recv() => {
                 print_report(&report);
-                if let Report::Delivered(_) = report {
-                    for (id, post) in sink.posted().into_iter().skip(posted) {
-                        println!("  posted {id}: {post:?}");
-                        posted += 1;
-                    }
-                }
+                after_report(&report);
             }
             _ = tokio::signal::ctrl_c() => commands.send(Command::Shutdown).await?,
             line = lines.next_line(), if stdin_open => match line? {

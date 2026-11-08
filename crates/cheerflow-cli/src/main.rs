@@ -74,6 +74,9 @@ enum Command {
     /// Run the service: answer cheers on the given relays, with keys from
     /// the wallet's seed, until `quit` or Ctrl-C
     Serve(serve::Args),
+    /// Connect your own Streamlabs app, so `serve --streamlabs` can post
+    /// donations
+    StreamlabsConnect(serve::ConnectArgs),
 }
 
 #[derive(Clone, Copy)]
@@ -123,6 +126,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Watch { relay } => watch(&datadir, &relay).await,
         Command::Serve(args) => serve::serve(&datadir, args).await,
+        Command::StreamlabsConnect(args) => serve::connect(&datadir, args).await,
     }
 }
 
