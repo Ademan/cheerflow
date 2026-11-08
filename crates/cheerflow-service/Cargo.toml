@@ -15,9 +15,10 @@ dirs = { workspace = true }
 lightning-invoice = { workspace = true }
 nostr = { workspace = true }
 nostr-sdk = { workspace = true }
+reqwest = { workspace = true }
 rusqlite = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "net", "io-util"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
