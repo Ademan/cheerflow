@@ -299,6 +299,7 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
         parts.pipeline,
         rates,
         delivery,
+        None,
         parts.pool_size,
         command_receiver,
         report_sender,
@@ -381,6 +382,11 @@ fn print_report(report: &Report) {
             }
         }
         Report::Flushed(flushed) => println!("[{now}] replies: {flushed:?}"),
+        Report::Fed(fed) => println!(
+            "[{now}] overlay feed: {} new cheers, {} credits skipped",
+            fed.entries.len(),
+            fed.skipped
+        ),
         Report::Delivered(delivered) => {
             println!("[{now}] donations: {delivered:?}");
             if delivered.reconnect {

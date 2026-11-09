@@ -13,6 +13,9 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::ledger::Credit;
 use crate::outbox::{self, Flushed};
+use crate::overlay::Feeder;
+use crate::overlay::feed::Prepared;
+use crate::overlay::server::Status as OverlayStatus;
 use crate::pipeline::{Outcome, Pipeline, Rates};
 use crate::pool::{self, PoolSize};
 use crate::reconcile;
@@ -46,6 +49,8 @@ pub enum Report {
     Flushed(Flushed),
     /// Donations prepared and posted to the sink.
     Delivered(Delivered),
+    /// Credits that entered the overlay's cheers feed, or were skipped.
+    Fed(Prepared),
     Status {
         accepting: bool,
         published: Published,
@@ -58,7 +63,8 @@ pub enum Report {
 }
 
 /// Runs until [`Command::Shutdown`], or until `commands` closes, then
-/// returns the service. Starts with the pipeline's paused state, publishing
+/// returns the service. With `overlay`, credits also go to the overlay's
+/// cheers feed, and the overlay hears whether cheers are accepted. Starts with the pipeline's paused state, publishing
 /// it at once, so a status left by a crash is replaced.
 ///
 /// Reports go to `reports` if there is room: a slow reader loses reports
@@ -73,6 +79,7 @@ pub async fn run(
     pipeline: Pipeline,
     rates: impl Rates,
     delivery: Delivery<impl Sink>,
+    overlay: Option<Feeder>,
     pool_size: PoolSize,
     mut commands: mpsc::Receiver<Command>,
     reports: mpsc::Sender<Report>,
@@ -85,6 +92,7 @@ pub async fn run(
         pipeline,
         rates,
         delivery,
+        overlay,
         pool_size,
         relays,
         reports,
@@ -142,6 +150,7 @@ struct Runner<R, S> {
     pipeline: Pipeline,
     rates: R,
     delivery: Delivery<S>,
+    overlay: Option<Feeder>,
     pool_size: PoolSize,
     relays: Relays,
     reports: mpsc::Sender<Report>,
@@ -189,6 +198,9 @@ impl<R: Rates, S: Sink> Runner<R, S> {
         let now = Timestamp::now().max(Timestamp::from_secs(self.last_status.as_secs() + 1));
         self.last_status = now;
         let accepting = !self.pipeline.is_paused();
+        if let Some(overlay) = &self.overlay {
+            overlay.status.send_replace(OverlayStatus { accepting });
+        }
         let published = if accepting {
             self.relays.heartbeat(now).await
         } else {
@@ -245,6 +257,44 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             Ok(delivered) if delivered.is_empty() => {}
             Ok(delivered) => self.report(Report::Delivered(delivered)),
             Err(error) => self.fail("delivery", error),
+        }
+        self.feed().await;
+    }
+
+    /// Adds new credits to the overlay's cheers feed, and tells the
+    /// overlay.
+    async fn feed(&mut self) {
+        let Some(overlay) = &self.overlay else {
+            return;
+        };
+        let ledger = &mut self.service.ledger;
+        let fed = async {
+            if !ledger.has_undecided_feed()? {
+                return Ok(Prepared::default());
+            }
+            // A rate only to give amounts in the streamer's currency.
+            let now = Timestamp::now();
+            let quote = match overlay.settings.currency {
+                Some(currency) => self.rates.quotes(&[currency], now).await.remove(&currency),
+                None => None,
+            };
+            ledger.prepare_feed(
+                &overlay.settings,
+                quote.as_ref(),
+                now,
+                reconcile::EXPIRY_GRACE,
+            )
+        }
+        .await;
+        match fed {
+            Ok(prepared) if prepared == Prepared::default() => {}
+            Ok(prepared) => {
+                if let Some(&last) = prepared.entries.last() {
+                    overlay.feed.send_replace(last);
+                }
+                self.report(Report::Fed(prepared));
+            }
+            Err(error) => self.fail("overlay feed", error),
         }
     }
 

@@ -1,0 +1,23 @@
+html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
+#stage {
+  position: fixed; inset: 0; display: flex; flex-direction: column;
+  align-items: center; justify-content: flex-end; padding: 6vh 4vw; box-sizing: border-box;
+  font-family: system-ui, sans-serif;
+}
+#stage.top { justify-content: flex-start; }
+#stage.middle { justify-content: center; }
+#alert {
+  display: flex; flex-direction: column; align-items: center; gap: 0.4em;
+  max-width: 80vw; text-align: center; color: var(--text, #fff);
+  text-shadow: 0 0.06em 0.2em rgba(0, 0, 0, 0.8);
+  opacity: 0; transform: translateY(1em); transition: opacity 0.4s, transform 0.4s;
+}
+#alert.visible { opacity: 1; transform: none; }
+#alert[hidden] { display: none; }
+#image { max-height: 40vh; max-width: 60vw; }
+#headline { font-weight: 800; font-size: var(--size, 48px); }
+#headline .accent { color: var(--accent, #f7931a); }
+#message {
+  font-size: calc(var(--size, 48px) * 0.6); overflow-wrap: anywhere;
+  max-height: 30vh; overflow: hidden;
+}

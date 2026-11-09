@@ -1,0 +1,111 @@
+// The shell page (browser-source.md §2.1, §8.3): what an OBS URL, or a
+// settings URL, actually loads. It holds the connection to Cheerflow and
+// runs the widget in a sandboxed iframe, relaying messages both ways. The
+// widget never sees the URL's token or the connection.
+"use strict";
+(() => {
+  const config = JSON.parse(document.getElementById("cf-config").textContent);
+  // Messages a widget may send, by mode.
+  const allowed = {
+    overlay: ["alert_started", "alert_done", "alert_skipped", "subscribe", "visibility"],
+    settings: ["save", "test_alert", "subscribe"],
+    preview: ["alert_started", "alert_done", "alert_skipped", "subscribe"],
+  }[config.mode];
+
+  const frame = document.createElement("iframe");
+  frame.setAttribute("sandbox", "allow-scripts");
+  frame.setAttribute("allow", "autoplay");
+  frame.setAttribute("title", "widget");
+  frame.src = config.widget_src;
+  document.body.appendChild(frame);
+
+  // Until the widget says it is ready, its messages wait here.
+  let ready = false;
+  const waiting = [];
+  const toWidget = (message) => {
+    if (ready) frame.contentWindow.postMessage(message, "*");
+    else waiting.push(message);
+  };
+
+  let socket = null;
+  let backoff = 500;
+  const connect = () => {
+    const url = new URL("ws" + (config.mode === "preview" ? "?preview=1" : ""), location.href);
+    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    socket = new WebSocket(url);
+    socket.onopen = () => { backoff = 500; };
+    socket.onmessage = (event) => {
+      let message;
+      try { message = JSON.parse(event.data); } catch { return; }
+      if (message.type === "hello") applyCss(message.custom_css || "");
+      toWidget(message);
+    };
+    socket.onclose = () => {
+      toWidget({ type: "disconnected" });
+      setTimeout(connect, backoff);
+      backoff = Math.min(backoff * 2, 10000);
+    };
+  };
+
+  const send = (message) => {
+    if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+  };
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== frame.contentWindow) return;
+    const message = event.data;
+    if (!message || typeof message !== "object" || typeof message.type !== "string") return;
+    if (message.type === "ready") {
+      ready = true;
+      for (const m of waiting.splice(0)) frame.contentWindow.postMessage(m, "*");
+      return;
+    }
+    if (message.type === "upload" && config.mode === "settings") {
+      upload(message);
+      return;
+    }
+    if (allowed.includes(message.type)) send(message);
+  });
+
+  // Uploads go over HTTP, with the settings URL's token; the widget hands
+  // over the file itself.
+  const upload = async (message) => {
+    const reply = { type: "uploaded", request: message.request };
+    try {
+      if (!(message.file instanceof Blob)) throw new Error("not a file");
+      const response = await fetch(new URL("assets", location.href), {
+        method: "POST",
+        headers: { "Content-Type": message.file.type || "application/octet-stream" },
+        body: message.file,
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.error || response.statusText);
+      reply.asset = body.asset;
+    } catch (error) {
+      reply.error = String(error.message || error);
+    }
+    toWidget(reply);
+  };
+
+  // The browser source's custom CSS reaches only this page, so the
+  // instance's own custom CSS is passed to the widget to inject.
+  const applyCss = (css) => toWidget({ type: "custom_css", css });
+
+  // OBS's events, where there are any, for the widget and the server.
+  const obs = window.obsstudio;
+  if (obs) {
+    const forward = (name, detail) => {
+      toWidget({ type: "obs", event: name, detail });
+      if (name === "obsSourceVisibleChanged") send({ type: "visibility", visible: !!detail.visible });
+      if (name === "obsStreamingStarted" || name === "obsStreamingStopped") {
+        send({ type: "obs", event: name });
+      }
+    };
+    for (const name of ["obsSourceVisibleChanged", "obsSourceActiveChanged", "obsSceneChanged",
+      "obsStreamingStarted", "obsStreamingStopped", "obsRecordingStarted", "obsRecordingStopped"]) {
+      window.addEventListener(name, (event) => forward(name, event.detail || {}));
+    }
+  }
+
+  connect();
+})();

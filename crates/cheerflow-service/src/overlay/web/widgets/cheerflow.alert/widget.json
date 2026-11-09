@@ -1,0 +1,27 @@
+{
+  "id": "cheerflow.alert",
+  "name": "Alert box",
+  "version": "0.1.0",
+  "protocol": 1,
+  "overlay": "overlay.html",
+  "settings_page": "settings.html",
+  "feeds": ["alerts", "status"],
+  "size": [1920, 1080],
+  "alert_timeout": 60,
+  "remote_origins": [],
+  "defaults": {
+    "template": "{name} cheered {amount}!",
+    "anonymous": "Someone",
+    "amount": "local",
+    "duration": 8,
+    "show_message": true,
+    "follow_suggestion": true,
+    "image": null,
+    "sound": null,
+    "volume": 0.8,
+    "font_size": 48,
+    "text_color": "#ffffff",
+    "accent_color": "#f7931a",
+    "position": "bottom"
+  }
+}

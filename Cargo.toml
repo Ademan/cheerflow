@@ -49,6 +49,9 @@ tokio = "1.35"
 # libsqlite3-sys can be linked, so keep them in step.
 rusqlite = "0.31"
 
+# The overlay's local HTTP and WebSocket server (browser-source.md).
+axum = { version = "0.8.9", default-features = false, features = ["tokio", "http1", "ws", "json"] }
+
 # HTTP, for exchange rates. The version and TLS setup Bark already brings in
 # (through esplora-client), so native builds add no crates.
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls"] }

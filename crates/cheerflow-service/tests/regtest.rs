@@ -1034,12 +1034,21 @@ async fn the_service_runs() {
             salt: [5; 32],
         },
     };
+    let (feeder, mut feed, _) = cheerflow_service::overlay::Feeder::new(
+        Settings {
+            currency: Some(cheerflow_proto::currency::Currency::from_code("USD").unwrap()),
+            alert_age: ALERT_AGE,
+            salt: [5; 32],
+        },
+        0,
+    );
     let running = tokio::spawn(run::run(
         service,
         service_keys.clone(),
         pipeline,
         UsdRates,
         delivery,
+        Some(feeder),
         size,
         command_receiver,
         report_sender,
@@ -1130,6 +1139,29 @@ async fn the_service_runs() {
         receipt.total,
         receipt::latest(&acks).unwrap().acknowledgement.total()
     );
+
+    // The cheer enters the overlay's feed, with its message, offered as an
+    // alert.
+    tokio::time::timeout(Duration::from_secs(25), feed.changed())
+        .await
+        .expect("no feed entry in time")
+        .unwrap();
+    let store = cheerflow_service::overlay::store::Store::open(&ledger_path).unwrap();
+    let page = store.feed(None, None, 10).unwrap();
+    let cheer = &page.cheers[0];
+    assert_eq!(
+        (&cheer["kind"], &cheer["message"]),
+        (
+            &serde_json::json!("cheer"),
+            &serde_json::json!("line one\nline two")
+        )
+    );
+    let fed: u64 = page
+        .cheers
+        .iter()
+        .map(|c| c["sats"].as_u64().unwrap())
+        .sum();
+    assert!(fed > 0 && fed <= 21_000);
 
     // The cheer reaches the sink, the alert first, with the message, under a
     // salted payer key. The amount is checked against the credits below.
