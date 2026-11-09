@@ -22,16 +22,18 @@ const render = () => {
   const from = start();
   let total = 0;
   let currency = null;
+  // Without a currency set (or before any rate), count sats.
+  const unit = s.unit === "sats" || ![...cheers.values()].some((c) => c.local) ? "sats" : "local";
   for (const cheer of cheers.values()) {
     if (cheer.at < from) continue;
     if (cheer.kind === "below_min" && !s.include_below_min) continue;
-    if (s.unit === "sats") total += Number(cheer.sats) || 0;
+    if (unit === "sats") total += Number(cheer.sats) || 0;
     // Without an amount in my currency (no rate then), it can't be added up.
     else if (cheer.local) { total += Number(cheer.local.value) || 0; currency = cheer.local.currency; }
   }
   const target = Math.max(0, Number(s.target) || 0);
   const format = (n) => {
-    if (s.unit === "sats" || !currency) return `${Math.round(n).toLocaleString()}${s.unit === "sats" ? " sats" : ""}`;
+    if (unit === "sats" || !currency) return `${Math.round(n).toLocaleString()} sats`;
     try {
       return new Intl.NumberFormat(undefined, { style: "currency", currency }).format(n);
     } catch {

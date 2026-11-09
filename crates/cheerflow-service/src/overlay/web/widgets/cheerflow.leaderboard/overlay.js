@@ -29,11 +29,13 @@ const render = () => {
   const from = start();
   const donors = new Map();
   let currency = null;
+  // Without a currency set (or before any rate), rank by sats.
+  const by = s.rank_by === "sats" || ![...cheers.values()].some((c) => c.local) ? "sats" : "local";
   for (const cheer of cheers.values()) {
     if (cheer.at < from) continue;
     if (cheer.kind === "below_min" && !s.include_below_min) continue;
     // Without an amount in my currency (no rate then), it can't be added up.
-    const amount = value(cheer, s.rank_by);
+    const amount = value(cheer, by);
     if (amount === null) continue;
     if (cheer.local) currency = cheer.local.currency;
     const donor = donors.get(cheer.donor) || { total: 0, name: null, at: 0 };
@@ -46,7 +48,7 @@ const render = () => {
   const top = [...donors.values()].sort((a, b) => b.total - a.total)
     .slice(0, Math.max(1, Number(s.count) || 5));
   const format = (total) => {
-    if (s.rank_by === "sats" || !currency) return `${Math.round(total).toLocaleString()} sats`;
+    if (by === "sats" || !currency) return `${Math.round(total).toLocaleString()} sats`;
     try {
       return new Intl.NumberFormat(undefined, { style: "currency", currency }).format(total);
     } catch {

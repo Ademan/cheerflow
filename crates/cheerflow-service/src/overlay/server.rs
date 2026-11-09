@@ -53,9 +53,12 @@ const PING_INTERVAL: Duration = Duration::from_secs(20);
 
 const SHELL_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
                          frame-src 'self'; img-src 'self'";
-const WIDGET_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-                          img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; \
-                          connect-src 'self'; frame-src 'self'";
+/// The CSP of widget files. `SELF` stands for `'self'` and our own host
+/// named explicitly: widgets run with an opaque origin, and whether `'self'`
+/// alone matches there isn't tested in OBS yet (browser-source.md §11, Q22).
+const WIDGET_CSP: &str = "default-src 'none'; script-src SELF; style-src SELF 'unsafe-inline'; \
+                          img-src SELF data: blob:; media-src SELF blob:; font-src SELF; \
+                          connect-src SELF; frame-src SELF";
 
 /// What the overlay server is started with.
 #[derive(Debug, Clone)]
@@ -405,9 +408,9 @@ async fn add_slash(request: Request) -> Response {
     Redirect::permanent(&format!("{}/", request.uri().path())).into_response()
 }
 
-async fn library(Path(file): Path<String>) -> Response {
+async fn library(State(shared): State<Arc<Shared>>, Path(file): Path<String>) -> Response {
     match widgets::library(&file) {
-        Some(file) => static_file(file.path, file.bytes.to_vec()),
+        Some(file) => static_file(&shared, file.path, file.bytes.to_vec(), &[]),
         None => not_found(),
     }
 }
@@ -417,30 +420,34 @@ async fn widget_file(
     Path((widget, path)): Path<(String, String)>,
 ) -> Response {
     match shared.widgets.file(&widget, &path) {
-        Some(served) => {
-            let mut response = static_file(&served.path, served.bytes.into_owned());
-            if !served.remote_origins.is_empty() {
-                // Only for media and fonts: never scripts or connections.
-                let origins = served.remote_origins.join(" ");
-                let csp = WIDGET_CSP
-                    .replace("img-src 'self'", &format!("img-src 'self' {origins}"))
-                    .replace("media-src 'self'", &format!("media-src 'self' {origins}"))
-                    .replace("font-src 'self'", &format!("font-src 'self' {origins}"));
-                if let Ok(csp) = HeaderValue::from_str(&csp) {
-                    response
-                        .headers_mut()
-                        .insert(header::CONTENT_SECURITY_POLICY, csp);
-                }
-            }
-            response
-        }
+        Some(served) => static_file(
+            &shared,
+            &served.path,
+            served.bytes.into_owned(),
+            &served.remote_origins,
+        ),
         None => not_found(),
     }
 }
 
 /// A file holding no data: readable from the widget's sandbox (an opaque
-/// origin), and confined by the widget CSP.
-fn static_file(path: &str, bytes: Vec<u8>) -> Response {
+/// origin), and confined by the widget CSP, which adds `remote_origins` for
+/// images, media and fonts only, never scripts or connections.
+fn static_file(shared: &Shared, path: &str, bytes: Vec<u8>, remote_origins: &[String]) -> Response {
+    let ours = format!(
+        "'self' http://{} http://{}",
+        shared.hosts[0], shared.hosts[1]
+    );
+    let remote = remote_origins.join(" ");
+    let mut csp = WIDGET_CSP.replace("SELF", &ours);
+    if !remote.is_empty() {
+        for directive in ["img-src", "media-src", "font-src"] {
+            csp = csp.replace(
+                &format!("{directive} {ours}"),
+                &format!("{directive} {ours} {remote}"),
+            );
+        }
+    }
     let mut response = Response::new(Body::from(bytes));
     let headers = response.headers_mut();
     headers.insert(
@@ -451,10 +458,9 @@ fn static_file(path: &str, bytes: Vec<u8>) -> Response {
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),
     );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(WIDGET_CSP),
-    );
+    if let Ok(csp) = HeaderValue::from_str(&csp) {
+        headers.insert(header::CONTENT_SECURITY_POLICY, csp);
+    }
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     response
 }
@@ -1532,9 +1538,17 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("content-security-policy: "))
             .unwrap();
-        assert!(csp.contains("img-src 'self' https://media.example.com"));
-        assert!(csp.contains("script-src 'self';"));
-        assert!(csp.contains("connect-src 'self';"));
+        let ours = format!(
+            "'self' http://{} http://localhost:{}",
+            f.host(),
+            f.overlay.addr.port()
+        );
+        assert!(
+            csp.contains(&format!("img-src {ours} https://media.example.com")),
+            "{csp}"
+        );
+        assert!(csp.contains(&format!("script-src {ours};")), "{csp}");
+        assert!(csp.contains(&format!("connect-src {ours};")), "{csp}");
     }
 
     #[tokio::test]
