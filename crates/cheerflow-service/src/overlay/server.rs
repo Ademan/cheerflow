@@ -35,7 +35,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::instances::{Instance, Instances, SaveError, random, same_secret};
 use super::store::{Ending, Store};
-use super::widgets::{self, Manifest};
+use super::widgets::{self, Manifest, Registry};
 
 /// The feed protocol's version (`browser-source.md` §5.2).
 pub const PROTOCOL: u32 = 1;
@@ -94,6 +94,7 @@ pub struct Overlay {
 struct Shared {
     config: Config,
     instances: Instances,
+    widgets: Registry,
     store: Mutex<Store>,
     hubs: Mutex<HashMap<String, mpsc::Sender<ToHub>>>,
     /// Settings tokens: instance and when the token stops working.
@@ -128,6 +129,7 @@ impl Overlay {
         store.recover(Timestamp::now())?;
         let shared = Arc::new(Shared {
             instances: Instances::new(&config.datadir),
+            widgets: Registry::new(&config.datadir),
             store: Mutex::new(store),
             hubs: Mutex::new(HashMap::new()),
             settings_tokens: Mutex::new(HashMap::new()),
@@ -249,7 +251,11 @@ impl Overlay {
                 .lock()
                 .unwrap()
                 .queued(&instance.id, Timestamp::now())?;
-            let alerts = widgets::manifest(&instance.widget)?.is_some_and(|m| m.has_feed("alerts"));
+            let alerts = self
+                .shared
+                .widgets
+                .manifest(&instance.widget)?
+                .is_some_and(|m| m.has_feed("alerts"));
             summaries.push(Summary {
                 url: self.overlay_url(&instance),
                 instance,
@@ -401,21 +407,40 @@ async fn add_slash(request: Request) -> Response {
 
 async fn library(Path(file): Path<String>) -> Response {
     match widgets::library(&file) {
-        Some(file) => static_file(file.path, file.bytes),
+        Some(file) => static_file(file.path, file.bytes.to_vec()),
         None => not_found(),
     }
 }
 
-async fn widget_file(Path((widget, path)): Path<(String, String)>) -> Response {
-    match widgets::file(&widget, &path) {
-        Some(file) => static_file(file.path, file.bytes),
+async fn widget_file(
+    State(shared): State<Arc<Shared>>,
+    Path((widget, path)): Path<(String, String)>,
+) -> Response {
+    match shared.widgets.file(&widget, &path) {
+        Some(served) => {
+            let mut response = static_file(&served.path, served.bytes.into_owned());
+            if !served.remote_origins.is_empty() {
+                // Only for media and fonts: never scripts or connections.
+                let origins = served.remote_origins.join(" ");
+                let csp = WIDGET_CSP
+                    .replace("img-src 'self'", &format!("img-src 'self' {origins}"))
+                    .replace("media-src 'self'", &format!("media-src 'self' {origins}"))
+                    .replace("font-src 'self'", &format!("font-src 'self' {origins}"));
+                if let Ok(csp) = HeaderValue::from_str(&csp) {
+                    response
+                        .headers_mut()
+                        .insert(header::CONTENT_SECURITY_POLICY, csp);
+                }
+            }
+            response
+        }
         None => not_found(),
     }
 }
 
 /// A file holding no data: readable from the widget's sandbox (an opaque
 /// origin), and confined by the widget CSP.
-fn static_file(path: &str, bytes: &'static [u8]) -> Response {
+fn static_file(path: &str, bytes: Vec<u8>) -> Response {
     let mut response = Response::new(Body::from(bytes));
     let headers = response.headers_mut();
     headers.insert(
@@ -457,7 +482,7 @@ async fn overlay_shell(
     Path((id, token)): Path<(String, String)>,
 ) -> Response {
     match shared.by_token(&id, &token) {
-        Some(instance) => shell(&instance, Mode::Overlay),
+        Some(instance) => shell(&shared, &instance, Mode::Overlay),
         None => not_found(),
     }
 }
@@ -467,7 +492,7 @@ async fn settings_shell(
     Path((id, token)): Path<(String, String)>,
 ) -> Response {
     match shared.by_settings_token(&id, &token) {
-        Some(instance) => shell(&instance, Mode::Settings),
+        Some(instance) => shell(&shared, &instance, Mode::Settings),
         None => not_found(),
     }
 }
@@ -477,14 +502,14 @@ async fn preview_shell(
     Path((id, token)): Path<(String, String)>,
 ) -> Response {
     match shared.by_settings_token(&id, &token) {
-        Some(instance) => shell(&instance, Mode::Preview),
+        Some(instance) => shell(&shared, &instance, Mode::Preview),
         None => not_found(),
     }
 }
 
 /// The shell page around a widget page.
-fn shell(instance: &Instance, mode: Mode) -> Response {
-    let Ok(Some(manifest)) = widgets::manifest(&instance.widget) else {
+fn shell(shared: &Shared, instance: &Instance, mode: Mode) -> Response {
+    let Ok(Some(manifest)) = shared.widgets.manifest(&instance.widget) else {
         return (
             StatusCode::NOT_FOUND,
             "this instance's widget isn't installed",
@@ -594,7 +619,10 @@ async fn page(
     preview_url: Option<String>,
     mut socket: WebSocket,
 ) -> anyhow::Result<()> {
-    let manifest = widgets::manifest(&instance.widget)?.context("no such widget")?;
+    let manifest = shared
+        .widgets
+        .manifest(&instance.widget)?
+        .context("no such widget")?;
     let mut status = shared.status.clone();
     let mut feed = shared.feed.clone();
     let hello = json!({
@@ -992,7 +1020,7 @@ async fn run_hub(shared: Arc<Shared>, id: String, mut receiver: mpsc::Receiver<T
         // What the instance is now.
         match shared.instances.get(&id) {
             Ok(Some(instance)) => {
-                if let Ok(Some(manifest)) = widgets::manifest(&instance.widget) {
+                if let Ok(Some(manifest)) = shared.widgets.manifest(&instance.widget) {
                     alerts = manifest.has_feed("alerts");
                     timeout = Duration::from_secs(manifest.alert_timeout);
                 }
@@ -1482,6 +1510,31 @@ mod tests {
         )
         .await;
         assert!(!head.starts_with("http/1.1 200"));
+    }
+
+    #[tokio::test]
+    async fn an_installed_widget_may_load_media_only_from_its_origins() {
+        let f = fixture("installed").await;
+        let source = f.dir.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("widget.json"),
+            r#"{"id": "example.mine", "name": "Mine", "version": "1", "overlay": "o.html",
+                "feeds": ["alerts"], "remote_origins": ["https://media.example.com"]}"#,
+        )
+        .unwrap();
+        std::fs::write(source.join("o.html"), "<p>mine</p>").unwrap();
+        Registry::new(&f.dir).install(&source).unwrap();
+        let (head, body) = get(f.overlay.addr, &f.host(), "/w/example.mine/o.html").await;
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert_eq!(body, "<p>mine</p>");
+        let csp = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-security-policy: "))
+            .unwrap();
+        assert!(csp.contains("img-src 'self' https://media.example.com"));
+        assert!(csp.contains("script-src 'self';"));
+        assert!(csp.contains("connect-src 'self';"));
     }
 
     #[tokio::test]

@@ -7,7 +7,7 @@ use anyhow::Context;
 use cheerflow_service::overlay::instances::{Instance, Instances};
 use cheerflow_service::overlay::server::{DEFAULT_PORT, Overlay};
 use cheerflow_service::overlay::store::Store;
-use cheerflow_service::overlay::widgets;
+use cheerflow_service::overlay::widgets::{Manifest, Registry};
 use cheerflow_service::startup::LEDGER_FILE;
 
 #[derive(clap::Subcommand)]
@@ -42,21 +42,79 @@ pub enum Command {
         instance: String,
         file: std::path::PathBuf,
     },
+    /// Install a widget type from a folder holding its widget.json
+    Install {
+        folder: std::path::PathBuf,
+        /// Don't ask before installing
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Uninstall a widget type you installed
+    Uninstall {
+        widget: String,
+        /// Even if instances use it (they stop working)
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 pub fn run(datadir: &Path, command: Command) -> anyhow::Result<()> {
     let instances = Instances::new(datadir);
+    let registry = Registry::new(datadir);
     match command {
         Command::Widgets => {
-            for widget in widgets::BUILTINS {
-                let manifest = widgets::manifest(widget.id)?.context("a built-in")?;
+            for manifest in registry.list()? {
                 println!(
-                    "{}  {} ({})",
+                    "{}  {} {} ({})",
                     manifest.id,
                     manifest.name,
+                    manifest.version,
                     manifest.feeds.join(", ")
                 );
             }
+        }
+        Command::Install { folder, yes } => {
+            let path = folder.join("widget.json");
+            let manifest = Manifest::parse(
+                &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
+            )?;
+            println!("{} {} ({})", manifest.name, manifest.version, manifest.id);
+            println!("  Gets: {}", manifest.feeds.join(", "));
+            if manifest.remote_origins.is_empty() {
+                println!("  Loads nothing from the internet.");
+            } else {
+                println!(
+                    "  Loads images, sounds and fonts from: {}\n  (those sites can learn \
+                     what the widget puts in their URLs, e.g. names and messages)",
+                    manifest.remote_origins.join(", ")
+                );
+            }
+            if !yes {
+                println!("Install it? [y/N]");
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !answer.trim().eq_ignore_ascii_case("y") {
+                    println!("Not installed.");
+                    return Ok(());
+                }
+            }
+            let manifest = registry.install(&folder)?;
+            println!(
+                "Installed {}; add an instance with `overlay add {}`.",
+                manifest.name, manifest.id
+            );
+        }
+        Command::Uninstall { widget, force } => {
+            let users = instances
+                .list()?
+                .into_iter()
+                .filter(|instance| instance.widget == widget)
+                .count();
+            if users > 0 && !force {
+                anyhow::bail!("{users} instances use {widget}; remove them first, or pass --force");
+            }
+            registry.uninstall(&widget)?;
+            println!("Uninstalled {widget}.");
         }
         Command::List { port } => {
             let list = instances.list()?;
@@ -68,7 +126,8 @@ pub fn run(datadir: &Path, command: Command) -> anyhow::Result<()> {
             }
         }
         Command::Add { widget, name, port } => {
-            let manifest = widgets::manifest(&widget)?
+            let manifest = registry
+                .manifest(&widget)?
                 .with_context(|| format!("no widget {widget}; see `overlay widgets`"))?;
             let name = name.unwrap_or_else(|| manifest.name.clone());
             let instance = instances.create(&manifest.id, &name, manifest.defaults.clone())?;
