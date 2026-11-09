@@ -14,6 +14,7 @@ use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use nostr_sdk::prelude::*;
 
+mod overlay;
 mod serve;
 
 const DEFAULT_RELAY: &str = "wss://nos.lol";
@@ -77,6 +78,9 @@ enum Command {
     /// Connect your own Streamlabs app, so `serve --streamlabs` can post
     /// donations
     StreamlabsConnect(serve::ConnectArgs),
+    /// Manage the overlay's widgets for OBS browser sources
+    #[command(subcommand)]
+    Overlay(overlay::Command),
 }
 
 #[derive(Clone, Copy)]
@@ -127,6 +131,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Watch { relay } => watch(&datadir, &relay).await,
         Command::Serve(args) => serve::serve(&datadir, args).await,
         Command::StreamlabsConnect(args) => serve::connect(&datadir, args).await,
+        Command::Overlay(command) => overlay::run(&datadir, command),
     }
 }
 

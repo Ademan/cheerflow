@@ -1,7 +1,8 @@
 //! `cheerflow serve`: the headless service on the wallet in DATADIR, with
 //! its keys derived from the wallet's seed, its default endpoint signed by
-//! the seed's NIP-06 identity, live rates, and donations going to an
-//! in-memory sink, or to Streamlabs once connected.
+//! the seed's NIP-06 identity, live rates, cheers shown by the overlay
+//! (OBS browser sources), and donations going to an in-memory sink, or to
+//! Streamlabs once connected.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -16,6 +17,9 @@ use cheerflow_rates::{Http, Oracle, Source, Timing};
 use cheerflow_service::credit::VTXO_LIMITS;
 use cheerflow_service::delivery::{self, ALERT_AGE};
 use cheerflow_service::keys;
+use cheerflow_service::overlay::Feeder;
+use cheerflow_service::overlay::server::{self as overlay_server, DEFAULT_PORT, Event, Overlay};
+use cheerflow_service::overlay::store::Store;
 use cheerflow_service::pipeline::{self, Outcome, Pipeline};
 use cheerflow_service::pool::PoolSize;
 use cheerflow_service::relay::Relays;
@@ -40,9 +44,12 @@ const ROTATION: u32 = 0;
 /// How long a published endpoint is valid (§3.16).
 const ENDPOINT_LIFETIME: u64 = 30 * 24 * 60 * 60;
 
-/// Bark's message and name limits on Streamlabs (§3.1, item 3).
-const MAX_LEN_MESSAGE: u32 = 255;
-const MAX_LEN_NAME: u32 = 25;
+/// The message and name limits (`browser-source.md` §6.5): Streamlabs' own
+/// while it is connected, longer otherwise (proposed values).
+const STREAMLABS_MAX_LEN_MESSAGE: u32 = 255;
+const STREAMLABS_MAX_LEN_NAME: u32 = 25;
+const MAX_LEN_MESSAGE: u32 = 500;
+const MAX_LEN_NAME: u32 = 50;
 
 /// The most addresses the pool keeps free (§3.16), within half the gap
 /// limit, and how many it derives at a time.
@@ -54,8 +61,9 @@ pub struct Args {
     /// A relay to listen and publish on (repeat for more)
     #[arg(long = "relay", required = true)]
     relays: Vec<RelayUrl>,
-    /// The streamer's Streamlabs currency, also the endpoint's display
-    /// currency (e.g. USD)
+    /// The streamer's currency (e.g. USD): the endpoint's display currency,
+    /// the overlay's, and Streamlabs' when a cheer's own currency isn't one
+    /// Streamlabs takes
     #[arg(long)]
     currency: Option<String>,
     /// The smallest cheer, in --currency (or BTC without one)
@@ -74,6 +82,12 @@ pub struct Args {
     /// `streamlabs-connect`), rather than only keeping them in memory
     #[arg(long)]
     streamlabs: bool,
+    /// Don't serve the overlay (OBS browser sources)
+    #[arg(long)]
+    no_overlay: bool,
+    /// The overlay's port; OBS URLs name it
+    #[arg(long, default_value_t = DEFAULT_PORT)]
+    overlay_port: u16,
 }
 
 /// `cheerflow streamlabs-connect`.
@@ -213,8 +227,16 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
         min_vtxo: Some(VTXO_LIMITS.min),
         max_vtxos: VTXO_LIMITS.max,
         currency: currency.map(Denomination::Fiat),
-        max_len_message: Some(MAX_LEN_MESSAGE),
-        max_len_name: Some(MAX_LEN_NAME),
+        max_len_message: Some(if args.streamlabs {
+            STREAMLABS_MAX_LEN_MESSAGE
+        } else {
+            MAX_LEN_MESSAGE
+        }),
+        max_len_name: Some(if args.streamlabs {
+            STREAMLABS_MAX_LEN_NAME
+        } else {
+            MAX_LEN_NAME
+        }),
         pow: None,
         expiration: Some(Timestamp::from_secs(now.as_secs() + ENDPOINT_LIFETIME)),
         description: String::new(),
@@ -237,12 +259,32 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
         alert_age: ALERT_AGE,
         salt: derived.salt,
     };
+    let overlay = if args.no_overlay {
+        None
+    } else {
+        let ledger = datadir.join(cheerflow_service::startup::LEDGER_FILE);
+        let last = Store::open(&ledger)?.last_seq()?;
+        let (feeder, feed, status) = Feeder::new(settings.clone(), last);
+        let (events, event_receiver) = mpsc::channel(32);
+        let config = overlay_server::Config {
+            datadir: datadir.to_owned(),
+            ledger,
+            port: args.overlay_port,
+            alert_age: ALERT_AGE,
+        };
+        let overlay = Overlay::start(config, feed, status, events).await?;
+        println!("Overlay on http://{}", overlay.addr);
+        crate::overlay::command(&overlay, datadir, "overlay").await;
+        Some((feeder, overlay, event_receiver))
+    };
     let parts = Parts {
         service,
         keys: derived.service,
         pipeline,
         pool_size,
         accept: args.accept,
+        datadir: datadir.to_owned(),
+        overlay,
     };
 
     if let Some(account) = account {
@@ -281,6 +323,8 @@ struct Parts {
     pipeline: Pipeline,
     pool_size: PoolSize,
     accept: bool,
+    datadir: std::path::PathBuf,
+    overlay: Option<(Feeder, Overlay, mpsc::Receiver<Event>)>,
 }
 
 /// Runs the service, taking commands from stdin, until it stops.
@@ -293,13 +337,17 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
 ) -> anyhow::Result<()> {
     let (commands, command_receiver) = mpsc::channel(8);
     let (report_sender, mut reports) = mpsc::channel(256);
+    let (feeder, overlay, mut events) = match parts.overlay {
+        Some((feeder, overlay, events)) => (Some(feeder), Some(overlay), Some(events)),
+        None => (None, None, None),
+    };
     let mut running = tokio::spawn(run::run(
         parts.service,
         parts.keys,
         parts.pipeline,
         rates,
         delivery,
-        None,
+        feeder,
         parts.pool_size,
         command_receiver,
         report_sender,
@@ -308,6 +356,10 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
         commands.send(Command::Accept).await?;
     }
     println!("Type `accept`, `pause` or `quit` (or Ctrl-C).");
+    if overlay.is_some() {
+        println!("Overlay: {}", crate::overlay::HELP);
+    }
+    let mut accepting = parts.accept;
 
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut stdin_open = true;
@@ -319,13 +371,40 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
                 after_report(&report);
             }
             _ = tokio::signal::ctrl_c() => commands.send(Command::Shutdown).await?,
+            Some(event) = async { events.as_mut()?.recv().await }, if events.is_some() => {
+                match event {
+                    Event::Streaming { started: true, .. } if !accepting => println!(
+                        "OBS started streaming, but cheers are paused: type `accept` to take them."
+                    ),
+                    Event::Streaming { started, .. } => {
+                        println!("OBS {} streaming.", if started { "started" } else { "stopped" })
+                    }
+                    Event::Failed(error) => println!("overlay: {error}"),
+                }
+            }
             line = lines.next_line(), if stdin_open => match line? {
                 Some(line) => match line.trim() {
-                    "accept" => commands.send(Command::Accept).await?,
-                    "pause" => commands.send(Command::Pause).await?,
+                    "accept" => {
+                        accepting = true;
+                        commands.send(Command::Accept).await?
+                    }
+                    "pause" => {
+                        accepting = false;
+                        commands.send(Command::Pause).await?
+                    }
                     "quit" => commands.send(Command::Shutdown).await?,
                     "" => {}
-                    other => println!("Unknown command {other:?}: accept, pause or quit"),
+                    other => {
+                        let handled = match &overlay {
+                            Some(overlay) => crate::overlay::command(overlay, &parts.datadir, other).await,
+                            None => None,
+                        };
+                        match handled {
+                            Some(Ok(())) => {}
+                            Some(Err(error)) => println!("{error:#}"),
+                            None => println!("Unknown command {other:?}: accept, pause or quit"),
+                        }
+                    }
                 },
                 // Without a terminal, run until Ctrl-C.
                 None => stdin_open = false,

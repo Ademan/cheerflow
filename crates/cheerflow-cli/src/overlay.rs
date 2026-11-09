@@ -1,0 +1,220 @@
+//! `cheerflow overlay …`: the overlay's widget instances
+//! (`browser-source.md` §3.2), and the commands `serve` takes for them.
+
+use std::path::Path;
+
+use anyhow::Context;
+use cheerflow_service::overlay::instances::{Instance, Instances};
+use cheerflow_service::overlay::server::{DEFAULT_PORT, Overlay};
+use cheerflow_service::overlay::store::Store;
+use cheerflow_service::overlay::widgets;
+use cheerflow_service::startup::LEDGER_FILE;
+
+#[derive(clap::Subcommand)]
+pub enum Command {
+    /// List the widget types there are
+    Widgets,
+    /// List the instances, with their OBS URLs
+    List {
+        /// The overlay's port, for the URLs
+        #[arg(long, default_value_t = DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Add an instance of a widget type (e.g. cheerflow.alert)
+    Add {
+        widget: String,
+        /// A name to tell it apart [default: the widget's name]
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value_t = DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Remove an instance; its OBS URL stops working
+    Remove { instance: String },
+    /// Give an instance a new OBS URL; the old one stops working
+    Rotate {
+        instance: String,
+        #[arg(long, default_value_t = DEFAULT_PORT)]
+        port: u16,
+    },
+    /// Set an instance's custom CSS from a file (empty file: none)
+    Css {
+        instance: String,
+        file: std::path::PathBuf,
+    },
+}
+
+pub fn run(datadir: &Path, command: Command) -> anyhow::Result<()> {
+    let instances = Instances::new(datadir);
+    match command {
+        Command::Widgets => {
+            for widget in widgets::BUILTINS {
+                let manifest = widgets::manifest(widget.id)?.context("a built-in")?;
+                println!(
+                    "{}  {} ({})",
+                    manifest.id,
+                    manifest.name,
+                    manifest.feeds.join(", ")
+                );
+            }
+        }
+        Command::List { port } => {
+            let list = instances.list()?;
+            if list.is_empty() {
+                println!("No instances yet: add one with `overlay add cheerflow.alert`.");
+            }
+            for instance in list {
+                print_instance(&instance, port);
+            }
+        }
+        Command::Add { widget, name, port } => {
+            let manifest = widgets::manifest(&widget)?
+                .with_context(|| format!("no widget {widget}; see `overlay widgets`"))?;
+            let name = name.unwrap_or_else(|| manifest.name.clone());
+            let instance = instances.create(&manifest.id, &name, manifest.defaults.clone())?;
+            // Its alert queue starts now, so cheers before OBS opens it
+            // still alert.
+            let ledger = datadir.join(LEDGER_FILE);
+            if ledger.exists() {
+                Store::open(&ledger)?.register(&instance.id)?;
+            }
+            println!("Added:");
+            print_instance(&instance, port);
+            if let Some((width, height)) = manifest.size {
+                println!("  Add it to OBS as a browser source, {width}×{height}.");
+            }
+        }
+        Command::Remove { instance } => {
+            let instance = find(&instances, &instance)?;
+            instances.remove(&instance.id)?;
+            println!("Removed {} ({})", instance.name, instance.id);
+        }
+        Command::Rotate { instance, port } => {
+            let instance = find(&instances, &instance)?;
+            let instance = instances.rotate(&instance.id)?;
+            println!("New URL; update the browser source in OBS:");
+            print_instance(&instance, port);
+        }
+        Command::Css { instance, file } => {
+            let instance = find(&instances, &instance)?;
+            let css = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            instances.set_custom_css(&instance.id, &css)?;
+            println!("Custom CSS set; reload the browser source to apply it.");
+        }
+    }
+    Ok(())
+}
+
+fn print_instance(instance: &Instance, port: u16) {
+    println!(
+        "{}  {} ({})\n  http://127.0.0.1:{port}/i/{}/{}/",
+        instance.id, instance.name, instance.widget, instance.id, instance.token
+    );
+}
+
+/// An instance by id, or by name if only one has it.
+pub fn find(instances: &Instances, wanted: &str) -> anyhow::Result<Instance> {
+    if let Some(instance) = instances.get(wanted)? {
+        return Ok(instance);
+    }
+    let mut named: Vec<Instance> = instances
+        .list()?
+        .into_iter()
+        .filter(|instance| instance.name.eq_ignore_ascii_case(wanted))
+        .collect();
+    match named.len() {
+        1 => Ok(named.remove(0)),
+        0 => anyhow::bail!("no overlay instance {wanted}; see `overlay list`"),
+        _ => anyhow::bail!("several instances are called {wanted}; use the id"),
+    }
+}
+
+/// The overlay commands `serve` takes on stdin; `None` if `line` isn't one.
+pub async fn command(overlay: &Overlay, datadir: &Path, line: &str) -> Option<anyhow::Result<()>> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let instances = Instances::new(datadir);
+    let result = match words.as_slice() {
+        ["overlay"] => summary(overlay).await,
+        ["test", wanted] => {
+            async {
+                let instance = find(&instances, wanted)?;
+                overlay
+                    .test_alert(&instance.id, serde_json::json!({}))
+                    .await?;
+                println!("Test alert sent to {}", instance.name);
+                Ok(())
+            }
+            .await
+        }
+        ["settings", wanted] => (|| {
+            let instance = find(&instances, wanted)?;
+            println!(
+                "Open this in your browser (works for an hour):\n  {}",
+                overlay.settings_url(&instance.id)?
+            );
+            Ok(())
+        })(),
+        ["replay", wanted, cheer] => {
+            async {
+                let instance = find(&instances, wanted)?;
+                let seq = cheer
+                    .trim_start_matches("c_")
+                    .parse()
+                    .context("a cheer id, e.g. c_12")?;
+                overlay.replay(&instance.id, seq).await?;
+                println!("Replaying {cheer} on {}", instance.name);
+                Ok(())
+            }
+            .await
+        }
+        ["clear", wanted] => (|| {
+            let instance = find(&instances, wanted)?;
+            println!("Cleared {} waiting alerts", overlay.clear(&instance.id)?);
+            Ok(())
+        })(),
+        [verb @ ("hold" | "release"), wanted] => {
+            async {
+                let instance = find(&instances, wanted)?;
+                overlay.pause_alerts(&instance.id, *verb == "hold").await?;
+                println!(
+                    "Alerts on {} {}",
+                    instance.name,
+                    if *verb == "hold" { "held" } else { "released" }
+                );
+                Ok(())
+            }
+            .await
+        }
+        _ => return None,
+    };
+    Some(result)
+}
+
+async fn summary(overlay: &Overlay) -> anyhow::Result<()> {
+    let summaries = overlay.summary().await?;
+    if summaries.is_empty() {
+        println!("No overlay instances: add one with `cheerflow overlay add cheerflow.alert`.");
+    }
+    for s in summaries {
+        let open = match s.pages {
+            0 => "not open in OBS".to_owned(),
+            1 => "open in OBS".to_owned(),
+            n => format!("open in {n} places"),
+        };
+        let queued = if s.alerts {
+            format!(", {} alerts waiting", s.queued)
+        } else {
+            String::new()
+        };
+        println!(
+            "{}  {} ({}): {open}{queued}\n  {}",
+            s.instance.id, s.instance.name, s.instance.widget, s.url
+        );
+    }
+    Ok(())
+}
+
+/// The help line for the overlay's commands.
+pub const HELP: &str = "overlay | test <instance> | settings <instance> | replay <instance> <cheer> | \
+                        clear <instance> | hold <instance> | release <instance>";
