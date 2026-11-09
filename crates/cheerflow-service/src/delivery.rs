@@ -1,7 +1,9 @@
-//! What each credit becomes on Streamlabs (`cheerflow-wallet.md` §3.10.2,
-//! `phase-c-findings.md` C10): whether it is posted, for how much, in which
-//! currency, under which name and message, and whether it alerts. No I/O;
-//! the ledger stores the result, and a sink posts it.
+//! What each credit becomes (`cheerflow-wallet.md` §3.10.2,
+//! `phase-c-findings.md` C10, `browser-source.md` §6.1). [`classify`] is the
+//! part every consumer shares: whether a credit is delivered yet, as what
+//! kind of cheer, covering which sats, and whether it may alert. [`decide`]
+//! renders that for Streamlabs-style sinks: how much, in which currency,
+//! under which name and message. No I/O; the ledger stores the result.
 
 use bitcoin::hashes::{Hash, sha256};
 use cheerflow_proto::amount::{Amount, Decimal, Rate};
@@ -37,7 +39,7 @@ pub fn streamlabs_accepts(currency: Currency) -> bool {
 /// The streamer's choices that shape donations.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// The streamer's Streamlabs currency, if set.
+    /// The streamer's currency, if set (`browser-source.md` §6.5).
     pub currency: Option<Currency>,
     /// A cheer alerts only if its request arrived less than this many
     /// seconds before it is prepared.
@@ -77,6 +79,117 @@ pub struct Undelivered {
     pub posted: Option<(Currency, u64)>,
 }
 
+/// What kind of cheer a delivered credit is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// The payment that first met `min`, with any earlier ones.
+    Cheer,
+    /// A later counted payment of a request already accepted.
+    TopUp,
+    /// The request's counted payments, which never met `min`.
+    BelowMin,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Cheer => "cheer",
+            Kind::TopUp => "top_up",
+            Kind::BelowMin => "below_min",
+        }
+    }
+}
+
+/// The service's suggestion for showing a credit (`browser-source.md` §5.4).
+/// Sinks that can't decide (Streamlabs) apply it; widgets may not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Suggest {
+    /// An alert with name and message.
+    Alert,
+    /// An alert with the name only: a top-up that doesn't meet `min` alone.
+    NameOnly,
+    /// No alert: below `min`.
+    None,
+}
+
+impl Suggest {
+    pub fn name(self) -> &'static str {
+        match self {
+            Suggest::Alert => "alert",
+            Suggest::NameOnly => "name_only",
+            Suggest::None => "none",
+        }
+    }
+}
+
+/// A credit ready to deliver, as every consumer sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Classified {
+    pub kind: Kind,
+    /// This payment alone meets `min` (always for [`Kind::Cheer`], never for
+    /// [`Kind::BelowMin`]).
+    pub meets_min: bool,
+    /// The request's counted sats this delivery covers: those not yet
+    /// covered by the consumer's earlier deliveries.
+    pub sats: u64,
+    /// The request arrived less than the alert age ago.
+    pub fresh: bool,
+    pub suggest: Suggest,
+}
+
+/// Whether, and as what, a credit is delivered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Classification {
+    /// Not yet: a below-`min` payment while its request can still be
+    /// accepted.
+    Wait(&'static str),
+    /// Never delivered, for this reason.
+    Skip(&'static str),
+    Deliver(Classified),
+}
+
+/// The sink-neutral part of the decision (`browser-source.md` §6.1):
+/// uncounted payments are never delivered; a below-`min` payment waits
+/// while its request can still reach `min`, and is folded into the alert if
+/// it does; everything else is delivered, covering the request's counted
+/// sats not yet delivered.
+pub fn classify(u: &Undelivered, alert_age: u64, now: Timestamp) -> Classification {
+    let credit = &u.credit;
+    if !credit.counted {
+        return Classification::Skip("not_counted");
+    }
+    let accepted = credit.status == cheerflow_proto::receipt::ReceiptStatus::Accepted;
+    if !accepted {
+        if u.alert_follows {
+            // The alert's delivery will include it.
+            return Classification::Skip("in_alert");
+        }
+        if !u.expired {
+            return Classification::Wait("may_reach_min");
+        }
+    }
+    let fresh = now
+        .as_secs()
+        .saturating_sub(u.request_received_at.as_secs())
+        < alert_age;
+    let (kind, meets_min, suggest) = if !accepted {
+        (Kind::BelowMin, false, Suggest::None)
+    } else if credit.alert {
+        (Kind::Cheer, true, Suggest::Alert)
+    } else if credit.sats >= u.min_sats {
+        (Kind::TopUp, true, Suggest::Alert)
+    } else {
+        (Kind::TopUp, false, Suggest::NameOnly)
+    };
+    Classification::Deliver(Classified {
+        kind,
+        meets_min,
+        sats: credit.total.saturating_sub(u.posted_sats),
+        fresh,
+        suggest,
+    })
+}
+
 /// What to do with a credit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -113,54 +226,45 @@ impl Donation {
     }
 }
 
-/// Decides what credit `u` becomes. `quote` is the current rate for
-/// [`Settings::fallback_currency`], needed only to convert.
+/// Decides what credit `u` becomes on a Streamlabs-style sink: its
+/// [`classify`]ing, rendered with Streamlabs' names, message length and
+/// currencies. `quote` is the current rate for [`Settings::fallback_currency`],
+/// needed only to convert.
 pub fn decide(
     u: &Undelivered,
     settings: &Settings,
     quote: Option<&Quote>,
     now: Timestamp,
 ) -> Decision {
+    let classified = match classify(u, settings.alert_age, now) {
+        Classification::Wait(reason) => return Decision::Wait(reason),
+        Classification::Skip(reason) => return Decision::Skip(reason),
+        Classification::Deliver(classified) => classified,
+    };
     let credit = &u.credit;
-    if !credit.counted {
-        return Decision::Skip("not_counted");
-    }
-    let accepted = credit.status == cheerflow_proto::receipt::ReceiptStatus::Accepted;
-    if !accepted {
-        if u.alert_follows {
-            // The alert's donation will include it.
-            return Decision::Skip("in_alert");
+    let fresh = classified.fresh;
+    let (name, message, alert, reason) = match classified.suggest {
+        Suggest::None => (ANONYMOUS.to_owned(), String::new(), false, "below_min"),
+        suggest => {
+            let name = donor_name(u.name.as_deref());
+            let with_message = suggest == Suggest::Alert;
+            let message = if with_message {
+                truncate(&u.message, MESSAGE_MAX)
+            } else {
+                String::new()
+            };
+            let reason = match (fresh, with_message) {
+                (false, _) => "old",
+                (true, true) => "fresh",
+                (true, false) => "fresh_name_only",
+            };
+            (name, message, fresh, reason)
         }
-        if !u.expired {
-            return Decision::Wait("may_reach_min");
-        }
-    }
-
-    let fresh = now
-        .as_secs()
-        .saturating_sub(u.request_received_at.as_secs())
-        < settings.alert_age;
-    let (name, message, alert, reason) = if !accepted {
-        (ANONYMOUS.to_owned(), String::new(), false, "below_min")
-    } else {
-        let name = donor_name(u.name.as_deref());
-        let with_message = credit.alert || credit.sats >= u.min_sats;
-        let message = if with_message {
-            truncate(&u.message, MESSAGE_MAX)
-        } else {
-            String::new()
-        };
-        let reason = match (fresh, with_message) {
-            (false, _) => "old",
-            (true, true) => "fresh",
-            (true, false) => "fresh_name_only",
-        };
-        (name, message, fresh, reason)
     };
 
     // The donation covers the request's counted sats not yet posted, so an
     // alert includes the below-`min` payments before it.
-    let sats = credit.total.saturating_sub(u.posted_sats);
+    let sats = classified.sats;
     let own = match &u.requested {
         Amount::Fiat(fiat) if streamlabs_accepts(fiat.currency()) => Some(fiat.currency()),
         _ => None,
@@ -237,7 +341,7 @@ fn places(currency: Currency) -> u32 {
 }
 
 /// `value` in minor units of `currency`, rounded half up.
-fn to_minor(value: Decimal, currency: Currency) -> Option<u64> {
+pub fn to_minor(value: Decimal, currency: Currency) -> Option<u64> {
     let (m, p) = (u128::from(value.mantissa()), u32::from(value.decimals()));
     let e = places(currency);
     let minor = if p <= e {
@@ -251,7 +355,7 @@ fn to_minor(value: Decimal, currency: Currency) -> Option<u64> {
 }
 
 /// `sats` at `rate` (per BTC), in minor units of `currency`, rounded half up.
-fn convert(sats: u64, rate: Rate, currency: Currency) -> Option<u64> {
+pub fn convert(sats: u64, rate: Rate, currency: Currency) -> Option<u64> {
     let (r, q) = (
         u128::from(rate.value().mantissa()),
         u32::from(rate.value().decimals()),
@@ -502,6 +606,48 @@ mod tests {
         u.posted_sats = 5_000;
         u.posted = Some((currency("USD"), 500));
         assert_eq!(decide(&u, &settings(), None, now()), Decision::Skip("zero"));
+    }
+
+    #[test]
+    fn classify_tells_cheers_top_ups_and_below_min_apart() {
+        let cheer = undelivered(5_000, 5_000, ReceiptStatus::Accepted, true);
+        assert_eq!(
+            classify(&cheer, ALERT_AGE, now()),
+            Classification::Deliver(Classified {
+                kind: Kind::Cheer,
+                meets_min: true,
+                sats: 5_000,
+                fresh: true,
+                suggest: Suggest::Alert,
+            })
+        );
+
+        let mut small = undelivered(1_000, 6_000, ReceiptStatus::Accepted, false);
+        small.posted_sats = 5_000;
+        let Classification::Deliver(top_up) = classify(&small, ALERT_AGE, now()) else {
+            panic!()
+        };
+        assert_eq!(
+            (top_up.kind, top_up.meets_min, top_up.sats, top_up.suggest),
+            (Kind::TopUp, false, 1_000, Suggest::NameOnly)
+        );
+
+        let large = undelivered(4_000, 9_000, ReceiptStatus::Accepted, false);
+        let Classification::Deliver(top_up) = classify(&large, ALERT_AGE, now()) else {
+            panic!()
+        };
+        assert_eq!((top_up.meets_min, top_up.suggest), (true, Suggest::Alert));
+
+        let mut below = undelivered(2_000, 2_000, ReceiptStatus::BelowMin, false);
+        below.expired = true;
+        below.request_received_at = Timestamp::from_secs(NOW - ALERT_AGE);
+        let Classification::Deliver(below) = classify(&below, ALERT_AGE, now()) else {
+            panic!()
+        };
+        assert_eq!(
+            (below.kind, below.meets_min, below.fresh, below.suggest),
+            (Kind::BelowMin, false, false, Suggest::None)
+        );
     }
 
     #[test]
