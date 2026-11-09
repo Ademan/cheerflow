@@ -26,7 +26,7 @@ use crate::credit::{self, Tally};
 use crate::delivery::{self, Decision, Undelivered};
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -233,6 +233,68 @@ CREATE INDEX deliveries_open ON deliveries (sink, state)
 /// Schema version 3: deliveries can be stuck.
 const STUCK: &str = "ALTER TABLE deliveries ADD COLUMN stuck_since INTEGER;";
 
+/// Schema version 4: the overlay's cheers feed and alert queues
+/// (`browser-source.md` §5.3, §5.4, §6.4).
+const OVERLAY: &str = "
+-- What each credit became on the overlay: one row per credit, once decided.
+-- Entries are the cheers feed, in `seq` order: the order they entered it,
+-- never reused, so a later entry always has a later cursor.
+CREATE TABLE overlay_feed (
+    seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+    credit_id      INTEGER NOT NULL UNIQUE REFERENCES credits,
+    request_id     TEXT NOT NULL REFERENCES requests,
+    state          TEXT NOT NULL CHECK (state IN ('entry', 'skipped')),
+    reason         TEXT NOT NULL,
+    -- The request's counted sats this entry covers.
+    sats           INTEGER,
+    -- The share of the request's credited amount this entry covers, in minor
+    -- units of the requested currency; NULL for BTC requests.
+    credited_minor INTEGER,
+    -- The service's suggestion, and whether alert widgets are offered it
+    -- (the request was fresh when it entered the feed) and until when.
+    suggest        TEXT CHECK (suggest IN ('alert', 'name_only', 'none')),
+    offered        INTEGER CHECK (offered IN (0, 1)),
+    alert_expires_at INTEGER,
+    -- The cheer object as widgets get it, without its id, JSON.
+    cheer          TEXT,
+    decided_at     INTEGER NOT NULL,
+    CHECK ((state = 'entry') = (cheer IS NOT NULL))
+);
+CREATE INDEX overlay_feed_request ON overlay_feed (request_id);
+
+-- Each alert instance's queue: feed entries offered to it, and replays.
+CREATE TABLE overlay_alerts (
+    id             INTEGER PRIMARY KEY,
+    instance       TEXT NOT NULL,
+    seq            INTEGER NOT NULL REFERENCES overlay_feed,
+    replay         INTEGER NOT NULL CHECK (replay IN (0, 1)),
+    -- queued: waiting; sent: on its way to a page, not yet handled;
+    -- handled: a page started showing it, never resent; then done, skipped
+    -- (the widget chose not to show it) or expired (not handled in time).
+    state          TEXT NOT NULL CHECK (state IN
+                       ('queued', 'sent', 'handled', 'done', 'skipped', 'expired')),
+    queued_at      INTEGER NOT NULL,
+    expires_at     INTEGER NOT NULL,
+    sent_at        INTEGER,
+    handled_at     INTEGER,
+    ended_at       INTEGER,
+    reason         TEXT
+);
+CREATE INDEX overlay_alerts_open ON overlay_alerts (instance, state)
+    WHERE state IN ('queued', 'sent', 'handled');
+
+-- How far each instance's queue has taken entries from the feed. A new
+-- instance starts at the end of the feed, so it doesn't replay history.
+CREATE TABLE overlay_instances (
+    instance       TEXT PRIMARY KEY,
+    alert_seq      INTEGER NOT NULL
+);
+";
+
+/// How long a connection waits for another (the overlay's) to finish
+/// writing before giving up.
+pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// What a ledger belongs to. A ledger opened with a different identity is
 /// refused: paired with the wrong wallet, it would misattribute everything.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,7 +316,7 @@ impl Identity {
 }
 
 pub struct Ledger {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 /// An Ark address in the pool, ready to offer to a request.
@@ -431,6 +493,8 @@ impl Ledger {
         // A reply goes out only after its request is committed (pipeline step
         // 13), so a commit must survive power loss, not just a crash.
         conn.pragma_update(None, "synchronous", "full")?;
+        // The overlay server writes to the same file on its own connection.
+        conn.busy_timeout(BUSY_TIMEOUT)?;
 
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
@@ -438,6 +502,7 @@ impl Ledger {
                 let tx = conn.transaction()?;
                 tx.execute_batch(SCHEMA)?;
                 tx.execute_batch(DELIVERIES)?;
+                tx.execute_batch(OVERLAY)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -447,13 +512,16 @@ impl Ledger {
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                 tx.commit()?;
             }
-            1 | 2 | SCHEMA_VERSION => {
+            1..=SCHEMA_VERSION => {
                 if version < SCHEMA_VERSION {
                     let tx = conn.transaction()?;
                     match version {
+                        // DELIVERIES already has `stuck_since`.
                         1 => tx.execute_batch(DELIVERIES)?,
-                        _ => tx.execute_batch(STUCK)?,
+                        2 => tx.execute_batch(STUCK)?,
+                        _ => {}
                     }
+                    tx.execute_batch(OVERLAY)?;
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
                 }
@@ -1480,6 +1548,43 @@ fn undelivered(
     now: Timestamp,
     grace: u64,
 ) -> anyhow::Result<Undelivered> {
+    let mut undelivered = undelivered_credit(tx, credit_id, now, grace)?;
+    let request_id = &undelivered.credit.request_id;
+    let posted_sats: u64 = tx.query_row(
+        "SELECT coalesce(sum(sats), 0) FROM deliveries
+         WHERE request_id = ?1 AND sink = ?2 AND state != 'skipped'",
+        params![request_id, sink],
+        |row| row.get(0),
+    )?;
+    let posted: Option<(String, u64)> = tx
+        .query_row(
+            "SELECT currency, sum(amount_minor) FROM deliveries
+             WHERE request_id = ?1 AND sink = ?2 AND state != 'skipped'
+             GROUP BY currency ORDER BY min(id) LIMIT 1",
+            params![request_id, sink],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    undelivered.posted_sats = posted_sats;
+    undelivered.posted = posted
+        .map(|(code, minor)| {
+            Currency::from_code(&code)
+                .map(|currency| (currency, minor))
+                .context("a delivery's currency")
+        })
+        .transpose()?;
+    Ok(undelivered)
+}
+
+/// What deciding credit `credit_id`'s delivery needs, for any consumer,
+/// with nothing yet delivered: the consumer fills in `posted_sats` and
+/// `posted` from its own deliveries.
+pub(crate) fn undelivered_credit(
+    tx: &Transaction<'_>,
+    credit_id: i64,
+    now: Timestamp,
+    grace: u64,
+) -> anyhow::Result<Undelivered> {
     let credit = read_credits(tx, "c.id = ?1", params![credit_id])?
         .pop()
         .context("no such credit")?;
@@ -1515,28 +1620,6 @@ fn undelivered(
         params![request_id, credit_id],
         |row| row.get(0),
     )?;
-    let posted_sats: u64 = tx.query_row(
-        "SELECT coalesce(sum(sats), 0) FROM deliveries
-         WHERE request_id = ?1 AND sink = ?2 AND state != 'skipped'",
-        params![request_id, sink],
-        |row| row.get(0),
-    )?;
-    let posted: Option<(String, u64)> = tx
-        .query_row(
-            "SELECT currency, sum(amount_minor) FROM deliveries
-             WHERE request_id = ?1 AND sink = ?2 AND state != 'skipped'
-             GROUP BY currency ORDER BY min(id) LIMIT 1",
-            params![request_id, sink],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let posted = posted
-        .map(|(code, minor)| {
-            Currency::from_code(&code)
-                .map(|currency| (currency, minor))
-                .context("a delivery's currency")
-        })
-        .transpose()?;
     Ok(Undelivered {
         requested: Amount::parse(&amount, &denomination)
             .with_context(|| format!("request {request_id}'s amount"))?,
@@ -1548,13 +1631,13 @@ fn undelivered(
         min_sats,
         expired: expires_at < secs(now) - grace as i64,
         alert_follows,
-        posted_sats,
-        posted,
+        posted_sats: 0,
+        posted: None,
     })
 }
 
 /// A quote as `invoices.quote` and `deliveries.quote` store it.
-fn quote_json(quote: &Quote) -> String {
+pub(crate) fn quote_json(quote: &Quote) -> String {
     json!({
         "rate": quote.rate.to_value_string(),
         "currency": quote.currency.code(),
@@ -1586,7 +1669,7 @@ fn tally(tx: &Transaction<'_>, request_id: &str) -> anyhow::Result<Tally> {
     })
 }
 
-fn read_credits(
+pub(crate) fn read_credits(
     conn: &Connection,
     condition: &str,
     params: impl rusqlite::Params,
@@ -1712,7 +1795,7 @@ fn assign(tx: &Transaction<'_>, address: &str) -> anyhow::Result<u32> {
 }
 
 /// Times are stored as Unix seconds.
-fn secs(time: Timestamp) -> i64 {
+pub(crate) fn secs(time: Timestamp) -> i64 {
     time.as_secs() as i64
 }
 
@@ -2871,10 +2954,10 @@ mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         ledger
             .conn
-            .execute_batch(
+            .execute_batch(&format!(
                 "DROP INDEX deliveries_request; DROP INDEX deliveries_open;
-                 DROP TABLE deliveries; PRAGMA user_version = 1;",
-            )
+                     DROP TABLE deliveries; {DROP_OVERLAY} PRAGMA user_version = 1;"
+            ))
             .unwrap();
         drop(ledger);
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
@@ -2886,15 +2969,34 @@ mod tests {
         assert_eq!(count(&ledger, "deliveries"), 0);
     }
 
+    /// Undoes schema version 4.
+    const DROP_OVERLAY: &str =
+        "DROP TABLE overlay_alerts; DROP TABLE overlay_instances; DROP TABLE overlay_feed;";
+
+    #[test]
+    fn migrates_a_version_3_ledger() {
+        let temp = TempLedger::new("migrate-3");
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger
+            .conn
+            .execute_batch(&format!("{DROP_OVERLAY} PRAGMA user_version = 3;"))
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        assert_eq!(count(&ledger, "overlay_feed"), 0);
+        assert_eq!(count(&ledger, "overlay_alerts"), 0);
+    }
+
     #[test]
     fn migrates_a_version_2_ledger() {
         let temp = TempLedger::new("migrate-2");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         ledger
             .conn
-            .execute_batch(
-                "ALTER TABLE deliveries DROP COLUMN stuck_since; PRAGMA user_version = 2;",
-            )
+            .execute_batch(&format!(
+                "ALTER TABLE deliveries DROP COLUMN stuck_since; {DROP_OVERLAY}
+                     PRAGMA user_version = 2;"
+            ))
             .unwrap();
         drop(ledger);
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
@@ -3257,5 +3359,248 @@ mod tests {
             })
             .unwrap();
         assert_eq!((alert, reason.as_str()), (false, "old"));
+    }
+
+    fn overlay_settings(currency: Option<&str>) -> delivery::Settings {
+        delivery::Settings {
+            currency: currency.map(|code| Currency::from_code(code).unwrap()),
+            alert_age: delivery::ALERT_AGE,
+            salt: [9; 32],
+        }
+    }
+
+    fn feed_rows(ledger: &Ledger) -> Vec<(i64, String, String)> {
+        ledger
+            .conn
+            .prepare("SELECT credit_id, state, reason FROM overlay_feed ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_feed_folds_below_min_into_the_cheer_and_carries_top_ups_whole() {
+        let temp = TempLedger::new("feed");
+        let mut ledger = with_pool(&temp);
+        let min_sats = [
+            (Method::Ark, Sats::new(3000).unwrap()),
+            (Method::Lightning, Sats::new(4000).unwrap()),
+        ];
+        let (_, hash) = invoiced_with_min(&mut ledger, &min_sats);
+        for (id, sats) in [(1, 2000), (2, 500), (3, 1500)] {
+            let ark = movement(
+                id,
+                BarkStatus::Successful,
+                &[(Method::Ark, Some("tark-3"), sats)],
+            );
+            ledger.record_movement(&ark, LATER).unwrap();
+        }
+        ledger.credit(LATER).unwrap();
+        assert!(ledger.has_undecided_feed().unwrap());
+        let settings = overlay_settings(Some("USD"));
+        let prepared = ledger.prepare_feed(&settings, None, LATER, 60).unwrap();
+        assert_eq!(prepared.entries.len(), 1);
+        assert_eq!(prepared.skipped, 2);
+        assert_eq!(
+            feed_rows(&ledger),
+            [
+                (1, "skipped".to_owned(), "in_alert".to_owned()),
+                (2, "skipped".to_owned(), "not_counted".to_owned()),
+                (3, "entry".to_owned(), "cheer".to_owned()),
+            ]
+        );
+        assert!(!ledger.has_undecided_feed().unwrap());
+
+        // A top-up below min on its own: in the feed with the message.
+        let small = movement(
+            4,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-3"), 1000)],
+        );
+        ledger.record_movement(&small, LATER).unwrap();
+        ledger.credit(LATER).unwrap();
+        ledger.prepare_feed(&settings, None, LATER, 60).unwrap();
+        // And a Lightning payment meeting min alone.
+        let large = movement(
+            5,
+            BarkStatus::Successful,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        ledger.record_movement(&large, LATER).unwrap();
+        ledger.credit(LATER).unwrap();
+        ledger.prepare_feed(&settings, None, LATER, 60).unwrap();
+
+        let store = crate::overlay::store::Store::open(&temp.path()).unwrap();
+        let page = store.feed(None, None, 100).unwrap();
+        assert!(!page.more);
+        assert_eq!(page.cheers.len(), 3);
+        let cheer = &page.cheers[0];
+        assert_eq!(cheer["id"], "c_3");
+        assert_eq!(cheer["kind"], "cheer");
+        assert_eq!(cheer["message"], "gm");
+        assert_eq!(cheer["meets_min"], true);
+        assert_eq!(cheer["sats"], 3500);
+        assert_eq!(
+            cheer["requested"],
+            json!({ "value": "5.00", "currency": "USD" })
+        );
+        // 3,500 of the 4,762 sats invoiced at $5.
+        assert_eq!(
+            cheer["credited"],
+            json!({ "value": "3.67", "currency": "USD" })
+        );
+        assert_eq!(cheer["local"], cheer["credited"]);
+        assert_eq!(cheer["test"], false);
+        assert!(cheer["donor"].as_str().unwrap().len() == 64);
+        assert!(cheer["request"].as_str().unwrap().starts_with("r_"));
+
+        let small = &page.cheers[1];
+        assert_eq!(
+            (
+                &small["kind"],
+                &small["meets_min"],
+                &small["message"],
+                &small["sats"]
+            ),
+            (&json!("top_up"), &json!(false), &json!("gm"), &json!(1000))
+        );
+        assert_eq!(small["request"], cheer["request"]);
+        let large = &page.cheers[2];
+        assert_eq!(
+            (&large["meets_min"], &large["method"]),
+            (&json!(true), &json!("lightning"))
+        );
+        assert_eq!(page.cursor, 5);
+
+        // Paging by cursor.
+        let first = store.feed(None, None, 1).unwrap();
+        assert!(first.more);
+        let rest = store.feed(Some(first.cursor), None, 100).unwrap();
+        assert_eq!(rest.cheers.len(), 2);
+        assert_eq!(rest.cheers[0]["id"], "c_4");
+    }
+
+    #[test]
+    fn the_feed_converts_to_the_streamers_currency_when_it_has_a_rate() {
+        let temp = TempLedger::new("feed-local");
+        let mut ledger = paid(&temp);
+        let settings = overlay_settings(Some("EUR"));
+        let eur = Quote {
+            rate: cheerflow_proto::amount::Rate::parse("90000").unwrap(),
+            currency: Currency::from_code("EUR").unwrap(),
+            timestamp: LATER,
+            sources: "test".to_owned(),
+        };
+        ledger
+            .prepare_feed(&settings, Some(&eur), LATER, 60)
+            .unwrap();
+        let store = crate::overlay::store::Store::open(&temp.path()).unwrap();
+        let cheer = &store.feed(None, None, 10).unwrap().cheers[0];
+        // 4,762 sats at €90,000.
+        assert_eq!(
+            cheer["local"],
+            json!({ "value": "4.29", "currency": "EUR" })
+        );
+        assert_eq!(
+            cheer["credited"],
+            json!({ "value": "5.00", "currency": "USD" })
+        );
+
+        // Without a rate there is no local amount; without a currency neither.
+        let temp = TempLedger::new("feed-norate");
+        let mut ledger = paid(&temp);
+        ledger.prepare_feed(&settings, None, LATER, 60).unwrap();
+        let store = crate::overlay::store::Store::open(&temp.path()).unwrap();
+        assert_eq!(
+            store.feed(None, None, 10).unwrap().cheers[0]["local"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn alerts_queue_per_instance_and_are_never_resent_once_handled() {
+        use crate::overlay::store::{Ending, Store};
+
+        let temp = TempLedger::new("alerts");
+        let mut ledger = with_pool(&temp);
+        let mut store = Store::open(&temp.path()).unwrap();
+        // Registered before any cheer: it gets every alert from now on.
+        store.register("big").unwrap();
+        invoiced_with_min(&mut ledger, &[(Method::Ark, Sats::new(3000).unwrap())]);
+        let ark = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-3"), 4762)],
+        );
+        ledger.record_movement(&ark, LATER).unwrap();
+        ledger.credit(LATER).unwrap();
+        ledger
+            .prepare_feed(&overlay_settings(None), None, LATER, 60)
+            .unwrap();
+
+        assert_eq!(store.enqueue("big", LATER).unwrap(), 1);
+        assert_eq!(store.enqueue("big", LATER).unwrap(), 0, "each entry once");
+        // Registered after the cheer: starts at the end of the feed.
+        assert_eq!(store.enqueue("late", LATER).unwrap(), 0);
+
+        let alert = store.next("big", LATER).unwrap().unwrap();
+        assert_eq!((alert.suggest.as_str(), alert.replay), ("alert", false));
+        assert_eq!(alert.cheer["id"], format!("c_{}", alert.seq));
+        store.sent(alert.id, LATER).unwrap();
+        assert_eq!(store.next("big", LATER).unwrap(), None, "in flight");
+
+        // The page went away before handling it: sent again.
+        store.requeue(alert.id).unwrap();
+        assert_eq!(store.next("big", LATER).unwrap().unwrap().id, alert.id);
+        store.sent(alert.id, LATER).unwrap();
+        // A restart puts a sent alert back in the queue.
+        store.recover(LATER).unwrap();
+        assert_eq!(store.next("big", LATER).unwrap().unwrap().id, alert.id);
+
+        // Handled: never sent again, even after a restart.
+        store.handled(alert.id, LATER).unwrap();
+        store.requeue(alert.id).unwrap();
+        store.recover(LATER).unwrap();
+        assert_eq!(store.next("big", LATER).unwrap(), None);
+        store.end(alert.id, Ending::Done, None, LATER).unwrap();
+
+        // A replay is a new alert of the same cheer.
+        let replay = store.replay("big", alert.seq, LATER, 60).unwrap();
+        let again = store.next("big", LATER).unwrap().unwrap();
+        assert_eq!((again.id, again.replay), (replay, true));
+        // Not handled in time: expired.
+        let later = Timestamp::from_secs(LATER.as_secs() + 61);
+        assert_eq!(store.next("big", later).unwrap(), None);
+        assert_eq!(store.queued("big", later).unwrap(), 0);
+    }
+
+    #[test]
+    fn an_alert_past_its_age_isnt_queued() {
+        use crate::overlay::store::Store;
+
+        let temp = TempLedger::new("alerts-old");
+        let mut ledger = with_pool(&temp);
+        let store = Store::open(&temp.path()).unwrap();
+        store.register("big").unwrap();
+        drop(store);
+        invoiced_with_min(&mut ledger, &[(Method::Ark, Sats::new(3000).unwrap())]);
+        let ark = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-3"), 4762)],
+        );
+        ledger.record_movement(&ark, LATER).unwrap();
+        ledger.credit(LATER).unwrap();
+        // Found two hours after its request arrived.
+        let found = Timestamp::from_secs(NOW + 2 * 60 * 60);
+        ledger
+            .prepare_feed(&overlay_settings(None), None, found, 60)
+            .unwrap();
+        let mut store = Store::open(&temp.path()).unwrap();
+        assert_eq!(store.enqueue("big", found).unwrap(), 0);
+        // Still in the cheers feed, for leaderboards.
+        assert_eq!(store.feed(None, None, 10).unwrap().cheers.len(), 1);
     }
 }

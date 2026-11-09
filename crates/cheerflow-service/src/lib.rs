@@ -3,6 +3,7 @@ pub mod delivery;
 pub mod keys;
 pub mod ledger;
 pub mod outbox;
+pub mod overlay;
 pub mod pipeline;
 pub mod pool;
 pub mod reconcile;
