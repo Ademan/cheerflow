@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Leaderboard settings</title>
+<link rel="stylesheet" href="settings.css">
+</head>
+<body>
+<main>
+  <h1>Leaderboard</h1>
+  <form id="form">
+    <label>Title <input name="title" type="text"></label>
+    <label>Period
+      <select name="period">
+        <option value="day">Today</option>
+        <option value="week">This week</option>
+        <option value="month">This month</option>
+        <option value="rolling7">Last 7 days</option>
+        <option value="rolling30">Last 30 days</option>
+        <option value="since">Since I last reset it</option>
+        <option value="all">All time</option>
+      </select>
+    </label>
+    <label>Weeks start on
+      <select name="week_start"><option value="1">Monday</option><option value="0">Sunday</option></select>
+    </label>
+    <div class="actions"><button type="button" id="reset">Reset now</button><span id="since"></span></div>
+    <label>How many <input name="count" type="number" min="1" max="20"></label>
+    <label>Rank by
+      <select name="rank_by"><option value="local">Amount in my currency</option><option value="sats">Sats</option></select>
+    </label>
+    <label class="check"><input name="include_below_min" type="checkbox"> Count cheers below the minimum</label>
+    <label>Name for cheerers without one <input name="anonymous" type="text"></label>
+    <label>Text size (px) <input name="font_size" type="number" min="10" max="120"></label>
+    <label>Text colour <input name="text_color" type="color"></label>
+    <label>Title colour <input name="accent_color" type="color"></label>
+    <div class="actions"><button type="submit">Save</button><span id="status" role="status"></span></div>
+  </form>
+</main>
+<script src="/lib/cheerflow-widget.js"></script>
+<script src="/lib/cheerflow-form.js"></script>
+<script src="settings.js"></script>
+</body>
+</html>

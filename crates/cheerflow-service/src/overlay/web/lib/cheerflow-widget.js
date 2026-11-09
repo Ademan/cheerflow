@@ -81,6 +81,50 @@
       return String(template).replace(/\{(\w+)\}/g, (all, key) => (key in values ? values[key] : all));
     },
 
+    /// When a period starts, in Unix seconds (browser-source.md §5.5):
+    /// "day", "week", "month" (calendar, in `timezone`, IANA), "rolling7",
+    /// "rolling30", "since" (from `since`) or "all" (0). `weekStart`: 0 for
+    /// Sunday, 1 for Monday.
+    periodStart(period, { timezone, weekStart = 1, since = 0, now = Date.now() } = {}) {
+      const day = 86400;
+      if (period === "all") return 0;
+      if (period === "since") return Number(since) || 0;
+      if (period === "rolling7") return Math.floor(now / 1000) - 7 * day;
+      if (period === "rolling30") return Math.floor(now / 1000) - 30 * day;
+      // The wall clock in the time zone, as if it were UTC.
+      const wall = (t) => {
+        let parts;
+        try {
+          parts = new Intl.DateTimeFormat("en-US", {
+            timeZone: timezone || undefined, hourCycle: "h23",
+            year: "numeric", month: "numeric", day: "numeric",
+            hour: "numeric", minute: "numeric", second: "numeric",
+          }).formatToParts(new Date(t));
+        } catch {
+          parts = new Intl.DateTimeFormat("en-US", {
+            hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric",
+            hour: "numeric", minute: "numeric", second: "numeric",
+          }).formatToParts(new Date(t));
+        }
+        const get = (type) => Number(parts.find((p) => p.type === type).value);
+        return { y: get("year"), m: get("month") - 1, d: get("day"),
+          ms: Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second")) };
+      };
+      const today = wall(now);
+      let start = Date.UTC(today.y, today.m, today.d);
+      if (period === "week") {
+        const weekday = new Date(start).getUTCDay();
+        start -= ((weekday - weekStart + 7) % 7) * day * 1000;
+      } else if (period === "month") {
+        start = Date.UTC(today.y, today.m, 1);
+      }
+      // From wall-clock midnight to the instant: subtract the zone's offset
+      // there (checked twice, for days when it changes).
+      let instant = start - (wall(start).ms - start);
+      instant = start - (wall(instant).ms - instant);
+      return Math.floor(instant / 1000);
+    },
+
     /// For an overlay page (OBS).
     overlay(options = {}) {
       checkScheme();

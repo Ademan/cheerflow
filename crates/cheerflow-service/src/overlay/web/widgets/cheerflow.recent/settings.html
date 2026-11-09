@@ -1,0 +1,36 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Recent cheers settings</title>
+<link rel="stylesheet" href="settings.css">
+</head>
+<body>
+<main>
+  <h1>Recent cheers</h1>
+  <form id="form">
+    <label>How many <input name="count" type="number" min="1" max="50"></label>
+    <label>Layout
+      <select name="layout"><option value="list">List</option><option value="ticker">Scrolling ticker</option></select>
+    </label>
+    <label class="check"><input name="show_messages" type="checkbox"> Show messages (only those paid for)</label>
+    <label class="check"><input name="include_below_min" type="checkbox"> Include cheers below the minimum (without name or message)</label>
+    <label>Amount shown
+      <select name="amount">
+        <option value="local">In my currency</option>
+        <option value="credited">In the viewer's currency</option>
+        <option value="sats">In sats</option>
+      </select>
+    </label>
+    <label>Name for cheers without one <input name="anonymous" type="text"></label>
+    <label>Text size (px) <input name="font_size" type="number" min="10" max="120"></label>
+    <label>Text colour <input name="text_color" type="color"></label>
+    <label>Name colour <input name="accent_color" type="color"></label>
+    <div class="actions"><button type="submit">Save</button><span id="status" role="status"></span></div>
+  </form>
+</main>
+<script src="/lib/cheerflow-widget.js"></script>
+<script src="/lib/cheerflow-form.js"></script>
+<script src="settings.js"></script>
+</body>
+</html>

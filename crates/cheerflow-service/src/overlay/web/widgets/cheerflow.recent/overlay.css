@@ -1,0 +1,10 @@
+html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
+body { font-family: system-ui, sans-serif; color: var(--text, #fff); font-size: var(--size, 28px);
+  text-shadow: 0 0.06em 0.2em rgba(0, 0, 0, 0.8); }
+#list { list-style: none; margin: 0; padding: 0.5em; display: flex; flex-direction: column; gap: 0.3em; }
+#list.ticker { flex-direction: row; white-space: nowrap; gap: 2em; animation: scroll 30s linear infinite; }
+@keyframes scroll { from { transform: translateX(100vw); } to { transform: translateX(-100%); } }
+.name { font-weight: 700; color: var(--accent, #f7931a); }
+.amount { font-weight: 700; margin-left: 0.4em; }
+.message { display: block; font-size: 0.75em; overflow-wrap: anywhere; }
+#list.ticker .message { display: inline; margin-left: 0.5em; }

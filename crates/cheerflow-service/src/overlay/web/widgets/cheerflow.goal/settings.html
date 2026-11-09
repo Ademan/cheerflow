@@ -1,0 +1,43 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Goal settings</title>
+<link rel="stylesheet" href="settings.css">
+</head>
+<body>
+<main>
+  <h1>Goal</h1>
+  <form id="form">
+    <label>Title <input name="title" type="text"></label>
+    <label>Target <input name="target" type="number" min="0" step="any"></label>
+    <label>In
+      <select name="unit"><option value="local">My currency</option><option value="sats">Sats</option></select>
+    </label>
+    <label>Counting
+      <select name="period">
+        <option value="day">Today</option>
+        <option value="week">This week</option>
+        <option value="month">This month</option>
+        <option value="rolling7">Last 7 days</option>
+        <option value="rolling30">Last 30 days</option>
+        <option value="since">Since I last reset it</option>
+        <option value="all">All time</option>
+      </select>
+    </label>
+    <label>Weeks start on
+      <select name="week_start"><option value="1">Monday</option><option value="0">Sunday</option></select>
+    </label>
+    <div class="actions"><button type="button" id="reset">Start counting now</button><span id="since"></span></div>
+    <label class="check"><input name="include_below_min" type="checkbox"> Count cheers below the minimum</label>
+    <label>Text size (px) <input name="font_size" type="number" min="10" max="120"></label>
+    <label>Text colour <input name="text_color" type="color"></label>
+    <label>Bar colour <input name="bar_color" type="color"></label>
+    <div class="actions"><button type="submit">Save</button><span id="status" role="status"></span></div>
+  </form>
+</main>
+<script src="/lib/cheerflow-widget.js"></script>
+<script src="/lib/cheerflow-form.js"></script>
+<script src="settings.js"></script>
+</body>
+</html>

@@ -1,0 +1,24 @@
+{
+  "id": "cheerflow.goal",
+  "name": "Goal",
+  "version": "0.1.0",
+  "protocol": 1,
+  "overlay": "overlay.html",
+  "settings_page": "settings.html",
+  "feeds": ["cheers"],
+  "size": [800, 120],
+  "remote_origins": [],
+  "defaults": {
+    "title": "Stream goal",
+    "target": 100,
+    "unit": "local",
+    "period": "since",
+    "week_start": 1,
+    "since": 0,
+    "include_below_min": true,
+    "font_size": 28,
+    "text_color": "#ffffff",
+    "bar_color": "#f7931a",
+    "track_color": "#00000080"
+  }
+}

@@ -1566,6 +1566,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cheers_widget_gets_history_then_live_cheers() {
+        let f = fixture("cheers").await;
+        let manifest = widgets::manifest("cheerflow.recent").unwrap().unwrap();
+        let recent = Instances::new(&f.dir)
+            .create("cheerflow.recent", "Recent", manifest.defaults)
+            .unwrap();
+        f.add_cheer(1, "old");
+        let origin = format!("http://{}", f.host());
+        let path = format!("/i/{}/{}/ws", recent.id, recent.token);
+        let mut page = Client::connect(f.overlay.addr, &f.host(), &path, &origin)
+            .await
+            .unwrap();
+        page.recv_type("hello").await;
+        page.send(&json!({ "type": "subscribe", "since": 0, "cursor": null, "limit": 1000 }))
+            .await;
+        let history = page.recv_type("cheers").await;
+        assert_eq!(history["cheers"][0]["name"], "old");
+        assert_eq!(
+            (&history["cursor"], &history["more"]),
+            (&json!(1), &json!(false))
+        );
+        f.add_cheer(2, "new");
+        let live = page.recv_type("cheer").await;
+        assert_eq!(
+            (&live["cheer"]["name"], &live["cursor"]),
+            (&json!("new"), &json!(2))
+        );
+
+        // The alert box has no cheers feed.
+        let mut alerts = Client::connect(
+            f.overlay.addr,
+            &f.host(),
+            &format!("{}ws", f.path()),
+            &origin,
+        )
+        .await
+        .unwrap();
+        alerts.recv_type("hello").await;
+        alerts
+            .send(&json!({ "type": "subscribe", "since": 0 }))
+            .await;
+        assert_eq!(alerts.recv_type("error").await["code"], "unknown");
+    }
+
+    #[tokio::test]
     async fn a_settings_page_saves_and_overlays_hear_it() {
         let f = fixture("settings").await;
         let origin = format!("http://{}", f.host());

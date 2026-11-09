@@ -1,0 +1,22 @@
+{
+  "id": "cheerflow.recent",
+  "name": "Recent cheers",
+  "version": "0.1.0",
+  "protocol": 1,
+  "overlay": "overlay.html",
+  "settings_page": "settings.html",
+  "feeds": ["cheers"],
+  "size": [600, 400],
+  "remote_origins": [],
+  "defaults": {
+    "count": 5,
+    "layout": "list",
+    "show_messages": true,
+    "include_below_min": false,
+    "amount": "local",
+    "anonymous": "Someone",
+    "font_size": 28,
+    "text_color": "#ffffff",
+    "accent_color": "#f7931a"
+  }
+}

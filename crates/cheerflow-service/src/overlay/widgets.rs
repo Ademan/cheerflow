@@ -1,5 +1,6 @@
 //! The widget types the overlay serves (`browser-source.md` §3.1, §3.3):
-//! the built-ins, compiled into the binary, and the shared library files.
+//! the built-ins (alert box, recent cheers, leaderboard, goal), compiled
+//! into the binary, and the shared library files.
 //! Installed widgets come later (§3.4).
 
 use anyhow::Context;
@@ -22,7 +23,7 @@ macro_rules! files {
 }
 
 /// The library files every page may load, under `/lib/`.
-pub const LIBRARY: &[File] = files!("lib": "shell.js", "cheerflow-widget.js");
+pub const LIBRARY: &[File] = files!("lib": "shell.js", "cheerflow-widget.js", "cheerflow-form.js");
 
 /// A built-in widget type: its id and files, `widget.json` among them.
 pub struct Builtin {
@@ -30,13 +31,36 @@ pub struct Builtin {
     pub files: &'static [File],
 }
 
-pub const BUILTINS: &[Builtin] = &[Builtin {
-    id: "cheerflow.alert",
-    files: files!("widgets/cheerflow.alert":
-        "widget.json", "overlay.html", "overlay.css", "overlay.js",
-        "settings.html", "settings.css", "settings.js",
-    ),
-}];
+pub const BUILTINS: &[Builtin] = &[
+    Builtin {
+        id: "cheerflow.alert",
+        files: files!("widgets/cheerflow.alert":
+            "widget.json", "overlay.html", "overlay.css", "overlay.js",
+            "settings.html", "settings.css", "settings.js",
+        ),
+    },
+    Builtin {
+        id: "cheerflow.recent",
+        files: files!("widgets/cheerflow.recent":
+            "widget.json", "overlay.html", "overlay.css", "overlay.js",
+            "settings.html", "settings.css", "settings.js",
+        ),
+    },
+    Builtin {
+        id: "cheerflow.leaderboard",
+        files: files!("widgets/cheerflow.leaderboard":
+            "widget.json", "overlay.html", "overlay.css", "overlay.js",
+            "settings.html", "settings.css", "settings.js",
+        ),
+    },
+    Builtin {
+        id: "cheerflow.goal",
+        files: files!("widgets/cheerflow.goal":
+            "widget.json", "overlay.html", "overlay.css", "overlay.js",
+            "settings.html", "settings.css", "settings.js",
+        ),
+    },
+];
 
 /// A widget type's manifest, as far as the server reads it.
 #[derive(Debug, Clone, PartialEq)]

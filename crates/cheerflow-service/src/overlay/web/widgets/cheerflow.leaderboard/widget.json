@@ -1,0 +1,24 @@
+{
+  "id": "cheerflow.leaderboard",
+  "name": "Leaderboard",
+  "version": "0.1.0",
+  "protocol": 1,
+  "overlay": "overlay.html",
+  "settings_page": "settings.html",
+  "feeds": ["cheers"],
+  "size": [500, 500],
+  "remote_origins": [],
+  "defaults": {
+    "title": "Top cheerers",
+    "period": "month",
+    "week_start": 1,
+    "since": 0,
+    "count": 5,
+    "rank_by": "local",
+    "include_below_min": false,
+    "anonymous": "Someone",
+    "font_size": 28,
+    "text_color": "#ffffff",
+    "accent_color": "#f7931a"
+  }
+}
