@@ -356,6 +356,7 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
         commands.send(Command::Accept).await?;
     }
     println!("Type `accept`, `pause` or `quit` (or Ctrl-C).");
+    println!("Review: {}", crate::review::HELP);
     if overlay.is_some() {
         println!("Overlay: {}", crate::overlay::HELP);
     }
@@ -402,10 +403,12 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
                     "quit" => commands.send(Command::Shutdown).await?,
                     "" => {}
                     other => {
-                        let handled = match &overlay {
-                            Some(overlay) => crate::overlay::command(overlay, &parts.datadir, other).await,
-                            None => None,
-                        };
+                        let mut handled = crate::review::command(&commands, other).await;
+                        if handled.is_none()
+                            && let Some(overlay) = &overlay
+                        {
+                            handled = crate::overlay::command(overlay, &parts.datadir, other).await;
+                        }
                         match handled {
                             Some(Ok(())) => {}
                             Some(Err(error)) => println!("{error:#}"),

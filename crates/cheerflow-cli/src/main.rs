@@ -15,6 +15,7 @@ use futures_util::StreamExt;
 use nostr_sdk::prelude::*;
 
 mod overlay;
+mod review;
 mod serve;
 
 const DEFAULT_RELAY: &str = "wss://nos.lol";
