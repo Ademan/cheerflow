@@ -9,7 +9,7 @@ use cheerflow_proto::amount::Amount;
 use cheerflow_proto::currency::Currency;
 use cheerflow_proto::reply::Quote;
 use nostr::types::Timestamp;
-use rusqlite::params;
+use rusqlite::{TransactionBehavior, params};
 use serde_json::{Value, json};
 
 use crate::delivery::{self, Classification, Classified, Settings, Undelivered};
@@ -49,7 +49,9 @@ impl Ledger {
         now: Timestamp,
         grace: u64,
     ) -> anyhow::Result<Prepared> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ids: Vec<i64> = tx
             .prepare(&format!(
                 "SELECT c.id FROM credits c WHERE {UNDECIDED} ORDER BY c.id"

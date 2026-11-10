@@ -11,7 +11,7 @@ use std::path::Path;
 
 use anyhow::Context;
 use nostr::types::Timestamp;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 
 use crate::ledger::{BUSY_TIMEOUT, secs};
@@ -47,8 +47,12 @@ pub struct Alert {
 /// How an alert that was shown, or not, ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ending {
+    /// Shown (started, at least).
     Done,
+    /// The widget chose not to show it.
     Skipped,
+    /// Sent to open pages, none of which started it in time: not shown.
+    Unanswered,
 }
 
 impl Store {
@@ -127,7 +131,9 @@ impl Store {
     /// alert age. Returns how many were queued.
     pub fn enqueue(&mut self, instance: &str, now: Timestamp) -> anyhow::Result<u32> {
         self.register(instance)?;
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let from: i64 = tx.query_row(
             "SELECT alert_seq FROM overlay_instances WHERE instance = ?1",
             params![instance],
@@ -237,6 +243,16 @@ impl Store {
         )?)
     }
 
+    /// How many of `instance`'s alerts went unanswered since `since`.
+    pub fn unanswered(&self, instance: &str, since: Timestamp) -> anyhow::Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM overlay_alerts
+             WHERE instance = ?1 AND state = 'unanswered' AND ended_at >= ?2",
+            params![instance, secs(since)],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn sent(&self, id: i64, now: Timestamp) -> anyhow::Result<()> {
         self.set(id, "sent", &["queued"], "sent_at", now)
     }
@@ -265,6 +281,7 @@ impl Store {
         let state = match ending {
             Ending::Done => "done",
             Ending::Skipped => "skipped",
+            Ending::Unanswered => "unanswered",
         };
         self.conn.execute(
             "UPDATE overlay_alerts SET state = ?2, ended_at = ?3, reason = ?4

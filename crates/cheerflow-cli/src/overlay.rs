@@ -261,11 +261,14 @@ async fn summary(overlay: &Overlay) -> anyhow::Result<()> {
             1 => "open in OBS".to_owned(),
             n => format!("open in {n} places"),
         };
-        let queued = if s.alerts {
+        let mut queued = if s.alerts {
             format!(", {} alerts waiting", s.queued)
         } else {
             String::new()
         };
+        if s.unanswered > 0 {
+            queued += &format!(", {} not started in time in the last day", s.unanswered);
+        }
         println!(
             "{}  {} ({}): {open}{queued}\n  {}",
             s.instance.id, s.instance.name, s.instance.widget, s.url

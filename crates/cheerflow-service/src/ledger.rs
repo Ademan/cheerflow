@@ -19,7 +19,7 @@ use nostr::event::{EventId, UnsignedEvent};
 use nostr::key::PublicKey;
 use nostr::nips::nip01::Coordinate;
 use nostr::types::{RelayUrl, Timestamp};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
 use crate::credit::{self, Tally};
@@ -270,9 +270,12 @@ CREATE TABLE overlay_alerts (
     replay         INTEGER NOT NULL CHECK (replay IN (0, 1)),
     -- queued: waiting; sent: on its way to a page, not yet handled;
     -- handled: a page started showing it, never resent; then done, skipped
-    -- (the widget chose not to show it) or expired (not handled in time).
+    -- (the widget chose not to show it), expired (too old to show before a
+    -- page took it) or unanswered (sent to open pages, none started it in
+    -- the widget's time: not shown, not resent; the streamer can replay it).
     state          TEXT NOT NULL CHECK (state IN
-                       ('queued', 'sent', 'handled', 'done', 'skipped', 'expired')),
+                       ('queued', 'sent', 'handled', 'done', 'skipped', 'expired',
+                        'unanswered')),
     queued_at      INTEGER NOT NULL,
     expires_at     INTEGER NOT NULL,
     sent_at        INTEGER,
@@ -499,7 +502,7 @@ impl Ledger {
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
             0 => {
-                let tx = conn.transaction()?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute_batch(SCHEMA)?;
                 tx.execute_batch(DELIVERIES)?;
                 tx.execute_batch(OVERLAY)?;
@@ -514,7 +517,7 @@ impl Ledger {
             }
             1..=SCHEMA_VERSION => {
                 if version < SCHEMA_VERSION {
-                    let tx = conn.transaction()?;
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                     match version {
                         // DELIVERIES already has `stuck_since`.
                         1 => tx.execute_batch(DELIVERIES)?,
@@ -642,7 +645,9 @@ impl Ledger {
         let request_id = new.received.id.to_hex();
         let now = secs(new.reply.created_at);
 
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO requests (request_id, received_at, rumor, payer_pubkey, reply_pubkey,
                                    endpoint, amount, denomination, min_vtxo, max_vtxos, state)
@@ -765,7 +770,9 @@ impl Ledger {
     /// hash: cancelled by the app, or gone. A destination waiting for its
     /// cancel becomes cancelled; any other is left as it is.
     pub fn receive_cancelled(&mut self, payment_hash: &str, now: Timestamp) -> anyhow::Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let request_id: Option<String> = tx
             .query_row(
                 "UPDATE destinations SET state = 'cancelled', updated_at = ?2
@@ -814,7 +821,9 @@ impl Ledger {
     /// §6 step 6). Returns how many requests expired.
     pub fn expire(&mut self, now: Timestamp, grace: u64) -> anyhow::Result<u32> {
         let cutoff = secs(now) - grace as i64;
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let expired: Vec<String> = tx
             .prepare(
                 "UPDATE requests SET state = 'expired'
@@ -1023,7 +1032,9 @@ impl Ledger {
     ) -> anyhow::Result<u32> {
         let now = secs(now);
         let status = movement.status.name();
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut changed = 0;
         for part in &movement.received_on {
             let on = part.on.as_deref().unwrap_or("");
@@ -1119,7 +1130,9 @@ impl Ledger {
     /// order they arrived (`cheerflow-wallet.md` §3.9): each Lightning
     /// payment, and each VTXO of an Ark payment. Returns the new credits.
     pub fn credit(&mut self, now: Timestamp) -> anyhow::Result<Vec<Credit>> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let uncredited: Vec<(String, String, String, u64)> = tx
             .prepare(
                 "SELECT request_id, method, payment_id, sats FROM (
@@ -1266,7 +1279,9 @@ impl Ledger {
         now: Timestamp,
         grace: u64,
     ) -> anyhow::Result<Vec<(i64, Decision)>> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ids: Vec<i64> = tx
             .prepare(&format!(
                 "SELECT c.id FROM credits c WHERE {UNDELIVERED} ORDER BY c.id"
@@ -1411,7 +1426,9 @@ impl Ledger {
         alert: bool,
         now: Timestamp,
     ) -> anyhow::Result<Timestamp> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let given: Option<u64> = tx.query_row(
             "SELECT sent_created_at FROM deliveries WHERE id = ?1",
             params![id],
@@ -1454,7 +1471,9 @@ impl Ledger {
             PostOutcome::Unknown(error) => ("posting", None, Some(error.as_str())),
             PostOutcome::Failed(error) => ("failed", None, Some(error.as_str())),
         };
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let request_id: String = tx.query_row(
             "UPDATE deliveries
              SET state = ?2, remote_id = coalesce(?3, remote_id), last_error = ?4,
@@ -1482,7 +1501,9 @@ impl Ledger {
     /// Marks donations to `sink` still not posted `limit` seconds after they
     /// were prepared as stuck, once. Returns how many were newly marked.
     pub fn flag_stuck(&mut self, sink: &str, now: Timestamp, limit: u64) -> anyhow::Result<u32> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stuck: Vec<(i64, String)> = tx
             .prepare(
                 "UPDATE deliveries SET stuck_since = ?2

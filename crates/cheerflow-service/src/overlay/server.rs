@@ -83,6 +83,12 @@ pub struct Status {
 pub enum Event {
     /// OBS started or stopped streaming, as an overlay page saw it.
     Streaming { started: bool, instance: String },
+    /// No open page started an alert within the widget's time, so it
+    /// wasn't shown; `cheer` is its cheer's id, or `None` for a test.
+    Unanswered {
+        instance: String,
+        cheer: Option<String>,
+    },
     /// A task failed; it goes on.
     Failed(String),
 }
@@ -248,12 +254,14 @@ impl Overlay {
                 .send(ToHub::Count(reply))
                 .await;
             let pages = answer.await.unwrap_or(0);
-            let queued = self
-                .shared
-                .store
-                .lock()
-                .unwrap()
-                .queued(&instance.id, Timestamp::now())?;
+            let (queued, unanswered) = {
+                let store = self.shared.store.lock().unwrap();
+                let now = Timestamp::now();
+                (
+                    store.queued(&instance.id, now)?,
+                    store.unanswered(&instance.id, now - Duration::from_secs(86400))?,
+                )
+            };
             let alerts = self
                 .shared
                 .widgets
@@ -264,6 +272,7 @@ impl Overlay {
                 instance,
                 pages,
                 queued,
+                unanswered,
                 alerts,
             });
         }
@@ -287,6 +296,8 @@ pub struct Summary {
     pub pages: usize,
     /// Alerts waiting.
     pub queued: u32,
+    /// Alerts no page started in time, in the last day.
+    pub unanswered: u32,
     /// The widget shows alerts.
     pub alerts: bool,
 }
@@ -1120,9 +1131,20 @@ async fn run_hub(shared: Arc<Shared>, id: String, mut receiver: mpsc::Receiver<T
             }
             Ok(()) = feed.changed() => { feed.borrow_and_update(); }
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
-                // No answer in time: count it shown and go on.
                 if let Some(f) = in_flight.take() {
-                    end(&shared, f.alert, Ending::Done, Some("timeout"));
+                    if f.handled {
+                        // Started but never finished: shown; go on.
+                        end(&shared, f.alert, Ending::Done, Some("timeout"));
+                    } else {
+                        // Open pages, but none started it: not shown. Not
+                        // sent again either, so a broken widget can't hold
+                        // up the queue; the streamer can replay it.
+                        end(&shared, f.alert, Ending::Unanswered, Some("timeout"));
+                        let _ = shared.events.try_send(Event::Unanswered {
+                            instance: id.clone(),
+                            cheer: f.alert.and(f.message["cheer"]["id"].as_str().map(str::to_owned)),
+                        });
+                    }
                 }
             }
             _ = tick.tick() => {}
@@ -1630,6 +1652,64 @@ mod tests {
         f.status.send_replace(Status { accepting: true });
         assert_eq!(page.recv_type("status").await["accepting"], true);
         assert!(f.events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn an_alert_no_page_starts_in_time_is_unanswered_and_not_resent() {
+        let mut f = fixture("unanswered").await;
+        let source = f.dir.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            source.join("widget.json"),
+            r#"{"id": "example.slow", "name": "Slow", "version": "1", "overlay": "o.html",
+                "feeds": ["alerts"], "alert_timeout": 1}"#,
+        )
+        .unwrap();
+        std::fs::write(source.join("o.html"), "<p>slow</p>").unwrap();
+        Registry::new(&f.dir).install(&source).unwrap();
+        let instance = Instances::new(&f.dir)
+            .create("example.slow", "Slow", json!({}))
+            .unwrap();
+        let path = format!("/i/{}/{}/ws", instance.id, instance.token);
+        let origin = format!("http://{}", f.host());
+        let mut page = Client::connect(f.overlay.addr, &f.host(), &path, &origin)
+            .await
+            .unwrap();
+        page.recv_type("hello").await;
+
+        f.add_cheer(1, "first");
+        f.add_cheer(2, "second");
+        let alert = page.recv_type("alert").await;
+        assert_eq!(alert["cheer"]["name"], "first");
+        // The page never starts it: after the widget's second, the next.
+        let next = page.recv_type("alert").await;
+        assert_eq!(next["cheer"]["name"], "second");
+        let n: i64 = alert["id"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("a_")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(f.alert_state(n), "unanswered");
+        match f.events.recv().await.unwrap() {
+            Event::Unanswered {
+                instance: id,
+                cheer,
+            } => {
+                assert_eq!(
+                    (id.as_str(), cheer.as_deref()),
+                    (instance.id.as_str(), Some("c_1"))
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let summary = f.overlay.summary().await.unwrap();
+        let slow = summary
+            .iter()
+            .find(|s| s.instance.id == instance.id)
+            .unwrap();
+        assert_eq!(slow.unanswered, 1);
     }
 
     #[tokio::test]
