@@ -10,7 +10,8 @@ use std::sync::Mutex;
 use cheerflow_proto::currency::Currency;
 use nostr::types::Timestamp;
 
-use crate::delivery::{Decision, Settings};
+use crate::delivery::Settings;
+use crate::delivery::streamlabs::{self, Decision};
 use crate::ledger::{Ledger, OpenPost, PostOutcome};
 use crate::pipeline::Rates;
 use crate::reconcile::EXPIRY_GRACE;
@@ -123,7 +124,7 @@ pub async fn pass<S: Sink>(
 
     // A rate only if something may need converting.
     let quote = if ledger.has_undelivered(sink)? {
-        let currency = delivery.settings.fallback_currency();
+        let currency = streamlabs::fallback_currency(&delivery.settings);
         rates.quotes(&[currency], now).await.remove(&currency)
     } else {
         None

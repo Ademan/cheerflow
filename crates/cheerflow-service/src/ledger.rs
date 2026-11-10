@@ -23,7 +23,8 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde_json::json;
 
 use crate::credit::{self, Tally};
-use crate::delivery::{self, Decision, Undelivered};
+use crate::delivery::streamlabs::{self, Decision};
+use crate::delivery::{self, Undelivered};
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
 const SCHEMA_VERSION: i64 = 4;
@@ -1267,7 +1268,7 @@ impl Ledger {
     }
 
     /// Decides every credit with no delivery to `sink` yet, in the order
-    /// they were made (`delivery::decide`), and records each decision that
+    /// they were made (`delivery::streamlabs::decide`), and records each decision that
     /// isn't to wait: a donation to post, `pending`, or a skip. `quote` is
     /// the current rate for the settings' fallback currency, if one could be
     /// had. Returns every decision, by credit id.
@@ -1291,7 +1292,7 @@ impl Ledger {
         let mut decisions = Vec::new();
         for id in ids {
             let undelivered = undelivered(&tx, sink, id, now, grace)?;
-            let decision = delivery::decide(&undelivered, settings, quote, now);
+            let decision = streamlabs::decide(&undelivered, settings, quote, now);
             let request_id = &undelivered.credit.request_id;
             match &decision {
                 Decision::Wait(_) => {}
