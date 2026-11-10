@@ -27,7 +27,7 @@ use crate::delivery::streamlabs::{self, Decision};
 use crate::delivery::{self, Undelivered};
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -295,6 +295,18 @@ CREATE TABLE overlay_instances (
 );
 ";
 
+/// Schema version 5: what the streamer decided in the review queue
+/// (`cheerflow-wallet.md` §3.17). An unmatched payment is `attached` (its
+/// `destination_id` is then the request's Ark destination) or `kept`
+/// undelivered; a refused or stuck delivery is `marked_posted` (the streamer
+/// found it on the sink) or `dropped` (not to be posted).
+const REVIEW: &str = "
+ALTER TABLE payments ADD COLUMN review TEXT CHECK (review IN ('attached', 'kept'));
+ALTER TABLE payments ADD COLUMN reviewed_at INTEGER;
+ALTER TABLE deliveries ADD COLUMN review TEXT CHECK (review IN ('marked_posted', 'dropped'));
+ALTER TABLE deliveries ADD COLUMN reviewed_at INTEGER;
+";
+
 /// How long a connection waits for another (the overlay's) to finish
 /// writing before giving up.
 pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -507,6 +519,7 @@ impl Ledger {
                 tx.execute_batch(SCHEMA)?;
                 tx.execute_batch(DELIVERIES)?;
                 tx.execute_batch(OVERLAY)?;
+                tx.execute_batch(REVIEW)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -525,7 +538,10 @@ impl Ledger {
                         2 => tx.execute_batch(STUCK)?,
                         _ => {}
                     }
-                    tx.execute_batch(OVERLAY)?;
+                    if version < 4 {
+                        tx.execute_batch(OVERLAY)?;
+                    }
+                    tx.execute_batch(REVIEW)?;
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
                 }
@@ -1763,7 +1779,7 @@ fn find_destination(tx: &Transaction<'_>, method: Method, on: &str) -> anyhow::R
 
 /// Marks a destination paid after a successful payment, and its request paid
 /// once successful payments cover the invoice.
-fn settle(tx: &Transaction<'_>, destination: i64, now: i64) -> anyhow::Result<()> {
+pub(crate) fn settle(tx: &Transaction<'_>, destination: i64, now: i64) -> anyhow::Result<()> {
     // A Lightning payment that beat its cancel is still paid (C1), and a
     // receive marked cancelled because it left Bark's pending list may have
     // completed. A late payment leaves an expired destination expired, so
@@ -2977,7 +2993,7 @@ mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "DROP INDEX deliveries_request; DROP INDEX deliveries_open;
+                "{DROP_REVIEW} DROP INDEX deliveries_request; DROP INDEX deliveries_open;
                      DROP TABLE deliveries; {DROP_OVERLAY} PRAGMA user_version = 1;"
             ))
             .unwrap();
@@ -2995,13 +3011,42 @@ mod tests {
     const DROP_OVERLAY: &str =
         "DROP TABLE overlay_alerts; DROP TABLE overlay_instances; DROP TABLE overlay_feed;";
 
+    /// Undoes schema version 5.
+    const DROP_REVIEW: &str = "ALTER TABLE payments DROP COLUMN review;
+        ALTER TABLE payments DROP COLUMN reviewed_at;
+        ALTER TABLE deliveries DROP COLUMN review;
+        ALTER TABLE deliveries DROP COLUMN reviewed_at;";
+
+    #[test]
+    fn migrates_a_version_4_ledger() {
+        let temp = TempLedger::new("migrate-4");
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger
+            .conn
+            .execute_batch(&format!("{DROP_REVIEW} PRAGMA user_version = 4;"))
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger
+            .conn
+            .query_row(
+                "SELECT count(p.review) + count(d.review) FROM payments p, deliveries d",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(count(&ledger, "overlay_feed"), 0);
+    }
+
     #[test]
     fn migrates_a_version_3_ledger() {
         let temp = TempLedger::new("migrate-3");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         ledger
             .conn
-            .execute_batch(&format!("{DROP_OVERLAY} PRAGMA user_version = 3;"))
+            .execute_batch(&format!(
+                "{DROP_REVIEW} {DROP_OVERLAY} PRAGMA user_version = 3;"
+            ))
             .unwrap();
         drop(ledger);
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
@@ -3016,7 +3061,7 @@ mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "ALTER TABLE deliveries DROP COLUMN stuck_since; {DROP_OVERLAY}
+                "{DROP_REVIEW} ALTER TABLE deliveries DROP COLUMN stuck_since; {DROP_OVERLAY}
                      PRAGMA user_version = 2;"
             ))
             .unwrap();
@@ -3624,5 +3669,148 @@ mod tests {
         assert_eq!(store.enqueue("big", found).unwrap(), 0);
         // Still in the cheers feed, for leaderboards.
         assert_eq!(store.feed(None, None, 10).unwrap().cheers.len(), 1);
+    }
+
+    fn unmatched_ids(ledger: &Ledger) -> Vec<i64> {
+        ledger
+            .review_items()
+            .unwrap()
+            .into_iter()
+            .filter_map(|item| match item {
+                crate::review::Item::Unmatched { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_attached_payment_is_credited_and_acknowledged() {
+        let temp = TempLedger::new("review-attach");
+        let mut ledger = with_pool(&temp);
+        let (request_id, _) = invoiced(&mut ledger);
+        let later = Timestamp::from_secs(NOW + 3600);
+        ledger.expire(later, 60).unwrap();
+        // Paid to an address we never offered.
+        let stray = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-9"), 4762)],
+        );
+        ledger.record_movement(&stray, later).unwrap();
+        assert!(ledger.credit(later).unwrap().is_empty());
+        let [payment] = unmatched_ids(&ledger)[..] else {
+            panic!()
+        };
+
+        let candidates = ledger.attach_candidates(20).unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            (candidates[0].request_id.as_str(), candidates[0].why),
+            (request_id.as_str(), "expired")
+        );
+        assert!(ledger.attach(payment, "abc", later).is_err(), "too short");
+        assert_eq!(
+            ledger.attach(payment, &request_id[..12], later).unwrap(),
+            request_id
+        );
+        assert!(unmatched_ids(&ledger).is_empty());
+        assert!(ledger.attach(payment, &request_id, later).is_err(), "once");
+
+        let credited = ledger.credit(later).unwrap();
+        assert_eq!(credited.len(), 1);
+        assert_eq!(credited[0].request_id, request_id);
+        assert!(credited[0].alert);
+        let acknowledgements: i64 = ledger
+            .conn
+            .query_row(
+                "SELECT count(*) FROM outbox WHERE kind = 'acknowledgement' AND credit_id = ?1",
+                params![credited[0].id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(acknowledgements, 1);
+        // As a late payment to its own address would.
+        assert_eq!(request_state(&ledger, &request_id), "paid");
+        assert_eq!(count(&ledger, "events WHERE kind = 'review'"), 1);
+    }
+
+    #[test]
+    fn a_kept_payment_leaves_the_queue() {
+        let temp = TempLedger::new("review-keep");
+        let mut ledger = with_pool(&temp);
+        let stray = movement(1, BarkStatus::Successful, &[(Method::Ark, None, 300)]);
+        ledger.record_movement(&stray, LATER).unwrap();
+        let [payment] = unmatched_ids(&ledger)[..] else {
+            panic!()
+        };
+        ledger.keep_unmatched(payment, LATER).unwrap();
+        assert!(unmatched_ids(&ledger).is_empty());
+        assert!(ledger.keep_unmatched(payment, LATER).is_err());
+    }
+
+    fn delivery_ids(ledger: &Ledger) -> Vec<(i64, bool)> {
+        ledger
+            .review_items()
+            .unwrap()
+            .into_iter()
+            .filter_map(|item| match item {
+                crate::review::Item::Delivery { id, stuck, .. } => Some((id, stuck)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_refused_donation_can_be_edited_and_posted_again() {
+        let temp = TempLedger::new("review-refused");
+        let mut ledger = paid(&temp);
+        let delivery = mock_delivery();
+        delivery.sink.fail_next(crate::sink::MockFailure::Rejected);
+        pass(&mut ledger, &delivery, LATER);
+        let [(id, false)] = delivery_ids(&ledger)[..] else {
+            panic!()
+        };
+        let long = "n".repeat(40);
+        let fitted = ledger
+            .edit_delivery(id, crate::review::Field::Name, &long, LATER)
+            .unwrap();
+        assert_eq!(fitted.len(), 25);
+        ledger.retry_delivery(id, LATER).unwrap();
+        assert!(delivery_ids(&ledger).is_empty());
+        assert_eq!(pass(&mut ledger, &delivery, LATER).posted, 1);
+        assert_eq!(delivery.sink.posted()[0].1.name, fitted);
+        assert!(
+            ledger
+                .edit_delivery(id, crate::review::Field::Message, "x", LATER)
+                .is_err(),
+            "posted now"
+        );
+    }
+
+    #[test]
+    fn a_stuck_donation_can_be_marked_posted_or_dropped() {
+        for posted in [true, false] {
+            let temp = TempLedger::new(&format!("review-stuck-{posted}"));
+            let mut ledger = paid(&temp);
+            let delivery = mock_delivery();
+            for _ in 0..2 {
+                delivery
+                    .sink
+                    .fail_next(crate::sink::MockFailure::Unavailable);
+            }
+            pass(&mut ledger, &delivery, LATER);
+            let hour = Timestamp::from_secs(LATER.as_secs() + crate::sink::STUCK_AFTER);
+            pass(&mut ledger, &delivery, hour);
+            let [(id, true)] = delivery_ids(&ledger)[..] else {
+                panic!()
+            };
+            ledger.settle_delivery(id, posted, hour).unwrap();
+            assert!(delivery_ids(&ledger).is_empty());
+            // Settled: never posted by Cheerflow.
+            assert!(pass(&mut ledger, &delivery, hour).is_empty());
+            assert!(delivery.sink.posted().is_empty());
+            let state = delivery_state(&ledger).0;
+            assert_eq!(state, if posted { "posted" } else { "failed" });
+        }
     }
 }

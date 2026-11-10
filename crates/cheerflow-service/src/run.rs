@@ -8,7 +8,7 @@ use nostr::event::Event;
 use nostr::key::Keys;
 use nostr::types::Timestamp;
 use nostr_sdk::prelude::StreamExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::ledger::Credit;
@@ -20,6 +20,7 @@ use crate::pipeline::{Outcome, Pipeline, Rates};
 use crate::pool::{self, PoolSize};
 use crate::reconcile;
 use crate::relay::{HEARTBEAT_INTERVAL, Published, Relays};
+use crate::review::{self, Then};
 use crate::sink::{self, Delivered, Delivery, Sink};
 use crate::startup::Service;
 
@@ -28,7 +29,7 @@ use crate::startup::Service;
 pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// What the streamer, or the app, asks of the loop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Command {
     /// Publish `accepting` and answer requests.
     Accept,
@@ -36,6 +37,12 @@ pub enum Command {
     Pause,
     /// Publish `paused` and return.
     Shutdown,
+    /// Act on the review queue (`cheerflow-wallet.md` §3.17), answering on
+    /// the channel.
+    Review(
+        review::Action,
+        oneshot::Sender<anyhow::Result<review::Answer>>,
+    ),
 }
 
 /// What the loop did, for the log.
@@ -131,6 +138,17 @@ pub async fn run(
                 Some(Command::Pause) => {
                     runner.pipeline.set_paused(true);
                     runner.publish_status().await;
+                }
+                Some(Command::Review(action, reply)) => {
+                    let answer = runner.service.ledger.review(&action, Timestamp::now());
+                    let then = answer.is_ok().then(|| action.then());
+                    let _ = reply.send(answer);
+                    match then {
+                        // Credit it, acknowledge it and deliver it now.
+                        Some(Then::Credit) => runner.reconcile().await,
+                        Some(Then::Deliver) => runner.deliver().await,
+                        _ => {}
+                    }
                 }
                 Some(Command::Shutdown) | None => {
                     runner.pipeline.set_paused(true);

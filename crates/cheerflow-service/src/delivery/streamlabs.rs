@@ -164,13 +164,18 @@ pub fn decide(
 
 /// The viewer's name cut to 25 code points; under 2, or missing, is
 /// "Anonymous".
-fn donor_name(name: Option<&str>) -> String {
+pub fn donor_name(name: Option<&str>) -> String {
     let name = truncate(name.unwrap_or("").trim(), NAME_MAX);
     if name.chars().count() < NAME_MIN {
         ANONYMOUS.to_owned()
     } else {
         name
     }
+}
+
+/// A message cut to what Streamlabs takes.
+pub fn fit_message(message: &str) -> String {
+    truncate(message, MESSAGE_MAX)
 }
 
 fn truncate(text: &str, max: usize) -> String {

@@ -8,6 +8,7 @@ pub mod pipeline;
 pub mod pool;
 pub mod reconcile;
 pub mod relay;
+pub mod review;
 pub mod run;
 pub mod sink;
 pub mod startup;
