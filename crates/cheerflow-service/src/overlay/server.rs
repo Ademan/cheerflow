@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
+use super::assets;
 use super::instances::{Instance, Instances, SaveError, random, same_secret};
 use super::store::{Ending, Store};
 use super::widgets::{self, Manifest, Registry};
@@ -50,6 +51,8 @@ const MAX_MESSAGE: usize = 512 * 1024;
 pub const MAX_ASSET: usize = 25 * 1024 * 1024;
 /// How often pages are pinged.
 const PING_INTERVAL: Duration = Duration::from_secs(20);
+/// How often unused assets are looked for.
+const ASSET_SWEEP: Duration = Duration::from_secs(60 * 60);
 
 const SHELL_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; \
                          frame-src 'self'; img-src 'self'";
@@ -157,6 +160,24 @@ impl Overlay {
         for instance in shared.instances.list()? {
             shared.hub(&instance.id);
         }
+        // Unused uploads go, now and then (browser-source.md §4.5).
+        let datadir = shared.config.datadir.clone();
+        let events = shared.events.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(ASSET_SWEEP);
+            loop {
+                tick.tick().await;
+                let datadir = datadir.clone();
+                let swept = tokio::task::spawn_blocking(move || {
+                    assets::collect(&datadir, assets::GRACE, std::time::SystemTime::now())
+                })
+                .await;
+                if let Ok(Err(error)) = swept {
+                    let _ = events
+                        .try_send(Event::Failed(format!("deleting unused assets: {error:#}")));
+                }
+            }
+        });
         let app = router(shared.clone());
         let events = shared.events.clone();
         tokio::spawn(async move {
@@ -929,7 +950,7 @@ async fn upload(
 }
 
 fn assets_dir(shared: &Shared) -> PathBuf {
-    shared.config.datadir.join("overlay").join("assets")
+    assets::dir(&shared.config.datadir)
 }
 
 /// The type of an asset, by its content (`browser-source.md` §4.5); `None`

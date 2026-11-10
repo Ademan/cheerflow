@@ -7,6 +7,7 @@
 //! accepted; the server ([`server`]) reads the feed and keeps the alert
 //! queues on its own connection ([`store`]).
 
+pub mod assets;
 pub mod feed;
 pub mod instances;
 pub mod server;
