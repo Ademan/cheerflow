@@ -245,6 +245,41 @@ fn fails(value: u64, bound: u64, kind: LimitKind, exact: bool) -> bool {
     }
 }
 
+/// An amount for the viewer: `2,100 sats`, or `5.00 USD`.
+pub fn describe_amount(amount: &Amount) -> String {
+    match amount {
+        Amount::Btc(sats) => {
+            let digits = sats.get().to_string();
+            let mut grouped = String::new();
+            for (i, digit) in digits.chars().enumerate() {
+                if i > 0 && (digits.len() - i) % 3 == 0 {
+                    grouped.push(',');
+                }
+                grouped.push(digit);
+            }
+            format!("{grouped} sats")
+        }
+        Amount::Fiat(amount) => {
+            format!("{} {}", amount.to_value_string(), amount.currency().code())
+        }
+    }
+}
+
+/// A limit for the viewer: `at least 1.00 USD`, `at most 100,000 sats by
+/// Lightning`.
+pub fn describe_limit(limit: &Limit) -> String {
+    let bound = match limit.kind {
+        LimitKind::Min => "at least",
+        LimitKind::Max => "at most",
+    };
+    let method = match limit.method {
+        Some(Method::Lightning) => " by Lightning",
+        Some(Method::Ark) => " by Ark",
+        None => "",
+    };
+    format!("{bound} {}{method}", describe_amount(&limit.amount))
+}
+
 #[cfg(test)]
 mod tests {
     use cheerflow_proto::kind;
@@ -318,6 +353,22 @@ mod tests {
             read_amount("2100000000000001", Denomination::Btc),
             Err(FormError::OutOfRange)
         );
+    }
+
+    #[test]
+    fn describes_amounts_and_limits() {
+        let sats = |n| Amount::Btc(Sats::new(n).unwrap());
+        assert_eq!(describe_amount(&sats(1)), "1 sats");
+        assert_eq!(describe_amount(&sats(2_100)), "2,100 sats");
+        assert_eq!(describe_amount(&sats(1_000_000)), "1,000,000 sats");
+        let usd = read_amount("5", usd()).unwrap();
+        assert_eq!(describe_amount(&usd), "5.00 USD");
+        let limit = Limit {
+            kind: LimitKind::Max,
+            amount: sats(100_000),
+            method: Some(Method::Lightning),
+        };
+        assert_eq!(describe_limit(&limit), "at most 100,000 sats by Lightning");
     }
 
     #[test]
