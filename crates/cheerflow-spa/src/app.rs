@@ -1,15 +1,17 @@
-//! The page (`cheerflow-spa.md` §2.3), Phase D steps 1 to 3: resolve the
-//! link, show the status, take the form, send the request and wait. The
-//! invoice is shown plainly for now; verifying it and the pay screen come
-//! next (steps 4 and 5).
+//! The page (`cheerflow-spa.md` §2.3), Phase D steps 1 to 5: resolve the
+//! link, show the status, take the form, send the request and wait, check
+//! the invoice and show the pay screen. Receipts and the payments list come
+//! next (step 6).
 
 use cheerflow_payer::clock::Clock;
 use cheerflow_payer::form::{self, Precheck};
 use cheerflow_payer::link::Link;
+use cheerflow_payer::pay::{self, Countdown, Tab};
 use cheerflow_payer::resolve::{self, LiveState, Resolved};
 use cheerflow_payer::send::{self, Draft, GIVE_UP, Received, STILL_WAITING};
 use cheerflow_payer::verify::{self, Checked};
-use cheerflow_proto::amount::Denomination;
+use cheerflow_proto::amount::{Amount, Denomination};
+use cheerflow_proto::endpoint::Endpoint;
 use cheerflow_proto::method::Method;
 use cheerflow_proto::receipt::{Acknowledgement, ReceiptStatus, Statement};
 use cheerflow_proto::reply::{ErrorCode, ErrorReply, ReplyBody};
@@ -31,6 +33,14 @@ input, textarea, select { font: inherit; width: 100%; box-sizing: border-box; }
 .count { font-size: .8rem; color: #666; text-align: right; }
 code { word-break: break-all; }
 button { font: inherit; margin-top: 1rem; padding: .5rem 1rem; }
+.tabs { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: 1rem; }
+.tabs button { margin: 0; padding: .25rem .75rem; border: 1px solid #999; background: #fff; border-radius: .25rem; }
+.tabs button.chosen { background: #222; color: #fff; }
+.qr { display: block; width: 100%; max-width: 20rem; margin: 1rem auto; background: #fff; }
+.qr svg { display: block; width: 100%; height: auto; }
+.actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+.actions button { margin: 0; }
+.small { font-size: .85rem; color: #555; }
 ";
 
 #[component]
@@ -77,7 +87,12 @@ enum Phase {
     Refused(ErrorReply),
     /// The invoice failed a check that makes it unusable.
     Unusable(String),
-    Invoiced(Checked),
+    /// A checked invoice, arrived at `arrived` on the page's monotonic
+    /// clock.
+    Invoiced {
+        checked: Checked,
+        arrived: f64,
+    },
 }
 
 #[component]
@@ -95,6 +110,10 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
     let mut acknowledgements = use_signal(Vec::<Acknowledgement>::new);
     let progress = use_signal(|| None::<Progress>);
     let mut task = use_signal(|| None::<Task>);
+    // The request before a "New invoice", still listening in case it was
+    // paid just before its QR was withdrawn.
+    let mut previous = use_signal(|| None::<Task>);
+    let mut draft = use_signal(|| None::<Draft>);
 
     let methods = describe_methods(&endpoint.methods);
     let max_message = endpoint.max_len_message;
@@ -118,26 +137,41 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
         }
         problem.set(None);
         // A new cheer replaces the last one, which may still be listening.
-        if let Some(previous) = task.take() {
-            previous.cancel();
+        for running in [task.take(), previous.take()].into_iter().flatten() {
+            running.cancel();
         }
         acknowledgements.set(Vec::new());
-        let draft = Draft {
+        let new = Draft {
             amount,
             name,
             message,
             live_event: live_event.clone(),
         };
+        draft.set(Some(new.clone()));
         let running = spawn(async move {
-            run(endpoint, draft, clock, phase, acknowledgements, progress).await;
+            run(endpoint, new, clock, phase, acknowledgements, progress).await;
         });
         task.set(Some(running));
     };
     let cancel = move |_| {
-        if let Some(running) = task.take() {
+        for running in [task.take(), previous.take()].into_iter().flatten() {
             running.cancel();
         }
         phase.set(Phase::Form);
+    };
+    // The same cheer again, for a fresh invoice (§3.8).
+    let again_endpoint = endpoint.clone();
+    let new_invoice = move |_| {
+        let Some(again) = draft() else { return };
+        let endpoint = again_endpoint.clone();
+        if let Some(older) = previous.take() {
+            older.cancel();
+        }
+        previous.set(task.take());
+        let running = spawn(async move {
+            run(endpoint, again, clock, phase, acknowledgements, progress).await;
+        });
+        task.set(Some(running));
     };
 
     let busy = matches!(
@@ -214,10 +248,21 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
             button { onclick: submit, "Cheer" }
         }
 
-        Status {
-            phase: phase(),
-            rate: progress().map_or(0.0, |p| p.hashes_per_sec() / 1000.0),
-            endpoint_limits: limits_text(&endpoint),
+        if let Phase::Invoiced { checked, arrived } = phase() {
+            Pay {
+                checked,
+                arrived,
+                requested: draft().map(|draft| draft.amount),
+                ark_advice: pay::ark_advice(&endpoint),
+                clock,
+                on_new_invoice: new_invoice,
+            }
+        } else {
+            Status {
+                phase: phase(),
+                rate: progress().map_or(0.0, |p| p.hashes_per_sec() / 1000.0),
+                endpoint_limits: limits_text(&endpoint),
+            }
         }
         for ack in acknowledgements() {
             Payment { ack }
@@ -228,7 +273,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
 /// Sends the request, mining when the endpoint or the service asks, and
 /// waits for the reply, then for acknowledgements.
 async fn run(
-    endpoint: cheerflow_proto::endpoint::Endpoint,
+    endpoint: Endpoint,
     draft: Draft,
     clock: Clock,
     mut phase: Signal<Phase>,
@@ -283,7 +328,10 @@ async fn run(
                     |_| None,
                 );
                 match checked {
-                    Ok(checked) => phase.set(Phase::Invoiced(checked)),
+                    Ok(checked) => phase.set(Phase::Invoiced {
+                        checked,
+                        arrived: browser::monotonic_secs(),
+                    }),
                     Err(unusable) => {
                         pending.close().await;
                         return phase.set(Phase::Unusable(unusable.to_string()));
@@ -350,25 +398,135 @@ fn Status(phase: Phase, rate: f64, endpoint_limits: String) -> Element {
             };
             rsx! { p { class: "error", "{text}" } }
         }
-        Phase::Invoiced(checked) => {
-            let amount = cheerflow_proto::amount::Amount::Btc(checked.invoice.amount);
-            let sats = form::describe_amount(&amount);
-            rsx! {
-                h2 { "Pay {sats}" }
-                for warning in checked.warnings.iter() {
-                    p { class: if warning.is_strong() { "strong" } else { "notice" }, "{warning.text()}" }
+        // Shown by `Pay`.
+        Phase::Invoiced { .. } => rsx! {},
+    }
+}
+
+/// The pay screen (§3.8): a tab per way to pay, each with its QR, copy
+/// button and "open in wallet" link; the QR is withdrawn 30 s before the
+/// invoice expires, with a "New invoice" in its place.
+#[component]
+fn Pay(
+    checked: Checked,
+    arrived: f64,
+    requested: Option<Amount>,
+    ark_advice: Option<String>,
+    clock: Clock,
+    on_new_invoice: EventHandler<()>,
+) -> Element {
+    let tabs = pay::tabs(&checked);
+    let mut chosen = use_signal(|| None::<Tab>);
+    let mut copied = use_signal(|| None::<Tab>);
+    let mut now = use_signal(browser::monotonic_secs);
+    use_future(move || async move {
+        loop {
+            browser::sleep(1000).await;
+            now.set(browser::monotonic_secs());
+        }
+    });
+
+    let tab = chosen()
+        .filter(|tab| tabs.contains(tab))
+        .or(tabs.first().copied());
+    let destination = tab.and_then(|tab| pay::destination(&checked, tab));
+    let countdown = Countdown::new(&checked, arrived);
+    let payable = countdown.payable(now());
+    let sats = form::describe_amount(&Amount::Btc(checked.invoice.amount));
+    let in_currency = requested
+        .filter(|amount| matches!(amount, Amount::Fiat(_)))
+        .map(|amount| form::describe_amount(&amount));
+    let quote = in_currency.as_ref().and_then(|_| {
+        let currency = match requested? {
+            Amount::Fiat(fiat) => fiat.currency(),
+            Amount::Btc(_) => return None,
+        };
+        let quote = checked
+            .invoice
+            .quotes
+            .iter()
+            .find(|q| q.currency == currency)?;
+        Some(pay::describe_quote(quote, clock.current()))
+    });
+    let description = match tab {
+        Some(Tab::Combined | Tab::Lightning) => {
+            checked.lightning.as_ref().and_then(pay::bolt11_description)
+        }
+        _ => None,
+    };
+    let advice = match tab {
+        Some(Tab::Combined | Tab::Ark(_)) => ark_advice,
+        _ => None,
+    };
+    let qr = destination.as_ref().and_then(|d| qr_svg(&d.qr));
+
+    rsx! {
+        h2 { "Pay {sats}" }
+        if let Some(in_currency) = in_currency {
+            p { "That's {in_currency}." }
+        }
+        if let Some(quote) = quote {
+            p { class: "small", "Streamer's rate: {quote}" }
+        }
+        for warning in checked.warnings.iter() {
+            p { class: if warning.is_strong() { "strong" } else { "notice" }, "{warning.text()}" }
+        }
+        if !payable {
+            p { class: "notice", "This invoice is about to expire. Get a new one to pay." }
+            button { onclick: move |_| on_new_invoice.call(()), "New invoice" }
+        } else if let (Some(tab), Some(destination)) = (tab, destination) {
+            if tabs.len() > 1 {
+                div { class: "tabs",
+                    for each in tabs.iter().copied() {
+                        button {
+                            class: if each == tab { "chosen" },
+                            onclick: move |_| chosen.set(Some(each)),
+                            "{each.label(&checked)}"
+                        }
+                    }
                 }
-                if let Some(bolt11) = &checked.lightning {
-                    p { "Lightning:" }
-                    p { code { "{bolt11.as_str()}" } }
+            }
+            if let Some(svg) = qr {
+                div { class: "qr", dangerous_inner_html: "{svg}" }
+            }
+            p { class: "small", "Time left to pay: {countdown.describe(now())}" }
+            if let Some(description) = description {
+                p { class: "small", "Your wallet should show: {description}" }
+            }
+            if let Some(advice) = advice {
+                p { class: "notice", "{advice}" }
+            }
+            p { code { "{destination.copy}" } }
+            div { class: "actions",
+                button {
+                    onclick: move |_| {
+                        let text = destination.copy.clone();
+                        spawn(async move {
+                            if browser::copy(&text).await {
+                                copied.set(Some(tab));
+                            }
+                        });
+                    },
+                    "Copy"
                 }
-                for ark in checked.ark.iter() {
-                    p { "Ark:" }
-                    p { code { "{ark.address}" } }
+                a { href: "{destination.open}", "Open in wallet" }
+                if copied() == Some(tab) {
+                    span { class: "small", "Copied." }
                 }
             }
         }
     }
+}
+
+/// `text` as an SVG QR code.
+fn qr_svg(text: &str) -> Option<String> {
+    let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::M).ok()?;
+    Some(
+        code.render::<qrcode::render::svg::Color>()
+            .min_dimensions(256, 256)
+            .quiet_zone(true)
+            .build(),
+    )
 }
 
 #[component]
@@ -402,7 +560,7 @@ fn describe_methods(methods: &[Method]) -> String {
     .to_owned()
 }
 
-fn limits_text(endpoint: &cheerflow_proto::endpoint::Endpoint) -> String {
+fn limits_text(endpoint: &Endpoint) -> String {
     let limits: Vec<String> = endpoint.limits.iter().map(form::describe_limit).collect();
     if limits.is_empty() {
         String::new()

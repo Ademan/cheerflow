@@ -56,6 +56,33 @@ pub async fn clock() -> Clock {
     }
 }
 
+/// The page's monotonic clock, in seconds: unaffected by changes to the
+/// local clock.
+pub fn monotonic_secs() -> f64 {
+    web_sys::window()
+        .and_then(|window| window.performance())
+        .map_or(0.0, |performance| performance.now() / 1000.0)
+}
+
+/// Waits `ms` milliseconds.
+pub async fn sleep(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        if let Some(window) = web_sys::window() {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+        }
+    });
+    let _ = JsFuture::from(promise).await;
+}
+
+/// Copies `text` to the clipboard. `false` if the browser refused.
+pub async fn copy(text: &str) -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let promise = window.navigator().clipboard().write_text(text);
+    JsFuture::from(promise).await.is_ok()
+}
+
 /// Mines in Web Workers, started on first use and kept for retries.
 pub struct WorkerMiner {
     pool: Option<PowPool>,

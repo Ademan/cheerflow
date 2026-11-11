@@ -30,8 +30,10 @@ universal-time = "0.3"
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
 web-sys = { workspace = true, features = [
+    "Clipboard",
     "Headers",
     "Location",
+    "Navigator",
     "Performance",
     "RequestCache",
     "RequestInit",
