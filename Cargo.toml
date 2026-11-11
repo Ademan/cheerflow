@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/cheerflow-cli",
+    "crates/cheerflow-payer",
     "crates/cheerflow-proto",
     "crates/cheerflow-rates",
     "crates/cheerflow-service",
@@ -13,6 +14,7 @@ members = [
 
 [workspace.dependencies]
 # Internal
+cheerflow-payer = { path = "crates/cheerflow-payer" }
 cheerflow-proto = { path = "crates/cheerflow-proto" }
 cheerflow-rates = { path = "crates/cheerflow-rates" }
 cheerflow-service = { path = "crates/cheerflow-service" }
@@ -32,6 +34,9 @@ lightning-invoice = "0.34.1"
 secp256k1 = { version = "0.30.0", default-features = false, features = ["alloc"] }
 nostr = { version = "0.45.5", default-features = false, features = ["std", "os-rng", "nip59"] }
 nostr-sdk = "0.45.4"
+# Sleeping and timeouts that work natively and in the browser, as nostr-sdk
+# does them.
+async-utility = "0.3.2"
 
 # UI
 dioxus = "0.7.10"

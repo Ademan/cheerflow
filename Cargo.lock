@@ -1104,6 +1104,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cheerflow-payer"
+version = "0.1.0"
+dependencies = [
+ "async-utility",
+ "cheerflow-proto",
+ "futures-util",
+ "nostr",
+ "nostr-pow",
+ "nostr-sdk",
+ "tokio",
+]
+
+[[package]]
 name = "cheerflow-proto"
 version = "0.1.0"
 dependencies = [
@@ -1137,6 +1150,7 @@ dependencies = [
  "bark-wallet",
  "bip39",
  "bitcoin",
+ "cheerflow-payer",
  "cheerflow-proto",
  "cheerflow-rates",
  "dirs 7.0.0",
