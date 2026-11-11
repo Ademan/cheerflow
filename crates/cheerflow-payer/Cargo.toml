@@ -5,13 +5,14 @@ edition = "2024"
 
 [dependencies]
 async-utility = { workspace = true }
+bip321 = { workspace = true }
 bitcoin = { workspace = true }
 cheerflow-proto = { workspace = true }
 futures-util = { workspace = true }
+lightning-invoice = { workspace = true }
 nostr = { workspace = true }
 nostr-pow = { workspace = true }
 nostr-sdk = { workspace = true }
 
 [dev-dependencies]
-lightning-invoice = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }

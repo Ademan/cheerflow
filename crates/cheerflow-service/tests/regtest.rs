@@ -1380,6 +1380,33 @@ async fn a_payer_cheers_from_a_link() {
         check(Network::Bitcoin).warnings,
         [cheerflow_payer::verify::Warning::Network]
     );
+    // The pay screen: the combined QR first, carrying both destinations,
+    // and the memo the viewer's wallet shows.
+    {
+        use cheerflow_payer::pay::{self, Tab};
+        assert_eq!(
+            pay::tabs(&checked),
+            [Tab::Combined, Tab::Lightning, Tab::Ark(0)]
+        );
+        let bolt11 = checked.lightning.as_ref().unwrap();
+        let combined = pay::destination(&checked, Tab::Combined).unwrap().qr;
+        assert_eq!(
+            combined,
+            format!(
+                "bitcoin:?amount=0.000021&lightning={}&ark={}",
+                bolt11.as_str(),
+                checked.ark[0].address
+            )
+        );
+        assert!(
+            pay::bolt11_description(bolt11).is_some_and(|memo| memo.starts_with("Cheer for ")),
+            "{bolt11:?}"
+        );
+        assert_eq!(
+            pay::ark_advice(&resolved.endpoint).as_deref(),
+            Some("Pay from Ark in one payment.")
+        );
+    }
 
     // Paid by Ark: acknowledged, with a receipt, once credited. The payer's
     // wallet may send several VTXOs, credited one pass at a time; for the

@@ -82,6 +82,8 @@ impl Warning {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checked {
     pub invoice: Invoice,
+    /// The reply's `created_at`.
+    pub created_at: Timestamp,
     /// The Lightning invoice, unless hidden.
     pub lightning: Option<Bolt11>,
     /// The Ark addresses, unless hidden.
@@ -169,6 +171,7 @@ pub fn check(
     }
     Ok(Checked {
         invoice,
+        created_at,
         lightning,
         ark,
         warnings,
@@ -208,7 +211,7 @@ fn deviates(quoted: Rate, own: Rate) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use bitcoin::hashes::{Hash, sha256};
@@ -221,7 +224,7 @@ mod tests {
     use crate::form::read_amount;
     use crate::{signed, test_keys};
 
-    const CREATED: u64 = 1_761_068_700;
+    pub(crate) const CREATED: u64 = 1_761_068_700;
 
     fn bolt11(network: LnNetwork, sats: u64) -> Bolt11 {
         let secp = Secp256k1::new();
@@ -267,11 +270,18 @@ mod tests {
     }
 
     fn endpoint(methods: &[&str]) -> Endpoint {
+        let method_tags: Vec<[&str; 2]> = methods.iter().map(|m| ["method", *m]).collect();
+        let tags: Vec<&[&str]> = method_tags.iter().map(|t| t.as_slice()).collect();
+        endpoint_with(&tags)
+    }
+
+    /// An endpoint with `extra` tags besides its address, service key and
+    /// relay.
+    pub(crate) fn endpoint_with(extra: &[&[&str]]) -> Endpoint {
         let service = test_keys(2).public_key().to_hex();
         let p = ["p", service.as_str(), "", "service"];
         let mut tags: Vec<&[&str]> = vec![&["d", ""], &p, &["relay", "wss://relay.example"]];
-        let method_tags: Vec<[&str; 2]> = methods.iter().map(|m| ["method", *m]).collect();
-        tags.extend(method_tags.iter().map(|t| t.as_slice()));
+        tags.extend_from_slice(extra);
         cheerflow_proto::endpoint::Endpoint::from_event(&signed(
             &test_keys(1),
             kind::ENDPOINT,
@@ -283,6 +293,11 @@ mod tests {
 
     fn usd_amount(value: &str) -> Amount {
         read_amount(value, Denomination::Fiat(usd())).unwrap()
+    }
+
+    /// The good invoice, checked for a $2.10 request.
+    pub(crate) fn checked() -> Checked {
+        run(invoice(), &usd_amount("2.10"), &["lightning", "ark"]).unwrap()
     }
 
     fn run(invoice: Invoice, requested: &Amount, methods: &[&str]) -> Result<Checked, Unusable> {

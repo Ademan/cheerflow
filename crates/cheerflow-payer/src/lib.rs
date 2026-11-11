@@ -7,6 +7,7 @@
 pub mod clock;
 pub mod form;
 pub mod link;
+pub mod pay;
 pub mod pow;
 pub mod resolve;
 pub mod send;
