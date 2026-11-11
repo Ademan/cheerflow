@@ -8,10 +8,11 @@ use cheerflow_payer::form::{self, Precheck};
 use cheerflow_payer::link::Link;
 use cheerflow_payer::resolve::{self, LiveState, Resolved};
 use cheerflow_payer::send::{self, Draft, GIVE_UP, Received, STILL_WAITING};
+use cheerflow_payer::verify::{self, Checked};
 use cheerflow_proto::amount::Denomination;
 use cheerflow_proto::method::Method;
 use cheerflow_proto::receipt::{Acknowledgement, ReceiptStatus, Statement};
-use cheerflow_proto::reply::{ErrorCode, ErrorReply, Invoice, ReplyBody};
+use cheerflow_proto::reply::{ErrorCode, ErrorReply, ReplyBody};
 use dioxus::core::Task;
 use dioxus::prelude::*;
 use nostr_pow_worker::Progress;
@@ -25,6 +26,8 @@ input, textarea, select { font: inherit; width: 100%; box-sizing: border-box; }
 .row { display: flex; gap: .5rem; } .row input { flex: 1; } .row select { width: auto; }
 .notice { background: #fff4d6; padding: .5rem .75rem; border-radius: .25rem; }
 .error { color: #a00; }
+.strong { background: #fde2e2; color: #800; padding: .5rem .75rem; border-radius: .25rem; }
+.test { background: #222; color: #fff; padding: .25rem .75rem; text-align: center; }
 .count { font-size: .8rem; color: #666; text-align: right; }
 code { word-break: break-all; }
 button { font: inherit; margin-top: 1rem; padding: .5rem 1rem; }
@@ -47,8 +50,12 @@ pub fn App() -> Element {
             Cheer { link: link.clone(), clock: *clock, resolved: resolved.clone() }
         },
     };
+    let network = browser::network();
     rsx! {
         style { {STYLE} }
+        if network != bitcoin::Network::Bitcoin {
+            p { class: "test", "Test build: {network}. Payments here aren't real bitcoin." }
+        }
         h1 { "Cheer" }
         {body}
     }
@@ -58,13 +65,19 @@ pub fn App() -> Element {
 #[derive(Clone, Debug, PartialEq)]
 enum Phase {
     Form,
-    Mining { bits: u8 },
+    Mining {
+        bits: u8,
+    },
     Sending,
-    Waiting { still: bool },
+    Waiting {
+        still: bool,
+    },
     GaveUp,
     Failed(String),
     Refused(ErrorReply),
-    Invoiced(Invoice),
+    /// The invoice failed a check that makes it unusable.
+    Unusable(String),
+    Invoiced(Checked),
 }
 
 #[component]
@@ -104,6 +117,10 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
             return problem.set(Some(format!("The streamer takes cheers of {limit}.")));
         }
         problem.set(None);
+        // A new cheer replaces the last one, which may still be listening.
+        if let Some(previous) = task.take() {
+            previous.cancel();
+        }
         acknowledgements.set(Vec::new());
         let draft = Draft {
             amount,
@@ -256,7 +273,22 @@ async fn run(
                 return phase.set(Phase::Refused(error));
             }
             ReplyBody::Invoice(invoice) => {
-                phase.set(Phase::Invoiced(invoice));
+                // The page's own rates come with step 7.
+                let checked = verify::check(
+                    invoice,
+                    reply.created_at,
+                    &draft.amount,
+                    &endpoint,
+                    browser::network(),
+                    |_| None,
+                );
+                match checked {
+                    Ok(checked) => phase.set(Phase::Invoiced(checked)),
+                    Err(unusable) => {
+                        pending.close().await;
+                        return phase.set(Phase::Unusable(unusable.to_string()));
+                    }
+                }
                 // Acknowledgements, while the page is open (§3.9).
                 loop {
                     if let Some(Received::Acknowledgement(ack)) =
@@ -297,7 +329,7 @@ fn Status(phase: Phase, rate: f64, endpoint_limits: String) -> Element {
                 "The streamer may not be accepting cheers right now. Try again in a moment."
             }
         },
-        Phase::Failed(error) => rsx! { p { class: "error", "{error}" } },
+        Phase::Failed(error) | Phase::Unusable(error) => rsx! { p { class: "error", "{error}" } },
         Phase::Refused(error) => {
             let text = match &error.code {
                 ErrorCode::Busy => match error.retry_after {
@@ -318,15 +350,19 @@ fn Status(phase: Phase, rate: f64, endpoint_limits: String) -> Element {
             };
             rsx! { p { class: "error", "{text}" } }
         }
-        Phase::Invoiced(invoice) => {
-            let sats = form::describe_amount(&cheerflow_proto::amount::Amount::Btc(invoice.amount));
+        Phase::Invoiced(checked) => {
+            let amount = cheerflow_proto::amount::Amount::Btc(checked.invoice.amount);
+            let sats = form::describe_amount(&amount);
             rsx! {
                 h2 { "Pay {sats}" }
-                if let Some(bolt11) = &invoice.bolt11 {
+                for warning in checked.warnings.iter() {
+                    p { class: if warning.is_strong() { "strong" } else { "notice" }, "{warning.text()}" }
+                }
+                if let Some(bolt11) = &checked.lightning {
                     p { "Lightning:" }
                     p { code { "{bolt11.as_str()}" } }
                 }
-                for ark in invoice.ark.iter() {
+                for ark in checked.ark.iter() {
                     p { "Ark:" }
                     p { code { "{ark.address}" } }
                 }

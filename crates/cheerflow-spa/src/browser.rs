@@ -12,6 +12,17 @@ const BOOTSTRAP: Asset = asset!("/assets/nostr-pow-worker/bootstrap.js");
 const GLUE: Asset = asset!("/assets/nostr-pow-worker/nostr_pow_worker.js");
 const WASM: Asset = asset!("/assets/nostr-pow-worker/nostr_pow_worker_bg.wasm");
 
+/// The network the page is built for: `CHEERFLOW_NETWORK` at build time
+/// (`bitcoin`, `signet`, `testnet`, `testnet4` or `regtest`), mainnet if
+/// unset. A build setting, not a link parameter, so a link can't turn off
+/// the test-network warning.
+pub fn network() -> bitcoin::Network {
+    match option_env!("CHEERFLOW_NETWORK") {
+        Some(name) => name.parse().expect("CHEERFLOW_NETWORK names a network"),
+        None => bitcoin::Network::Bitcoin,
+    }
+}
+
 /// The page's query string, e.g. `?e=naddr1…`.
 pub fn query() -> String {
     web_sys::window()

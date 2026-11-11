@@ -8,6 +8,7 @@ cheerflow-payer = { workspace = true }
 cheerflow-proto = { workspace = true }
 cheerflow-rates = { workspace = true }
 ark-lib = { workspace = true, features = ["wasm-web"] }
+bitcoin = { workspace = true }
 bip321 = { workspace = true }
 dioxus = { workspace = true }
 js-sys = { workspace = true }
