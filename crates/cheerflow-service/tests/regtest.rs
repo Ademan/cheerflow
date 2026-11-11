@@ -1234,3 +1234,153 @@ async fn the_service_runs() {
         "{counted} sats counted, {posts:?}"
     );
 }
+
+/// The payer side, as the cheer page runs it (`cheerflow-payer`): the link
+/// resolved from the relay, a USD request with the endpoint's proof of
+/// work, its invoice, then the payment's acknowledgement and receipt.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn a_payer_cheers_from_a_link() {
+    use cheerflow_payer::clock::Clock;
+    use cheerflow_payer::form::{self, Precheck};
+    use cheerflow_payer::link::Link;
+    use cheerflow_payer::pow::BlockingMiner;
+    use cheerflow_payer::resolve;
+    use cheerflow_payer::send::{self, Draft, GIVE_UP, Received};
+    use nostr::nips::nip19::{Nip19Coordinate, ToBech32};
+
+    let dir = TempDir::new("payer");
+    let datadir = dir.0.join("bark");
+    let service_keys = Keys::generate();
+    let size = PoolSize::new(2, 2, 250).unwrap();
+    drop(wallet::create_with(&datadir, &setup()).await.unwrap());
+    let (service, _) = startup::start(&datadir, &setup(), service_keys.public_key(), size)
+        .await
+        .unwrap();
+
+    let usd = cheerflow_proto::amount::Denomination::parse("USD").unwrap();
+    let identity = Keys::generate();
+    let endpoint = Endpoint {
+        identity: identity.public_key(),
+        created_at: Timestamp::now(),
+        identifier: "main".to_owned(),
+        service: service_keys.public_key(),
+        relays: vec![relay_url()],
+        methods: vec![Method::Lightning, Method::Ark],
+        limits: Vec::new(),
+        min_vtxo: Some(VTXO_LIMITS.min),
+        max_vtxos: VTXO_LIMITS.max,
+        currency: Some(usd),
+        max_len_message: Some(500),
+        max_len_name: Some(50),
+        pow: Some(8),
+        expiration: None,
+        description: String::new(),
+    };
+    let event = identity.sign_event(endpoint.to_unsigned()).unwrap();
+    let publisher = viewer(&Keys::generate()).await;
+    publisher
+        .send_event(&event)
+        .to([relay_url()])
+        .await
+        .unwrap();
+    publisher.shutdown().await;
+    let started = Timestamp::from_secs(Timestamp::now().as_secs() - 1);
+    let mut pipeline = Pipeline::new(service_keys.clone(), pipeline::Settings::default(), started);
+    pipeline.add_endpoint(&event).unwrap();
+
+    let (commands, command_receiver) = tokio::sync::mpsc::channel(8);
+    let (report_sender, _reports) = tokio::sync::mpsc::channel(256);
+    let delivery = Delivery {
+        sink: MockSink::new(),
+        settings: Settings {
+            currency: None,
+            alert_age: ALERT_AGE,
+            salt: [5; 32],
+        },
+    };
+    let running = tokio::spawn(run::run(
+        service,
+        service_keys.clone(),
+        pipeline,
+        UsdRates,
+        delivery,
+        None,
+        size,
+        command_receiver,
+        report_sender,
+    ));
+    commands.send(run::Command::Accept).await.unwrap();
+
+    // The link, as `serve` prints it, resolved from the relay.
+    let naddr = Nip19Coordinate::new(endpoint.coordinate(), [relay_url()])
+        .to_bech32()
+        .unwrap();
+    let link = Link::parse(&format!("?e={naddr}")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(25);
+    let resolved = loop {
+        let resolved = resolve::resolve(&link, Timestamp::now()).await.unwrap();
+        if resolved.accepting {
+            break resolved;
+        }
+        assert!(Instant::now() < deadline, "never accepting");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert_eq!(resolved.endpoint, endpoint);
+    assert_eq!(resolved.live, None);
+
+    // The form, then the request.
+    let amount = form::read_amount("2.1", usd).unwrap();
+    assert_eq!(
+        form::precheck(&resolved.endpoint, &amount, |_| None),
+        Precheck::Send
+    );
+    let (name, message) = form::check_text(&resolved.endpoint, " Ada ", "gm").unwrap();
+    let draft = Draft {
+        amount,
+        name,
+        message,
+        live_event: None,
+    };
+    let mut pending = send::send(
+        &resolved.endpoint,
+        &draft,
+        Clock::default(),
+        None,
+        &mut BlockingMiner,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending.accepted, vec![relay_url()]);
+    let Some(Received::Reply(reply)) = pending.next(GIVE_UP).await else {
+        panic!("no reply");
+    };
+    let ReplyBody::Invoice(invoice) = reply.body else {
+        panic!("not an invoice: {reply:?}");
+    };
+    // 2.10 USD at 100,000 USD per BTC.
+    assert_eq!(invoice.amount.get(), 2_100);
+
+    // Paid by Ark: acknowledged, with a receipt, once credited.
+    pay_ark(&invoice.ark[0].address, 2_100);
+    let receipt = loop {
+        match pending.next(Duration::from_secs(30)).await {
+            Some(Received::Acknowledgement(ack)) => {
+                if let Some(Ok(receipt)) = ack.receipt()
+                    && receipt.status == ReceiptStatus::Accepted
+                {
+                    break receipt;
+                }
+            }
+            Some(Received::Reply(reply)) => panic!("a second reply: {reply:?}"),
+            None => panic!("no acknowledgement in time"),
+        }
+    };
+    assert_eq!(receipt.request, pending.request);
+    assert_eq!(receipt.total.get(), 2_100);
+    pending.close().await;
+
+    commands.send(run::Command::Shutdown).await.unwrap();
+    let service = running.await.unwrap().unwrap();
+    service.wallet.stop_daemon_wait().await.unwrap();
+}

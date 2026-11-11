@@ -22,4 +22,5 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "net", "io-util"] }
 
 [dev-dependencies]
+cheerflow-payer = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
