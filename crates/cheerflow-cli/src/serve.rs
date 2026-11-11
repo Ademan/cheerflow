@@ -88,6 +88,10 @@ pub struct Args {
     /// The overlay's port; OBS URLs name it
     #[arg(long, default_value_t = DEFAULT_PORT)]
     overlay_port: u16,
+    /// Where the cheer page is hosted, for the cheer link: any static host,
+    /// or the streamer's own. The default is `dx serve`'s, for development
+    #[arg(long, default_value = "http://localhost:8080/")]
+    spa_url: String,
 }
 
 /// `cheerflow streamlabs-connect`.
@@ -166,6 +170,10 @@ pub async fn connect(datadir: &Path, args: ConnectArgs) -> anyhow::Result<()> {
 pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
     let setup = Setup::signet();
     // Before starting anything.
+    anyhow::ensure!(
+        args.spa_url.starts_with("https://") || args.spa_url.starts_with("http://"),
+        "--spa-url must be an http(s) URL"
+    );
     let account = if args.streamlabs {
         Some(
             Account::load(datadir)?
@@ -245,7 +253,7 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
     publish_endpoint(&derived.service, &event, &args.relays).await?;
     let naddr = Nip19Coordinate::new(endpoint.coordinate(), args.relays.clone()).to_bech32()?;
     println!("Endpoint: {naddr}");
-    println!("Donation link: https://<spa host>/?e={naddr}");
+    println!("Cheer link: {}", cheer_link(&args.spa_url, &naddr));
 
     let settings = pipeline::Settings {
         streamer: args.name,
@@ -499,4 +507,10 @@ fn print_report(report: &Report) {
         }
         Report::Failed { task, error } => println!("[{now}] {task} failed: {error}"),
     }
+}
+
+/// The link viewers open: the page at `base` with the endpoint's naddr.
+fn cheer_link(base: &str, naddr: &str) -> String {
+    let separator = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{separator}e={naddr}")
 }
