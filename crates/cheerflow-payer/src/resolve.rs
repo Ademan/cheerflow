@@ -273,7 +273,11 @@ fn live_filter(live: &Coordinate) -> Vec<Filter> {
 
 /// Events matching `filters` from `relays`, adding them to the client.
 /// Relays that fail are skipped: the others may have what's needed.
-async fn fetch(client: &Client, relays: &[RelayUrl], filters: Vec<Filter>) -> Vec<Event> {
+pub(crate) async fn fetch(
+    client: &Client,
+    relays: &[RelayUrl],
+    filters: Vec<Filter>,
+) -> Vec<Event> {
     for relay in relays {
         let _ = client.add_relay(relay).await;
     }

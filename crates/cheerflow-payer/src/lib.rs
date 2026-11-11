@@ -1,12 +1,15 @@
 //! The payer side of the Cheerflow protocol (nip-XX), as the cheer page
 //! (`cheerflow-spa`) needs it, without any UI: reading a cheer link,
 //! resolving the endpoint and status, checking the form, and sending a
-//! request and waiting for its reply. Builds natively, so it is tested
-//! natively, and for the browser.
+//! request and waiting for its reply, checking the invoice, the pay screen,
+//! what the acknowledgements add up to, and the local payment history.
+//! Builds natively, so it is tested natively, and for the browser.
 
 pub mod clock;
 pub mod form;
+pub mod history;
 pub mod link;
+pub mod outcome;
 pub mod pay;
 pub mod pow;
 pub mod resolve;

@@ -67,13 +67,19 @@ pub struct Destination {
     pub open: String,
 }
 
-/// What `tab` offers, if `checked` has it.
-pub fn destination(checked: &Checked, tab: Tab) -> Option<Destination> {
-    let amount = checked.invoice.amount;
+/// What `tab` offers, if `checked` has it, for `due`: the invoice's
+/// amount, or what is left of it after a partial payment.
+pub fn destination(checked: &Checked, tab: Tab, due: Sats) -> Option<Destination> {
+    let amount = due;
     match tab {
         Tab::Combined => {
             let ark: Vec<&str> = checked.ark.iter().map(|a| a.address.as_str()).collect();
-            let uri = bip321_uri(amount, checked.lightning.as_ref(), &ark);
+            // A Lightning invoice is for its own amount: only offered whole.
+            let lightning = checked
+                .lightning
+                .as_ref()
+                .filter(|_| due == checked.invoice.amount);
+            let uri = bip321_uri(amount, lightning, &ark);
             Some(Destination {
                 qr: uri.clone(),
                 copy: uri.clone(),
@@ -272,7 +278,7 @@ mod tests {
     fn the_combined_uri_carries_every_destination() {
         let checked = checked();
         let bolt11 = checked.lightning.as_ref().unwrap().as_str();
-        let combined = destination(&checked, Tab::Combined).unwrap();
+        let combined = destination(&checked, Tab::Combined, checked.invoice.amount).unwrap();
         assert_eq!(
             combined.qr,
             format!("bitcoin:?amount=0.000021&lightning={bolt11}&ark=ark1example")
@@ -289,14 +295,17 @@ mod tests {
     fn single_tabs_carry_their_destination() {
         let checked = checked();
         let bolt11 = checked.lightning.as_ref().unwrap().as_str();
-        let lightning = destination(&checked, Tab::Lightning).unwrap();
+        let lightning = destination(&checked, Tab::Lightning, checked.invoice.amount).unwrap();
         assert_eq!(lightning.qr, bolt11.to_uppercase());
         assert_eq!(lightning.copy, bolt11);
         assert_eq!(lightning.open, format!("lightning:{bolt11}"));
-        let ark = destination(&checked, Tab::Ark(0)).unwrap();
+        let ark = destination(&checked, Tab::Ark(0), checked.invoice.amount).unwrap();
         assert_eq!(ark.qr, "ark1example");
         assert_eq!(ark.open, "bitcoin:?amount=0.000021&ark=ark1example");
-        assert_eq!(destination(&checked, Tab::Ark(1)), None);
+        assert_eq!(
+            destination(&checked, Tab::Ark(1), checked.invoice.amount),
+            None
+        );
     }
 
     #[test]

@@ -1356,7 +1356,7 @@ async fn a_payer_cheers_from_a_link() {
     let Some(Received::Reply(reply)) = pending.next(GIVE_UP).await else {
         panic!("no reply");
     };
-    let ReplyBody::Invoice(invoice) = reply.body else {
+    let ReplyBody::Invoice(invoice) = reply.body.clone() else {
         panic!("not an invoice: {reply:?}");
     };
     // 2.10 USD at 100,000 USD per BTC.
@@ -1389,7 +1389,9 @@ async fn a_payer_cheers_from_a_link() {
             [Tab::Combined, Tab::Lightning, Tab::Ark(0)]
         );
         let bolt11 = checked.lightning.as_ref().unwrap();
-        let combined = pay::destination(&checked, Tab::Combined).unwrap().qr;
+        let combined = pay::destination(&checked, Tab::Combined, invoice.amount)
+            .unwrap()
+            .qr;
         assert_eq!(
             combined,
             format!(
@@ -1412,9 +1414,11 @@ async fn a_payer_cheers_from_a_link() {
     // wallet may send several VTXOs, credited one pass at a time; for the
     // pilot all of them count.
     pay_ark(&invoice.ark[0].address, 2_100);
+    let mut acks = Vec::new();
     let (receipt, counted) = loop {
         match pending.next(Duration::from_secs(30)).await {
             Some(Received::Acknowledgement(ack)) => {
+                acks.push(ack.clone());
                 let received: u64 = ack.payments.iter().map(|p| p.amount.get()).sum();
                 if let Some(Ok(receipt)) = ack.receipt()
                     && receipt.status == ReceiptStatus::Accepted
@@ -1429,7 +1433,50 @@ async fn a_payer_cheers_from_a_link() {
     };
     assert_eq!(receipt.request, pending.request);
     assert_eq!((receipt.total.get(), counted.get()), (2_100, 2_100));
+
+    // What the page makes of them: accepted, with the receipt to save, and
+    // nothing left to pay.
+    use cheerflow_payer::history::{self, Entry};
+    use cheerflow_payer::outcome::{self, Outcome};
+    let outcome = Outcome::of(&acks).unwrap();
+    assert!(outcome.accepted(), "{outcome:?}");
+    assert_eq!(outcome.problems, Vec::<String>::new());
+    assert_eq!(outcome.receipt.as_ref().unwrap().0, receipt);
+    let payable = outcome::payable(&checked, Some(&outcome), &resolved.endpoint);
+    assert!(payable.checked.lightning.is_none() && payable.checked.ark.is_empty());
+
+    // Later, from the history: "check for receipts" finds them again with
+    // the reply key alone, the page having closed.
+    let mut entry = Entry {
+        request: pending.request.to_hex(),
+        endpoint: naddr.to_string(),
+        streamer: resolved.endpoint.description.clone(),
+        service: resolved.endpoint.service.to_hex(),
+        relays: resolved
+            .endpoint
+            .relays
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        sent_at: Timestamp::now().as_secs(),
+        name: draft.name.clone(),
+        message: draft.message.clone(),
+        requested: "2.10 USD".to_owned(),
+        invoice: None,
+        acknowledgements: Vec::new(),
+        reply_key: None,
+        key_until: None,
+    };
+    entry.set_invoice(&reply, pending.reply_keys());
+    let lookup = entry.lookup().unwrap();
     pending.close().await;
+    let found = history::check_for_receipts(&lookup).await;
+    assert!(!found.is_empty());
+    for ack in &found {
+        entry.add_acknowledgement(ack);
+    }
+    assert!(entry.outcome().unwrap().accepted());
+    assert_eq!(entry.state(Timestamp::now()), "accepted");
 
     commands.send(run::Command::Shutdown).await.unwrap();
     let service = running.await.unwrap().unwrap();

@@ -1116,6 +1116,8 @@ dependencies = [
  "nostr",
  "nostr-pow",
  "nostr-sdk",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 
