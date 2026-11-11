@@ -85,7 +85,6 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
 
     let methods = describe_methods(&endpoint.methods);
     let max_message = endpoint.max_len_message;
-    let max_name = endpoint.max_len_name;
     let message_count = message.read().chars().count();
 
     let send_endpoint = endpoint.clone();
@@ -149,7 +148,6 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
         label { "Name (optional)"
             input {
                 value: "{name}",
-                maxlength: max_name.map(|n| n.to_string()),
                 disabled: busy,
                 oninput: move |e| name.set(e.value()),
             }

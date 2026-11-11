@@ -108,7 +108,7 @@ impl Relays {
     }
 
     /// Publishes an `accepting` status, valid for [`STATUS_VALIDITY`], to
-    /// every relay. Live-event `a` tags aren't added yet.
+    /// every relay.
     pub async fn heartbeat(&self, now: Timestamp) -> anyhow::Result<Published> {
         let expiration = Timestamp::from_secs(now.as_secs() + STATUS_VALIDITY);
         let status = Status::accepting(self.keys.public_key(), now, expiration);
