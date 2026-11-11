@@ -18,6 +18,25 @@ contrib/regtest/regtest down
 
 `regtest help` lists the rest. Everything lives in `target/regtest`, and the ports start at 28000 (`REGTEST_PORT_BASE`). `up` writes `target/regtest/env` for tests.
 
+## Testing the cheer page
+
+`cheerflow serve --regtest` runs the service on the stack: its Ark server, bitcoind and relay, with a wallet of its own in `target/regtest/data/cheerflow-serve` (created on first run, removed by `reset`). No signet funds needed.
+
+```
+contrib/regtest/regtest up
+cargo run -p cheerflow-cli -- serve --regtest --accept     # prints the cheer link
+cd crates/cheerflow-spa && CHEERFLOW_NETWORK=regtest dx serve
+```
+
+Open the cheer link, send a cheer, then pay from the stack's payer, with what the pay screen's copy button gives:
+
+```
+contrib/regtest/regtest pay-invoice <bolt11>               # Lightning
+contrib/regtest/regtest pay-ark <ark address> "2100 sat"   # Ark; any amount, for a partial payment
+```
+
+The page must be built for regtest, or its invoice checks warn about the network. Rates are live, as on signet, so a fiat amount converts at today's price.
+
 ## Where the parts come from
 
 | Part | Version | Source |

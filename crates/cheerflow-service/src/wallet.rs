@@ -63,6 +63,63 @@ impl Setup {
     }
 }
 
+/// The local regtest stack (`contrib/regtest`), as `regtest up` describes
+/// it in its `env` file.
+#[derive(Debug, Clone)]
+pub struct RegtestStack {
+    pub ark: String,
+    pub bitcoind: String,
+    pub bitcoind_user: String,
+    pub bitcoind_pass: String,
+    /// Its Nostr relay.
+    pub relay: String,
+}
+
+impl RegtestStack {
+    /// Reads the stack's `env` file (`KEY=value` lines).
+    pub fn read(env: &Path) -> anyhow::Result<RegtestStack> {
+        let text = std::fs::read_to_string(env).with_context(|| {
+            format!(
+                "{}: start the stack with `contrib/regtest/regtest up`",
+                env.display()
+            )
+        })?;
+        let values: std::collections::HashMap<&str, &str> = text
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .collect();
+        let get = |key: &str| {
+            values
+                .get(key)
+                .map(|value| (*value).to_owned())
+                .with_context(|| format!("{}: no {key}", env.display()))
+        };
+        Ok(RegtestStack {
+            ark: get("REGTEST_ARK_URL")?,
+            bitcoind: get("REGTEST_BITCOIND_URL")?,
+            bitcoind_user: get("REGTEST_BITCOIND_USER")?,
+            bitcoind_pass: get("REGTEST_BITCOIND_PASS")?,
+            relay: get("REGTEST_RELAY_URL")?,
+        })
+    }
+
+    /// A wallet on the stack's Ark server, with its bitcoind as the chain
+    /// source.
+    pub fn setup(&self) -> Setup {
+        Setup {
+            network: Network::Regtest,
+            config: Config {
+                server_address: self.ark.clone(),
+                bitcoind_address: Some(self.bitcoind.clone()),
+                bitcoind_user: Some(self.bitcoind_user.clone()),
+                bitcoind_pass: Some(bark::secret::Secret::new(self.bitcoind_pass.clone())),
+                user_agent: Some(USER_AGENT.to_owned()),
+                ..Config::network_default(Network::Regtest)
+            },
+        }
+    }
+}
+
 /// Creates a signet wallet in `datadir`; see [`create_with`].
 pub async fn create(datadir: &Path) -> anyhow::Result<Wallet> {
     create_with(datadir, &Setup::signet()).await
@@ -158,7 +215,11 @@ pub fn describe_movement(movement: &Movement) -> String {
         movement.effective_balance,
         movement.offchain_fee,
     );
-    if let Some(hash) = movement.metadata.get("payment_hash").and_then(|hash| hash.as_str()) {
+    if let Some(hash) = movement
+        .metadata
+        .get("payment_hash")
+        .and_then(|hash| hash.as_str())
+    {
         line.push_str(&format!(", payment hash {hash}"));
     }
     line

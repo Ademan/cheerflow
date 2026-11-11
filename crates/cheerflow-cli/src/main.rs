@@ -112,9 +112,13 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|_| anyhow::anyhow!("a rustls crypto provider is already installed"))?;
 
     let cli = Cli::parse();
-    let datadir = match cli.datadir {
-        Some(datadir) => datadir,
-        None => wallet::default_datadir()?,
+    let regtest_datadir = match &cli.command {
+        Command::Serve(args) => args.default_datadir(),
+        _ => None,
+    };
+    let datadir = match (cli.datadir, regtest_datadir) {
+        (Some(datadir), _) | (None, Some(datadir)) => datadir,
+        (None, None) => wallet::default_datadir()?,
     };
 
     match cli.command {

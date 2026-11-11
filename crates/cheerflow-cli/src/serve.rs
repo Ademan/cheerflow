@@ -4,7 +4,7 @@
 //! (OBS browser sources), and donations going to an in-memory sink, or to
 //! Streamlabs once connected.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +27,7 @@ use cheerflow_service::run::{self, Command, Report};
 use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::{self, Service};
 use cheerflow_service::streamlabs::{self, Account, Credentials, Streamlabs};
-use cheerflow_service::wallet::Setup;
+use cheerflow_service::wallet::{self, RegtestStack, Setup};
 use nostr::key::Keys;
 use nostr::nips::nip19::{Nip19Coordinate, ToBech32};
 use nostr::prelude::SignEvent;
@@ -56,11 +56,26 @@ const MAX_LEN_NAME: u32 = 50;
 const POOL_TARGET: u32 = 1_000;
 const POOL_BATCH: u32 = 10;
 
+/// Where `contrib/regtest/regtest up` describes the stack.
+const DEFAULT_REGTEST_ENV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/regtest/env");
+
 #[derive(clap::Args)]
 pub struct Args {
-    /// A relay to listen and publish on (repeat for more)
-    #[arg(long = "relay", required = true)]
+    /// A relay to listen and publish on (repeat for more); with --regtest,
+    /// the stack's relay by default
+    #[arg(long = "relay", required_unless_present = "regtest")]
     relays: Vec<RelayUrl>,
+    /// Run on the local regtest stack (`contrib/regtest`) rather than
+    /// signet: its Ark server, bitcoind and relay, with a wallet of its own,
+    /// created on first run in the stack's data directory (so `regtest
+    /// reset` removes it) unless --datadir is given. For testing the cheer
+    /// page with no signet funds; build the page with
+    /// CHEERFLOW_NETWORK=regtest
+    #[arg(long)]
+    regtest: bool,
+    /// The regtest stack's env file, written by `regtest up`
+    #[arg(long, default_value = DEFAULT_REGTEST_ENV, value_name = "FILE")]
+    regtest_env: PathBuf,
     /// The streamer's currency (e.g. USD): the endpoint's display currency,
     /// the overlay's, and Streamlabs' when a cheer's own currency isn't one
     /// Streamlabs takes
@@ -92,6 +107,21 @@ pub struct Args {
     /// or the streamer's own. The default is `dx serve`'s, for development
     #[arg(long, default_value = "http://localhost:8080/")]
     spa_url: String,
+}
+
+impl Args {
+    /// The wallet directory when none is given: with --regtest, one in the
+    /// stack's data directory.
+    pub fn default_datadir(&self) -> Option<PathBuf> {
+        self.regtest.then(|| {
+            let env = std::fs::canonicalize(&self.regtest_env)
+                .unwrap_or_else(|_| self.regtest_env.clone());
+            env.parent()
+                .unwrap_or(Path::new("."))
+                .join("data")
+                .join("cheerflow-serve")
+        })
+    }
 }
 
 /// `cheerflow streamlabs-connect`.
@@ -168,7 +198,6 @@ pub async fn connect(datadir: &Path, args: ConnectArgs) -> anyhow::Result<()> {
 }
 
 pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
-    let setup = Setup::signet();
     // Before starting anything.
     anyhow::ensure!(
         args.spa_url.starts_with("https://") || args.spa_url.starts_with("http://"),
@@ -209,6 +238,23 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
     .flatten()
     .collect();
 
+    let (setup, relays) = if args.regtest {
+        let stack = RegtestStack::read(&args.regtest_env)?;
+        let mut relays = args.relays.clone();
+        if relays.is_empty() {
+            relays.push(RelayUrl::parse(&stack.relay)?);
+        }
+        let setup = stack.setup();
+        if wallet::mnemonic(datadir).is_err() {
+            drop(wallet::create_with(datadir, &setup).await?);
+            println!("Created a regtest wallet in {}", datadir.display());
+        }
+        println!("Regtest: Ark server {}, relay {}", stack.ark, relays[0]);
+        (setup, relays)
+    } else {
+        (Setup::signet(), args.relays.clone())
+    };
+
     let derived = keys::derive(
         &cheerflow_service::wallet::mnemonic(datadir)?,
         setup.network,
@@ -229,7 +275,7 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
         created_at: now,
         identifier: String::new(),
         service: derived.service.public_key(),
-        relays: args.relays.clone(),
+        relays: relays.clone(),
         methods: vec![Method::Lightning, Method::Ark],
         limits,
         min_vtxo: Some(VTXO_LIMITS.min),
@@ -250,8 +296,8 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
         description: String::new(),
     };
     let event = derived.identity.sign_event(endpoint.to_unsigned())?;
-    publish_endpoint(&derived.service, &event, &args.relays).await?;
-    let naddr = Nip19Coordinate::new(endpoint.coordinate(), args.relays.clone()).to_bech32()?;
+    publish_endpoint(&derived.service, &event, &relays).await?;
+    let naddr = Nip19Coordinate::new(endpoint.coordinate(), relays.clone()).to_bech32()?;
     println!("Endpoint: {naddr}");
     println!("Cheer link: {}", cheer_link(&args.spa_url, &naddr));
 
