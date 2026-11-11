@@ -3,9 +3,10 @@
 //! ledger, and the streamer's actions on it. Each action is recorded in the
 //! event log.
 //!
-//! Items: Ark payments matched to no request, and donations a sink refused
-//! or that are stuck. Only Streamlabs-style sinks (the `deliveries` table)
-//! can refuse or get stuck today; the overlay can't.
+//! Items: Ark payments matched to no request; donations a sink refused or
+//! that are stuck; and credits a sink has waited over an hour to convert,
+//! for want of a rate. Only Streamlabs-style sinks (the `deliveries` table)
+//! can refuse, get stuck or wait for a rate today; the overlay can't.
 //!
 //! TODO (C14): an unmatched payment can only be attached to a request or
 //! kept undelivered. Delivering it as an anonymous cheer, with no request,
@@ -20,8 +21,9 @@ use nostr::types::Timestamp;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
 
-use crate::delivery::streamlabs;
-use crate::ledger::{Ledger, secs, settle};
+use crate::delivery::{self, streamlabs};
+use crate::ledger::{Ledger, UNDELIVERED, secs, settle, undelivered};
+use crate::sink::STUCK_AFTER;
 
 /// Something for the streamer to settle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,30 @@ pub enum Item {
         error: Option<String>,
         prepared_at: Timestamp,
     },
+    /// A credit the sink can't take until it is converted, waiting over an
+    /// hour for a rate. It posts once one is had.
+    Waiting {
+        /// `c<n>` in commands: the credit's id.
+        id: i64,
+        sink: String,
+        request_id: String,
+        name: Option<String>,
+        sats: u64,
+        /// The currency it waits to be converted to.
+        currency: String,
+        credited_at: Timestamp,
+    },
+}
+
+impl Item {
+    /// How commands name it: `p12`, `d3` or `c7`.
+    pub fn label(&self) -> String {
+        match self {
+            Item::Unmatched { id, .. } => format!("p{id}"),
+            Item::Delivery { id, .. } => format!("d{id}"),
+            Item::Waiting { id, .. } => format!("c{id}"),
+        }
+    }
 }
 
 /// A request a payment could be attached to.
@@ -75,7 +101,21 @@ pub enum Field {
 }
 
 impl Ledger {
-    /// The queue, oldest first: unmatched payments, then deliveries.
+    /// The whole queue: [`Ledger::review_items`], then the credits `sink`
+    /// has waited over an hour to convert ([`Ledger::waiting_for_rate`]).
+    pub fn review_queue(
+        &self,
+        sink: &str,
+        settings: &delivery::Settings,
+        now: Timestamp,
+    ) -> anyhow::Result<Vec<Item>> {
+        let mut items = self.review_items()?;
+        items.extend(self.waiting_for_rate(sink, settings, now)?);
+        Ok(items)
+    }
+
+    /// The queue's stored part, oldest first: unmatched payments, then
+    /// deliveries.
     pub fn review_items(&self) -> anyhow::Result<Vec<Item>> {
         let mut items: Vec<Item> = self
             .conn
@@ -126,6 +166,86 @@ impl Ledger {
             .collect::<Result<Vec<_>, _>>()?;
         items.extend(deliveries);
         Ok(items)
+    }
+
+    /// Credits with no delivery to `sink` credited over an hour ago that
+    /// wait only for a rate to convert them (`streamlabs::decide`'s
+    /// `no_rate`), oldest first. Not stored: a wait is a decision not yet
+    /// made, so it is worked out again here.
+    pub fn waiting_for_rate(
+        &self,
+        sink: &str,
+        settings: &delivery::Settings,
+        now: Timestamp,
+    ) -> anyhow::Result<Vec<Item>> {
+        // Read only, so it is rolled back when dropped.
+        let tx = self.conn.unchecked_transaction()?;
+        let credits: Vec<(i64, u64)> = tx
+            .prepare(&format!(
+                "SELECT c.id, c.credited_at FROM credits c
+                 WHERE {UNDELIVERED} AND c.credited_at <= ?2 ORDER BY c.id"
+            ))?
+            .query_map(
+                params![sink, now.as_secs().saturating_sub(STUCK_AFTER)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<Result<_, _>>()?;
+        let currency = streamlabs::fallback_currency(settings);
+        let mut items = Vec::new();
+        for (id, credited_at) in credits {
+            let u = undelivered(&tx, sink, id, now, crate::reconcile::EXPIRY_GRACE)?;
+            if streamlabs::decide(&u, settings, None, now) != streamlabs::Decision::Wait("no_rate")
+            {
+                continue;
+            }
+            items.push(Item::Waiting {
+                id,
+                sink: sink.to_owned(),
+                name: u.name,
+                sats: u.credit.sats,
+                request_id: u.credit.request_id,
+                currency: currency.code().to_owned(),
+                credited_at: Timestamp::from_secs(credited_at),
+            });
+        }
+        Ok(items)
+    }
+
+    /// Drops credit `credit`, waiting for a rate, from `sink`: recorded as
+    /// skipped there, so it is never posted. Other sinks are unaffected.
+    pub fn drop_waiting(
+        &mut self,
+        credit: i64,
+        sink: &str,
+        settings: &delivery::Settings,
+        now: Timestamp,
+    ) -> anyhow::Result<()> {
+        let waiting = self.waiting_for_rate(sink, settings, now)?;
+        let Some(Item::Waiting { request_id, .. }) = waiting
+            .into_iter()
+            .find(|item| matches!(item, Item::Waiting { id, .. } if *id == credit))
+        else {
+            bail!("no credit c{credit} waiting for a rate in the queue");
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // UNIQUE (sink, credit_id): a pass that decided it meanwhile wins.
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO deliveries (credit_id, sink, request_id, state, reason,
+                                               prepared_at, review, reviewed_at)
+             VALUES (?1, ?2, ?3, 'skipped', 'no_rate', ?4, 'dropped', ?4)",
+            params![credit, sink, request_id, secs(now)],
+        )?;
+        ensure!(inserted == 1, "c{credit} was just decided; see `review`");
+        record(
+            &tx,
+            now,
+            Some(&request_id),
+            json!({ "action": "dropped", "credit": credit, "sink": sink }),
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Requests an unmatched payment most likely belongs to, newest first:
@@ -453,6 +573,10 @@ pub enum Action {
         delivery: i64,
         posted: bool,
     },
+    /// Drop a credit waiting for a rate from the sink.
+    DropWaiting {
+        credit: i64,
+    },
 }
 
 /// What an [`Action`] gave.
@@ -487,10 +611,17 @@ pub enum Then {
 }
 
 impl Ledger {
-    /// Carries out `action`.
-    pub fn review(&mut self, action: &Action, now: Timestamp) -> anyhow::Result<Answer> {
+    /// Carries out `action`. `sink` and `settings` are the delivery sink's,
+    /// for credits waiting for a rate.
+    pub fn review(
+        &mut self,
+        action: &Action,
+        sink: &str,
+        settings: &delivery::Settings,
+        now: Timestamp,
+    ) -> anyhow::Result<Answer> {
         Ok(match action {
-            Action::List => Answer::Items(self.review_items()?),
+            Action::List => Answer::Items(self.review_queue(sink, settings, now)?),
             Action::Candidates => Answer::Candidates(self.attach_candidates(20)?),
             Action::Attach { payment, request } => {
                 Answer::Attached(self.attach(*payment, request, now)?)
@@ -510,6 +641,10 @@ impl Ledger {
             }
             Action::Settle { delivery, posted } => {
                 self.settle_delivery(*delivery, *posted, now)?;
+                Answer::Done
+            }
+            Action::DropWaiting { credit } => {
+                self.drop_waiting(*credit, sink, settings, now)?;
                 Answer::Done
             }
         })

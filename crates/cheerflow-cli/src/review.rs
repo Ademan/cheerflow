@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 
 /// The help line for the review commands.
 pub const HELP: &str = "review | review requests | attach p<n> <request> | keep p<n> | \
-                        edit d<n> name|message <text> | retry d<n> | posted d<n> | drop d<n>";
+                        edit d<n> name|message <text> | retry d<n> | posted d<n> | drop d<n>|c<n>";
 
 /// Carries out a review command; `None` if `line` isn't one.
 pub async fn command(commands: &mpsc::Sender<Command>, line: &str) -> Option<anyhow::Result<()>> {
@@ -46,6 +46,9 @@ pub async fn command(commands: &mpsc::Sender<Command>, line: &str) -> Option<any
             delivery,
             posted: true,
         }),
+        ["drop", credit] if credit.starts_with('c') => {
+            id(credit, 'c').map(|credit| Action::DropWaiting { credit })
+        }
         ["drop", delivery] => id(delivery, 'd').map(|delivery| Action::Settle {
             delivery,
             posted: false,
@@ -75,6 +78,21 @@ fn ago(then: Timestamp) -> String {
         60..3600 => format!("{} min ago", secs / 60),
         3600..86400 => format!("{} h ago", secs / 3600),
         _ => format!("{} days ago", secs / 86400),
+    }
+}
+
+/// One line on `item`, for the notice that it arrived.
+pub fn summary(item: &Item) -> String {
+    let label = item.label();
+    match item {
+        Item::Unmatched { sats, .. } => format!("{label}: {sats} sats matched to no request"),
+        Item::Delivery {
+            sink, stuck: true, ..
+        } => format!("{label}: stuck, not posted to {sink}"),
+        Item::Delivery { sink, .. } => format!("{label}: refused by {sink}"),
+        Item::Waiting { sink, currency, .. } => {
+            format!("{label}: waiting for a {currency} rate to post to {sink}")
+        }
     }
 }
 
@@ -145,6 +163,22 @@ fn print(action: &Action, answer: Answer) {
                             "      {edit}`retry d{id}`, `posted d{id}` (it's there) or `drop d{id}`"
                         );
                     }
+                    Item::Waiting {
+                        id,
+                        sink,
+                        request_id,
+                        name,
+                        sats,
+                        currency,
+                        credited_at,
+                    } => println!(
+                        "c{id}  {sats} sats from {:?} for {sink}, credited {}, waiting for a \
+                         {currency} rate (request {})\n      \
+                         it posts once a rate is had; or `drop c{id}` from {sink}",
+                        name.as_deref().unwrap_or("no name"),
+                        ago(credited_at),
+                        &request_id[..12.min(request_id.len())],
+                    ),
                 }
             }
         }
@@ -182,6 +216,7 @@ fn print(action: &Action, answer: Answer) {
                 posted: true,
             } => println!("Marked d{delivery} as posted."),
             Action::Settle { delivery, .. } => println!("Dropped d{delivery}."),
+            Action::DropWaiting { credit } => println!("Dropped c{credit}; it won't be posted."),
             _ => {}
         },
     }

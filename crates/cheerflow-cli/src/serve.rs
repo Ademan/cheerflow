@@ -491,6 +491,12 @@ fn print_report(report: &Report) {
             published.accepted.len(),
             published.rejected.len()
         ),
+        Report::Review(items) => {
+            for item in items {
+                println!("[{now}] to review: {}", crate::review::summary(item));
+            }
+            println!("[{now}] `review` lists the queue");
+        }
         Report::Failed { task, error } => println!("[{now}] {task} failed: {error}"),
     }
 }

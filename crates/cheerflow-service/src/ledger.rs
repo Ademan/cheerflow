@@ -1575,11 +1575,11 @@ pub enum PostOutcome {
 }
 
 /// Credits `c` with no delivery to sink `?1`.
-const UNDELIVERED: &str =
+pub(crate) const UNDELIVERED: &str =
     "NOT EXISTS (SELECT 1 FROM deliveries d WHERE d.credit_id = c.id AND d.sink = ?1)";
 
 /// What deciding credit `credit_id`'s delivery to `sink` needs.
-fn undelivered(
+pub(crate) fn undelivered(
     tx: &Transaction<'_>,
     sink: &str,
     credit_id: i64,
@@ -2307,7 +2307,18 @@ mod tests {
         min_sats: &[(Method, Sats)],
         vtxo_limits: VtxoLimits,
     ) -> (String, String) {
-        let (received, rumor) = request_for("5.00", "USD");
+        invoiced_as(ledger, min_sats, vtxo_limits, ("5.00", "USD"))
+    }
+
+    /// As [`invoiced_with`], for a request of this amount (still invoiced
+    /// 4,762 sats).
+    fn invoiced_as(
+        ledger: &mut Ledger,
+        min_sats: &[(Method, Sats)],
+        vtxo_limits: VtxoLimits,
+        (amount, denomination): (&str, &str),
+    ) -> (String, String) {
+        let (received, rumor) = request_for(amount, denomination);
         let bolt11 = bolt11(4762, 5);
         let payment_hash = bolt11.invoice().payment_hash().to_string();
         let reply = invoice_reply(
@@ -3812,5 +3823,65 @@ mod tests {
             let state = delivery_state(&ledger).0;
             assert_eq!(state, if posted { "posted" } else { "failed" });
         }
+    }
+
+    #[test]
+    fn a_credit_waiting_an_hour_for_a_rate_can_be_dropped() {
+        let temp = TempLedger::new("review-rate");
+        let mut ledger = with_pool(&temp);
+        invoiced_as(&mut ledger, &[], credit::VTXO_LIMITS, ("0.00004762", "BTC"));
+        let ark = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-3"), 4762)],
+        );
+        ledger.record_movement(&ark, LATER).unwrap();
+        ledger.credit(LATER).unwrap();
+        let delivery = mock_delivery();
+        let settings = &delivery.settings;
+        // Streamlabs takes no BTC, and there is no rate to convert it.
+        assert!(pass(&mut ledger, &delivery, LATER).is_empty());
+        assert!(
+            ledger
+                .waiting_for_rate("mock", settings, LATER)
+                .unwrap()
+                .is_empty()
+        );
+
+        let hour = Timestamp::from_secs(LATER.as_secs() + crate::sink::STUCK_AFTER);
+        let queue = ledger.review_queue("mock", settings, hour).unwrap();
+        let [
+            crate::review::Item::Waiting {
+                id,
+                sats: 4762,
+                currency,
+                ..
+            },
+        ] = &queue[..]
+        else {
+            panic!("{queue:?}")
+        };
+        assert_eq!(currency, "USD");
+        ledger.drop_waiting(*id, "mock", settings, hour).unwrap();
+        assert!(
+            ledger
+                .review_queue("mock", settings, hour)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(ledger.drop_waiting(*id, "mock", settings, hour).is_err());
+        // Skipped on this sink: never posted.
+        assert!(pass(&mut ledger, &delivery, hour).is_empty());
+        assert_eq!(
+            deliveries(&ledger),
+            [(
+                1,
+                "skipped".to_owned(),
+                "no_rate".to_owned(),
+                None,
+                None,
+                None
+            )]
+        );
     }
 }

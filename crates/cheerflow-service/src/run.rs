@@ -2,6 +2,7 @@
 //! requests, send replies, keep the status current and keep the ledger in
 //! step with Bark, until told to stop.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use nostr::event::Event;
@@ -62,6 +63,9 @@ pub enum Report {
         accepting: bool,
         published: Published,
     },
+    /// Items newly in the review queue (`cheerflow-wallet.md` §3.17). At
+    /// start, everything already there.
+    Review(Vec<review::Item>),
     /// A task failed; it is retried on the next occasion.
     Failed {
         task: &'static str,
@@ -104,6 +108,7 @@ pub async fn run(
         relays,
         reports,
         last_status: Timestamp::from_secs(0),
+        in_review: HashSet::new(),
     };
     runner.publish_status().await;
     runner.flush().await;
@@ -140,7 +145,12 @@ pub async fn run(
                     runner.publish_status().await;
                 }
                 Some(Command::Review(action, reply)) => {
-                    let answer = runner.service.ledger.review(&action, Timestamp::now());
+                    let answer = runner.service.ledger.review(
+                        &action,
+                        runner.delivery.sink.name(),
+                        &runner.delivery.settings,
+                        Timestamp::now(),
+                    );
                     let then = answer.is_ok().then(|| action.then());
                     let _ = reply.send(answer);
                     match then {
@@ -176,6 +186,8 @@ struct Runner<R, S> {
     /// key, and of two with the same `created_at` not necessarily the newer,
     /// so each status is created strictly after the last.
     last_status: Timestamp,
+    /// The review queue as last seen, by label, to report only arrivals.
+    in_review: HashSet<String>,
 }
 
 impl<R: Rates, S: Sink> Runner<R, S> {
@@ -261,6 +273,8 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             }
             Err(error) => self.fail("reconcile", error),
         }
+        // Payments matched to no request appear here.
+        self.notice_review();
     }
 
     async fn deliver(&mut self) {
@@ -277,6 +291,31 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             Err(error) => self.fail("delivery", error),
         }
         self.feed().await;
+        self.notice_review();
+    }
+
+    /// Reports what entered the review queue since it was last looked at.
+    /// An item that leaves and comes back (refused again after a retry) is
+    /// reported again.
+    fn notice_review(&mut self) {
+        let queue = self.service.ledger.review_queue(
+            self.delivery.sink.name(),
+            &self.delivery.settings,
+            Timestamp::now(),
+        );
+        let items = match queue {
+            Ok(items) => items,
+            Err(error) => return self.fail("review queue", error),
+        };
+        let labels: HashSet<String> = items.iter().map(review::Item::label).collect();
+        let new: Vec<review::Item> = items
+            .into_iter()
+            .filter(|item| !self.in_review.contains(&item.label()))
+            .collect();
+        self.in_review = labels;
+        if !new.is_empty() {
+            self.report(Report::Review(new));
+        }
     }
 
     /// Adds new credits to the overlay's cheers feed, and tells the
