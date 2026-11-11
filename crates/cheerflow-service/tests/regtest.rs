@@ -1360,16 +1360,39 @@ async fn a_payer_cheers_from_a_link() {
     };
     // 2.10 USD at 100,000 USD per BTC.
     assert_eq!(invoice.amount.get(), 2_100);
+    // The page's checks pass on regtest; as mainnet, they warn.
+    let check = |network| {
+        cheerflow_payer::verify::check(
+            invoice.clone(),
+            reply.created_at,
+            &draft.amount,
+            &resolved.endpoint,
+            network,
+            |_| None,
+        )
+        .unwrap()
+    };
+    let checked = check(Network::Regtest);
+    assert_eq!(checked.warnings, []);
+    assert!(checked.lightning.is_some() && checked.ark.len() == 1);
+    assert_eq!(
+        check(Network::Bitcoin).warnings,
+        [cheerflow_payer::verify::Warning::Network]
+    );
 
-    // Paid by Ark: acknowledged, with a receipt, once credited.
+    // Paid by Ark: acknowledged, with a receipt, once credited. The payer's
+    // wallet may send several VTXOs, credited one pass at a time, and any
+    // below `min_vtxo` is received but not counted.
     pay_ark(&invoice.ark[0].address, 2_100);
-    let receipt = loop {
+    let (receipt, counted) = loop {
         match pending.next(Duration::from_secs(30)).await {
             Some(Received::Acknowledgement(ack)) => {
+                let received: u64 = ack.payments.iter().map(|p| p.amount.get()).sum();
                 if let Some(Ok(receipt)) = ack.receipt()
                     && receipt.status == ReceiptStatus::Accepted
+                    && received == 2_100
                 {
-                    break receipt;
+                    break (receipt, ack.total());
                 }
             }
             Some(Received::Reply(reply)) => panic!("a second reply: {reply:?}"),
@@ -1377,7 +1400,7 @@ async fn a_payer_cheers_from_a_link() {
         }
     };
     assert_eq!(receipt.request, pending.request);
-    assert_eq!(receipt.total.get(), 2_100);
+    assert_eq!(receipt.total, counted);
     pending.close().await;
 
     commands.send(run::Command::Shutdown).await.unwrap();

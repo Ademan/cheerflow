@@ -10,6 +10,7 @@ pub mod link;
 pub mod pow;
 pub mod resolve;
 pub mod send;
+pub mod verify;
 
 /// Keys with secret key `n`, for tests.
 #[cfg(test)]

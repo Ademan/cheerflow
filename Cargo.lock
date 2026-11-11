@@ -1108,8 +1108,10 @@ name = "cheerflow-payer"
 version = "0.1.0"
 dependencies = [
  "async-utility",
+ "bitcoin",
  "cheerflow-proto",
  "futures-util",
+ "lightning-invoice",
  "nostr",
  "nostr-pow",
  "nostr-sdk",
@@ -1169,6 +1171,7 @@ version = "0.1.0"
 dependencies = [
  "ark-lib",
  "bip321",
+ "bitcoin",
  "cheerflow-payer",
  "cheerflow-proto",
  "cheerflow-rates",
