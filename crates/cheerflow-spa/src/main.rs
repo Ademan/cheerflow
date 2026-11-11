@@ -8,6 +8,10 @@ mod app;
 mod browser;
 #[cfg(target_arch = "wasm32")]
 mod clock;
+#[cfg(target_arch = "wasm32")]
+mod history_view;
+#[cfg(target_arch = "wasm32")]
+mod pay_view;
 
 #[cfg(target_arch = "wasm32")]
 fn main() {

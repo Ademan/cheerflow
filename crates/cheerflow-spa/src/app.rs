@@ -1,25 +1,31 @@
-//! The page (`cheerflow-spa.md` §2.3), Phase D steps 1 to 5: resolve the
+//! The page (`cheerflow-spa.md` §2.3), Phase D steps 1 to 6: resolve the
 //! link, show the status, take the form, send the request and wait, check
-//! the invoice and show the pay screen. Receipts and the payments list come
-//! next (step 6).
+//! the invoice, show the pay screen and what has been received, and keep
+//! the payment history.
 
 use cheerflow_payer::clock::Clock;
 use cheerflow_payer::form::{self, Precheck};
+use cheerflow_payer::history::{Entry, History};
 use cheerflow_payer::link::Link;
-use cheerflow_payer::pay::{self, Countdown, Tab};
+use cheerflow_payer::outcome::{self, Outcome};
+use cheerflow_payer::pay;
 use cheerflow_payer::resolve::{self, LiveState, Resolved};
 use cheerflow_payer::send::{self, Draft, GIVE_UP, Received, STILL_WAITING};
 use cheerflow_payer::verify::{self, Checked};
-use cheerflow_proto::amount::{Amount, Denomination};
+use cheerflow_proto::amount::Denomination;
 use cheerflow_proto::endpoint::Endpoint;
 use cheerflow_proto::method::Method;
-use cheerflow_proto::receipt::{Acknowledgement, ReceiptStatus, Statement};
+use cheerflow_proto::receipt::Acknowledgement;
 use cheerflow_proto::reply::{ErrorCode, ErrorReply, ReplyBody};
 use dioxus::core::Task;
 use dioxus::prelude::*;
+use nostr::event::Event;
+use nostr::types::Timestamp;
 use nostr_pow_worker::Progress;
 
 use crate::browser::{self, WorkerMiner};
+use crate::history_view::HistoryView;
+use crate::pay_view::{Pay, Received as ReceivedView};
 
 const STYLE: &str = "
 body { font-family: system-ui, sans-serif; max-width: 32rem; margin: 2rem auto; padding: 0 1rem; }
@@ -41,10 +47,24 @@ button { font: inherit; margin-top: 1rem; padding: .5rem 1rem; }
 .actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
 .actions button { margin: 0; }
 .small { font-size: .85rem; color: #555; }
+.thanks { background: #e2f5e2; color: #1a5a1a; padding: .5rem .75rem; border-radius: .25rem; }
+.payments { margin: .25rem 0; padding-left: 1.25rem; }
+.entry { border-top: 1px solid #ddd; padding: .25rem 0; }
+.entry .details { padding: 0 0 .5rem .75rem; }
+button.link { background: none; border: none; padding: .25rem 0; margin: 0; text-align: left; color: #0645ad; cursor: pointer; }
 ";
 
 #[component]
 pub fn App() -> Element {
+    // The payment history, shared by the cheer and the history list. Reply
+    // keys past their time go as the page loads.
+    use_context_provider(|| {
+        let mut history = browser::load_history();
+        if history.forget_old_keys(Timestamp::now()) {
+            browser::save_history(&history);
+        }
+        Signal::new(history)
+    });
     let resolved = use_resource(|| async {
         let link = Link::parse(&browser::query()).map_err(|error| error.to_string())?;
         let clock = browser::clock().await;
@@ -68,6 +88,7 @@ pub fn App() -> Element {
         }
         h1 { "Cheer" }
         {body}
+        HistoryView {}
     }
 }
 
@@ -92,12 +113,16 @@ enum Phase {
     Invoiced {
         checked: Checked,
         arrived: f64,
+        /// The request id, hex.
+        request: String,
     },
 }
 
 #[component]
 fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
     let endpoint = resolved.endpoint.clone();
+    let event = resolved.event.clone();
+    let history = use_context::<Signal<History>>();
     let currency = endpoint
         .currency
         .filter(|denomination| *denomination != Denomination::Btc);
@@ -120,9 +145,11 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
     let message_count = message.read().chars().count();
 
     let send_endpoint = endpoint.clone();
+    let send_event = event.clone();
     let live_event = link.live_event().cloned();
     let submit = move |_| {
         let endpoint = send_endpoint.clone();
+        let event = send_event.clone();
         let amount = match form::read_amount(&amount.read(), denomination()) {
             Ok(amount) => amount,
             Err(error) => return problem.set(Some(error.to_string())),
@@ -149,7 +176,13 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
         };
         draft.set(Some(new.clone()));
         let running = spawn(async move {
-            run(endpoint, new, clock, phase, acknowledgements, progress).await;
+            let signals = Signals {
+                phase,
+                acknowledgements,
+                progress,
+                history,
+            };
+            run(endpoint, event, new, clock, signals).await;
         });
         task.set(Some(running));
     };
@@ -161,15 +194,23 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
     };
     // The same cheer again, for a fresh invoice (§3.8).
     let again_endpoint = endpoint.clone();
+    let again_event = event.clone();
     let new_invoice = move |_| {
         let Some(again) = draft() else { return };
         let endpoint = again_endpoint.clone();
+        let event = again_event.clone();
         if let Some(older) = previous.take() {
             older.cancel();
         }
         previous.set(task.take());
         let running = spawn(async move {
-            run(endpoint, again, clock, phase, acknowledgements, progress).await;
+            let signals = Signals {
+                phase,
+                acknowledgements,
+                progress,
+                history,
+            };
+            run(endpoint, event, again, clock, signals).await;
         });
         task.set(Some(running));
     };
@@ -248,12 +289,15 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
             button { onclick: submit, "Cheer" }
         }
 
-        if let Phase::Invoiced { checked, arrived } = phase() {
-            Pay {
+        if let Phase::Invoiced { checked, arrived, request } = phase() {
+            Invoiced {
                 checked,
                 arrived,
+                request,
+                acknowledgements: acknowledgements(),
                 requested: draft().map(|draft| draft.amount),
                 ark_advice: pay::ark_advice(&endpoint),
+                endpoint: endpoint.clone(),
                 clock,
                 on_new_invoice: new_invoice,
             }
@@ -264,22 +308,29 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
                 endpoint_limits: limits_text(&endpoint),
             }
         }
-        for ack in acknowledgements() {
-            Payment { ack }
-        }
     }
 }
 
-/// Sends the request, mining when the endpoint or the service asks, and
-/// waits for the reply, then for acknowledgements.
-async fn run(
-    endpoint: Endpoint,
-    draft: Draft,
-    clock: Clock,
-    mut phase: Signal<Phase>,
-    mut acknowledgements: Signal<Vec<Acknowledgement>>,
+/// What a running request updates.
+#[derive(Clone, Copy)]
+struct Signals {
+    phase: Signal<Phase>,
+    /// Every acknowledgement for this cheer's requests.
+    acknowledgements: Signal<Vec<Acknowledgement>>,
     progress: Signal<Option<Progress>>,
-) {
+    history: Signal<History>,
+}
+
+/// Sends the request, mining when the endpoint or the service asks, and
+/// waits for the reply, then for acknowledgements. An invoice and each
+/// acknowledgement go into the history as they come.
+async fn run(endpoint: Endpoint, event: Event, draft: Draft, clock: Clock, signals: Signals) {
+    let Signals {
+        mut phase,
+        mut acknowledgements,
+        progress,
+        history,
+    } = signals;
     let mut miner = WorkerMiner::new(progress);
     let mut bits = None;
     loop {
@@ -303,7 +354,7 @@ async fn run(
             pending.close().await;
             return phase.set(Phase::GaveUp);
         };
-        match reply.body {
+        match reply.body.clone() {
             ReplyBody::Error(ErrorReply {
                 code: ErrorCode::PowRequired(asked),
                 ..
@@ -327,21 +378,31 @@ async fn run(
                     browser::network(),
                     |_| None,
                 );
+                let request = pending.request.to_hex();
                 match checked {
                     Ok(checked) => phase.set(Phase::Invoiced {
                         checked,
                         arrived: browser::monotonic_secs(),
+                        request: request.clone(),
                     }),
                     Err(unusable) => {
                         pending.close().await;
                         return phase.set(Phase::Unusable(unusable.to_string()));
                     }
                 }
+                let mut entry = Entry::new(pending.request, &event, &draft, clock.current());
+                entry.set_invoice(&reply, pending.reply_keys());
+                browser::remember(history, |history| history.put(entry));
                 // Acknowledgements, while the page is open (§3.9).
                 loop {
                     if let Some(Received::Acknowledgement(ack)) =
                         pending.next(std::time::Duration::from_secs(3600)).await
                     {
+                        browser::remember(history, |history| {
+                            if let Some(entry) = history.get_mut(&request) {
+                                entry.add_acknowledgement(&ack);
+                            }
+                        });
                         acknowledgements.write().push(ack);
                     }
                 }
@@ -403,148 +464,76 @@ fn Status(phase: Phase, rate: f64, endpoint_limits: String) -> Element {
     }
 }
 
-/// The pay screen (§3.8): a tab per way to pay, each with its QR, copy
-/// button and "open in wallet" link; the QR is withdrawn 30 s before the
-/// invoice expires, with a "New invoice" in its place.
+/// An invoice for the cheer being made: what has been received for it
+/// (and for the request it replaced, if any), then what may still be paid.
 #[component]
-fn Pay(
+fn Invoiced(
     checked: Checked,
     arrived: f64,
-    requested: Option<Amount>,
+    request: String,
+    acknowledgements: Vec<Acknowledgement>,
+    requested: Option<cheerflow_proto::amount::Amount>,
     ark_advice: Option<String>,
+    endpoint: Endpoint,
     clock: Clock,
     on_new_invoice: EventHandler<()>,
 ) -> Element {
-    let tabs = pay::tabs(&checked);
-    let mut chosen = use_signal(|| None::<Tab>);
-    let mut copied = use_signal(|| None::<Tab>);
-    let mut now = use_signal(browser::monotonic_secs);
-    use_future(move || async move {
-        loop {
-            browser::sleep(1000).await;
-            now.set(browser::monotonic_secs());
+    // Acknowledgements by request, this invoice's first.
+    let mut requests: Vec<String> = vec![request.clone()];
+    for ack in &acknowledgements {
+        let id = ack.request.to_hex();
+        if !requests.contains(&id) {
+            requests.push(id);
         }
-    });
-
-    let tab = chosen()
-        .filter(|tab| tabs.contains(tab))
-        .or(tabs.first().copied());
-    let destination = tab.and_then(|tab| pay::destination(&checked, tab));
-    let countdown = Countdown::new(&checked, arrived);
-    let payable = countdown.payable(now());
-    let sats = form::describe_amount(&Amount::Btc(checked.invoice.amount));
-    let in_currency = requested
-        .filter(|amount| matches!(amount, Amount::Fiat(_)))
-        .map(|amount| form::describe_amount(&amount));
-    let quote = in_currency.as_ref().and_then(|_| {
-        let currency = match requested? {
-            Amount::Fiat(fiat) => fiat.currency(),
-            Amount::Btc(_) => return None,
-        };
-        let quote = checked
-            .invoice
-            .quotes
-            .iter()
-            .find(|q| q.currency == currency)?;
-        Some(pay::describe_quote(quote, clock.current()))
-    });
-    let description = match tab {
-        Some(Tab::Combined | Tab::Lightning) => {
-            checked.lightning.as_ref().and_then(pay::bolt11_description)
-        }
-        _ => None,
-    };
-    let advice = match tab {
-        Some(Tab::Combined | Tab::Ark(_)) => ark_advice,
-        _ => None,
-    };
-    let qr = destination.as_ref().and_then(|d| qr_svg(&d.qr));
-
+    }
+    let outcomes: Vec<(String, Option<Outcome>)> = requests
+        .into_iter()
+        .map(|id| {
+            let acks: Vec<Acknowledgement> = acknowledgements
+                .iter()
+                .filter(|ack| ack.request.to_hex() == id)
+                .cloned()
+                .collect();
+            (id, Outcome::of(&acks))
+        })
+        .collect();
+    let outcome = outcomes[0].1.clone();
+    let earlier_accepted = outcomes[1..]
+        .iter()
+        .any(|(_, outcome)| outcome.as_ref().is_some_and(Outcome::accepted));
+    let payable = outcome::payable(&checked, outcome.as_ref(), &endpoint);
+    let amount = checked.invoice.amount;
     rsx! {
-        h2 { "Pay {sats}" }
-        if let Some(in_currency) = in_currency {
-            p { "That's {in_currency}." }
-        }
-        if let Some(quote) = quote {
-            p { class: "small", "Streamer's rate: {quote}" }
-        }
-        for warning in checked.warnings.iter() {
-            p { class: if warning.is_strong() { "strong" } else { "notice" }, "{warning.text()}" }
-        }
-        if !payable {
-            p { class: "notice", "This invoice is about to expire. Get a new one to pay." }
-            button { onclick: move |_| on_new_invoice.call(()), "New invoice" }
-        } else if let (Some(tab), Some(destination)) = (tab, destination) {
-            if tabs.len() > 1 {
-                div { class: "tabs",
-                    for each in tabs.iter().copied() {
-                        button {
-                            class: if each == tab { "chosen" },
-                            onclick: move |_| chosen.set(Some(each)),
-                            "{each.label(&checked)}"
-                        }
-                    }
+        for (id, earlier) in outcomes[1..].iter().cloned() {
+            if let Some(earlier) = earlier {
+                ReceivedView {
+                    key: "{id}",
+                    outcome: earlier,
+                    // The earlier invoice was for the same cheer, so the
+                    // same amount.
+                    amount,
+                    label: Some("For your earlier invoice:".to_owned()),
                 }
             }
-            if let Some(svg) = qr {
-                div { class: "qr", dangerous_inner_html: "{svg}" }
+        }
+        if let Some(outcome) = outcome.clone() {
+            ReceivedView { outcome, amount, label: None }
+        }
+        if earlier_accepted && !outcome.as_ref().is_some_and(Outcome::accepted) {
+            p { class: "notice",
+                "Your earlier invoice was paid and the cheer accepted, so this one is hidden. Send a new cheer to cheer again."
             }
-            p { class: "small", "Time left to pay: {countdown.describe(now())}" }
-            if let Some(description) = description {
-                p { class: "small", "Your wallet should show: {description}" }
-            }
-            if let Some(advice) = advice {
-                p { class: "notice", "{advice}" }
-            }
-            p { code { "{destination.copy}" } }
-            div { class: "actions",
-                button {
-                    onclick: move |_| {
-                        let text = destination.copy.clone();
-                        spawn(async move {
-                            if browser::copy(&text).await {
-                                copied.set(Some(tab));
-                            }
-                        });
-                    },
-                    "Copy"
-                }
-                a { href: "{destination.open}", "Open in wallet" }
-                if copied() == Some(tab) {
-                    span { class: "small", "Copied." }
-                }
+        } else if !outcome.as_ref().is_some_and(Outcome::accepted) {
+            Pay {
+                payable,
+                arrived: Some(arrived),
+                requested,
+                ark_advice,
+                clock,
+                on_new_invoice: Some(on_new_invoice),
             }
         }
     }
-}
-
-/// `text` as an SVG QR code.
-fn qr_svg(text: &str) -> Option<String> {
-    let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::M).ok()?;
-    Some(
-        code.render::<qrcode::render::svg::Color>()
-            .min_dimensions(256, 256)
-            .quiet_zone(true)
-            .build(),
-    )
-}
-
-#[component]
-fn Payment(ack: Acknowledgement) -> Element {
-    let total = form::describe_amount(&cheerflow_proto::amount::Amount::Btc(ack.total()));
-    // Receipts are checked properly with the payments list (step 6).
-    let status = match &ack.statement {
-        Statement::Status(status) => Some(*status),
-        Statement::Receipt(_) => ack.receipt().and_then(Result::ok).map(|r| r.status),
-    };
-    let status = match status {
-        Some(ReceiptStatus::Accepted) => "Received, thank you!",
-        Some(ReceiptStatus::BelowMin) => {
-            "Received, but below the minimum: your name and message won't be shown unless the rest arrives."
-        }
-        None => "Received.",
-    };
-    rsx! { p { "{status} ({total} so far)" } }
 }
 
 fn describe_methods(methods: &[Method]) -> String {

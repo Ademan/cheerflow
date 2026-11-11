@@ -13,6 +13,7 @@ bip321 = { workspace = true }
 dioxus = { workspace = true }
 js-sys = { workspace = true }
 lightning-invoice = { workspace = true }
+nostr = { workspace = true }
 nostr-pow-worker = { workspace = true }
 nostr-sdk = { workspace = true }
 qrcode = { workspace = true }
@@ -38,6 +39,7 @@ web-sys = { workspace = true, features = [
     "RequestCache",
     "RequestInit",
     "Response",
+    "Storage",
     "Window",
 ] }
 # Small secp256k1 precomputed tables: the default ones add about 1.1 MB of

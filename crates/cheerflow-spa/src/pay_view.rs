@@ -1,0 +1,225 @@
+//! The pay screen (`cheerflow-spa.md` §3.8) and what has been received for
+//! a request (§3.9). Used for the cheer being made and for history entries.
+
+use cheerflow_payer::clock::Clock;
+use cheerflow_payer::form;
+use cheerflow_payer::outcome::{Outcome, Payable};
+use cheerflow_payer::pay::{self, Countdown, Tab};
+use cheerflow_proto::amount::{Amount, Sats};
+use cheerflow_proto::method::Method;
+use cheerflow_proto::receipt::ReceiptStatus;
+use dioxus::prelude::*;
+
+use crate::browser;
+
+/// The pay screen: a tab per way to pay, each with its QR, copy button and
+/// "open in wallet" link. With `arrived` (the invoice's arrival on the
+/// page's monotonic clock), a countdown withdraws the QR 30 s before
+/// expiry and offers `on_new_invoice`, if given; without, it is a history
+/// entry's details, shown as they are.
+#[component]
+pub fn Pay(
+    payable: Payable,
+    arrived: Option<f64>,
+    requested: Option<Amount>,
+    ark_advice: Option<String>,
+    clock: Clock,
+    on_new_invoice: Option<EventHandler<()>>,
+) -> Element {
+    let checked = payable.checked.clone();
+    let due = payable.due;
+    let tabs = pay::tabs(&checked);
+    let mut chosen = use_signal(|| None::<Tab>);
+    let mut copied = use_signal(|| None::<Tab>);
+    let mut now = use_signal(browser::monotonic_secs);
+    use_future(move || async move {
+        loop {
+            browser::sleep(1000).await;
+            now.set(browser::monotonic_secs());
+        }
+    });
+
+    let tab = chosen()
+        .filter(|tab| tabs.contains(tab))
+        .or(tabs.first().copied());
+    let destination = tab.and_then(|tab| pay::destination(&checked, tab, due));
+    let countdown = arrived.map(|arrived| Countdown::new(&checked, arrived));
+    let payable_now = countdown.is_none_or(|countdown| countdown.payable(now()));
+    let partly_paid = due < checked.invoice.amount;
+    let sats = form::describe_amount(&Amount::Btc(due));
+    let in_currency = requested
+        .filter(|amount| matches!(amount, Amount::Fiat(_)) && !partly_paid)
+        .map(|amount| form::describe_amount(&amount));
+    let quote = match requested {
+        Some(Amount::Fiat(fiat)) => checked
+            .invoice
+            .quotes
+            .iter()
+            .find(|quote| quote.currency == fiat.currency())
+            .map(|quote| pay::describe_quote(quote, clock.current())),
+        _ => None,
+    };
+    let description = match tab {
+        Some(Tab::Combined | Tab::Lightning) => {
+            checked.lightning.as_ref().and_then(pay::bolt11_description)
+        }
+        _ => None,
+    };
+    let advice = match tab {
+        Some(Tab::Combined | Tab::Ark(_)) => ark_advice,
+        _ => None,
+    };
+    let qr = destination.as_ref().and_then(|d| qr_svg(&d.qr));
+
+    rsx! {
+        if partly_paid {
+            h2 { "Pay the remaining {sats}" }
+        } else {
+            h2 { "Pay {sats}" }
+        }
+        if let Some(in_currency) = in_currency {
+            p { "That's {in_currency}." }
+        }
+        if let Some(quote) = quote {
+            p { class: "small", "Streamer's rate: {quote}" }
+        }
+        for warning in checked.warnings.iter() {
+            p { class: if warning.is_strong() { "strong" } else { "notice" }, "{warning.text()}" }
+        }
+        for note in payable.notes.iter() {
+            p { class: "notice", "{note}" }
+        }
+        if !payable_now {
+            if partly_paid {
+                p { class: "notice",
+                    "This invoice is about to expire. You can still top up from your cheers below."
+                }
+            } else {
+                p { class: "notice", "This invoice is about to expire. Get a new one to pay." }
+                if let Some(on_new_invoice) = on_new_invoice {
+                    button { onclick: move |_| on_new_invoice.call(()), "New invoice" }
+                }
+            }
+        } else if let (Some(tab), Some(destination)) = (tab, destination) {
+            if tabs.len() > 1 {
+                div { class: "tabs",
+                    for each in tabs.iter().copied() {
+                        button {
+                            class: if each == tab { "chosen" },
+                            onclick: move |_| chosen.set(Some(each)),
+                            "{each.label(&checked)}"
+                        }
+                    }
+                }
+            }
+            if let Some(svg) = qr {
+                div { class: "qr", dangerous_inner_html: "{svg}" }
+            }
+            if let Some(countdown) = countdown {
+                p { class: "small", "Time left to pay: {countdown.describe(now())}" }
+            }
+            if let Some(description) = description {
+                p { class: "small", "Your wallet should show: {description}" }
+            }
+            if let Some(advice) = advice {
+                p { class: "notice", "{advice}" }
+            }
+            p { code { "{destination.copy}" } }
+            div { class: "actions",
+                button {
+                    onclick: move |_| {
+                        let text = destination.copy.clone();
+                        spawn(async move {
+                            if browser::copy(&text).await {
+                                copied.set(Some(tab));
+                            }
+                        });
+                    },
+                    "Copy"
+                }
+                a { href: "{destination.open}", "Open in wallet" }
+                if copied() == Some(tab) {
+                    span { class: "small", "Copied." }
+                }
+            }
+        }
+    }
+}
+
+/// What has been received for a request, against `amount`, its invoiced
+/// amount: the status, the payments, problems, and the receipt to save.
+#[component]
+pub fn Received(outcome: Outcome, amount: Sats, label: Option<String>) -> Element {
+    let received = outcome.received();
+    let paid = form::describe_amount(&Amount::Btc(Sats::new(received).unwrap_or(outcome.total)));
+    let asked = form::describe_amount(&Amount::Btc(amount));
+    let total = form::describe_amount(&Amount::Btc(outcome.total));
+    let remaining = form::describe_amount(&Amount::Btc(outcome.remaining(amount)));
+    let class = match outcome.status {
+        Some(ReceiptStatus::Accepted) => "thanks",
+        _ => "notice",
+    };
+    let receipt = outcome.receipt.as_ref().map(|(receipt, json)| {
+        let short = receipt.request.to_hex()[..8].to_owned();
+        (
+            browser::json_data_url(json),
+            format!("cheer-receipt-{short}.json"),
+        )
+    });
+    rsx! {
+        if let Some(label) = label {
+            p { class: "small", "{label}" }
+        }
+        p { class, "{outcome.headline()}" }
+        if outcome.accepted() {
+            if received != amount.get() {
+                p { "You paid {paid} (requested {asked})." }
+            }
+        } else {
+            p { "Counted so far: {total}; {remaining} to go." }
+            p { class: "small",
+                "Top up soon: a cheer that reaches the minimum long after it was sent goes on without an on-stream alert."
+            }
+        }
+        ul { class: "payments",
+            for payment in outcome.payments.iter() {
+                li {
+                    "{form::describe_amount(&Amount::Btc(payment.amount))} by {method_name(payment.method())}"
+                    if !payment.counted {
+                        " (received, not counted)"
+                    }
+                }
+            }
+        }
+        for problem in outcome.problems.iter() {
+            p { class: "strong", "Something in the streamer's acknowledgements doesn't add up: {problem}" }
+        }
+        if let Some((href, file)) = receipt {
+            p {
+                a { href: "{href}", download: "{file}", "Save receipt" }
+                span { class: "small",
+                    " The streamer's signed statement of this cheer, to show others. It holds no payment details."
+                }
+            }
+        }
+    }
+}
+
+fn method_name(method: Option<Method>) -> &'static str {
+    match method {
+        Some(Method::Lightning) => "Lightning",
+        Some(Method::Ark) => "Ark",
+        None => "another method",
+    }
+}
+
+/// `text` as an SVG QR code.
+fn qr_svg(text: &str) -> Option<String> {
+    let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::M).ok()?;
+    Some(
+        code.render::<qrcode::render::svg::Color>()
+            .min_dimensions(256, 256)
+            .quiet_zone(true)
+            .build(),
+    )
+}

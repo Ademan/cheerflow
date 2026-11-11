@@ -1182,6 +1182,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "lightning-invoice",
+ "nostr",
  "nostr-pow-worker",
  "nostr-sdk",
  "qrcode",

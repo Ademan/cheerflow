@@ -2,6 +2,7 @@
 //! host, and Web Workers to mine proof of work in.
 
 use cheerflow_payer::clock::Clock;
+use cheerflow_payer::history::History;
 use cheerflow_payer::pow::Miner;
 use dioxus::prelude::*;
 use nostr_pow_worker::{PowPool, Progress, UnsignedEvent, WorkerUrls, default_worker_count};
@@ -81,6 +82,56 @@ pub async fn copy(text: &str) -> bool {
     };
     let promise = window.navigator().clipboard().write_text(text);
     JsFuture::from(promise).await.is_ok()
+}
+
+/// Where the payment history is kept in local storage.
+const HISTORY_KEY: &str = "cheerflow.history";
+
+fn local_storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+/// The stored payment history; empty if there is none or storage is
+/// unavailable (the page works without it).
+pub fn load_history() -> History {
+    local_storage()
+        .and_then(|storage| storage.get_item(HISTORY_KEY).ok().flatten())
+        .map(|json| History::from_json(&json))
+        .unwrap_or_default()
+}
+
+/// Stores the history; silently does nothing if storage is unavailable or
+/// full.
+pub fn save_history(history: &History) {
+    if let Some(storage) = local_storage() {
+        let _ = storage.set_item(HISTORY_KEY, &history.to_json());
+    }
+}
+
+/// Changes the history and stores it.
+pub fn remember(mut history: Signal<History>, change: impl FnOnce(&mut History)) {
+    change(&mut history.write());
+    save_history(&history.read());
+}
+
+/// Asks the viewer to confirm. `false` if the browser won't ask.
+pub fn confirm(message: &str) -> bool {
+    web_sys::window()
+        .and_then(|window| window.confirm_with_message(message).ok())
+        .unwrap_or(false)
+}
+
+/// `json` as a `data:` URL, for a download link.
+pub fn json_data_url(json: &str) -> String {
+    let encoded: String = js_sys::encode_uri_component(json).into();
+    format!("data:application/json;charset=utf-8,{encoded}")
+}
+
+/// Unix seconds as a local date and time.
+pub fn local_time(secs: u64) -> String {
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(secs as f64 * 1000.0));
+    date.to_locale_string("default", &wasm_bindgen::JsValue::UNDEFINED)
+        .into()
 }
 
 /// Mines in Web Workers, started on first use and kept for retries.
