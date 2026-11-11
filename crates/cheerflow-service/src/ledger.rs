@@ -2120,7 +2120,7 @@ mod tests {
                 reply: &reply,
                 relays: &relays(),
                 min_sats: &[],
-                vtxo_limits: credit::VTXO_LIMITS,
+                vtxo_limits: credit::DESIGNED,
             })
             .unwrap();
 
@@ -2180,7 +2180,7 @@ mod tests {
                 reply: &reply,
                 relays: &relays(),
                 min_sats: &[],
-                vtxo_limits: credit::VTXO_LIMITS,
+                vtxo_limits: credit::DESIGNED,
             })
             .unwrap();
         let quote: Option<String> = ledger
@@ -2214,7 +2214,7 @@ mod tests {
                 reply: &reply,
                 relays: &relays(),
                 min_sats: &[],
-                vtxo_limits: credit::VTXO_LIMITS,
+                vtxo_limits: credit::DESIGNED,
             })
         };
 
@@ -2251,7 +2251,7 @@ mod tests {
                     reply: &reply,
                     relays: &relays(),
                     min_sats: &[],
-                    vtxo_limits: credit::VTXO_LIMITS,
+                    vtxo_limits: credit::DESIGNED,
                 })
                 .is_err()
         );
@@ -2283,7 +2283,7 @@ mod tests {
                     reply: &reply,
                     relays: &relays(),
                     min_sats: &[],
-                    vtxo_limits: credit::VTXO_LIMITS,
+                    vtxo_limits: credit::DESIGNED,
                 })
                 .is_err()
         );
@@ -2298,7 +2298,7 @@ mod tests {
 
     /// As [`invoiced`], with these minimums.
     fn invoiced_with_min(ledger: &mut Ledger, min_sats: &[(Method, Sats)]) -> (String, String) {
-        invoiced_with(ledger, min_sats, credit::VTXO_LIMITS)
+        invoiced_with(ledger, min_sats, credit::DESIGNED)
     }
 
     /// As [`invoiced`], with these minimums and Ark VTXO limits.
@@ -3829,7 +3829,7 @@ mod tests {
     fn a_credit_waiting_an_hour_for_a_rate_can_be_dropped() {
         let temp = TempLedger::new("review-rate");
         let mut ledger = with_pool(&temp);
-        invoiced_as(&mut ledger, &[], credit::VTXO_LIMITS, ("0.00004762", "BTC"));
+        invoiced_as(&mut ledger, &[], credit::DESIGNED, ("0.00004762", "BTC"));
         let ark = movement(
             1,
             BarkStatus::Successful,

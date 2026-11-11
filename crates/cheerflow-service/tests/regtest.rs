@@ -1221,12 +1221,13 @@ async fn the_service_runs() {
     assert_eq!(credited.iter().filter(|credit| credit.alert).count(), 1);
     // Every counted sat is posted once, at $100,000 per BTC: a cent per 10
     // sats, each donation rounded half up on its own. (Bark may split the
-    // payment so that a piece below min_vtxo doesn't count.)
+    // payment; for the pilot every piece counts.)
     let counted: u64 = credited
         .iter()
         .filter(|credit| credit.counted)
         .map(|credit| credit.sats)
         .sum();
+    assert_eq!(counted, 21_000, "{credited:?}");
     let posts = sink.posted();
     let rounding = posts.len() as u64 - 1;
     assert!(
@@ -1381,8 +1382,8 @@ async fn a_payer_cheers_from_a_link() {
     );
 
     // Paid by Ark: acknowledged, with a receipt, once credited. The payer's
-    // wallet may send several VTXOs, credited one pass at a time, and any
-    // below `min_vtxo` is received but not counted.
+    // wallet may send several VTXOs, credited one pass at a time; for the
+    // pilot all of them count.
     pay_ark(&invoice.ark[0].address, 2_100);
     let (receipt, counted) = loop {
         match pending.next(Duration::from_secs(30)).await {
@@ -1400,7 +1401,7 @@ async fn a_payer_cheers_from_a_link() {
         }
     };
     assert_eq!(receipt.request, pending.request);
-    assert_eq!(receipt.total, counted);
+    assert_eq!((receipt.total.get(), counted.get()), (2_100, 2_100));
     pending.close().await;
 
     commands.send(run::Command::Shutdown).await.unwrap();
