@@ -49,6 +49,11 @@ pub struct Entry {
     pub reply_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_until: Option<u64>,
+    /// The payer gave up on a part-paid cheer: no more top-up prompts.
+    /// What arrived stays with the streamer, and anything arriving later
+    /// still counts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub abandoned: bool,
 }
 
 impl Entry {
@@ -74,6 +79,7 @@ impl Entry {
             acknowledgements: Vec::new(),
             reply_key: None,
             key_until: None,
+            abandoned: false,
         }
     }
 
@@ -178,12 +184,13 @@ impl Entry {
         })
     }
 
-    /// Where the request stands, in a word: `accepted`, `below minimum`,
-    /// `paid`, `expired`, `awaiting payment`, `no invoice`.
+    /// Where the request stands, in a word: `accepted`, `abandoned`,
+    /// `below minimum`, `paid`, `expired`, `awaiting payment`, `no invoice`.
     pub fn state(&self, now: Timestamp) -> &'static str {
         if let Some(outcome) = self.outcome() {
             return match outcome.status {
                 Some(ReceiptStatus::Accepted) => "accepted",
+                _ if self.abandoned => "abandoned",
                 Some(ReceiptStatus::BelowMin) => "below minimum",
                 None => "paid",
             };
@@ -402,6 +409,23 @@ mod tests {
         assert_eq!(lookup.reply_keys.public_key(), test_keys(4).public_key());
         assert_eq!(lookup.request, target().request);
         assert_eq!(lookup.relays.len(), 1);
+    }
+
+    #[test]
+    fn an_abandoned_cheer_says_so_until_accepted() {
+        let mut entry = entry();
+        let reply = Reply::invoice(&target(), Timestamp::from_secs(CREATED), invoice());
+        entry.set_invoice(&reply, &test_keys(4));
+        assert!(entry.add_acknowledgement(&acknowledgement(ReceiptStatus::BelowMin)));
+        let now = Timestamp::from_secs(CREATED);
+        assert_eq!(entry.state(now), "below minimum");
+        entry.abandoned = true;
+        assert_eq!(entry.state(now), "abandoned");
+        let stored = serde_json::to_string(&entry).unwrap();
+        assert_eq!(serde_json::from_str::<Entry>(&stored).unwrap(), entry);
+        // The rest arriving anyway still counts.
+        assert!(entry.add_acknowledgement(&acknowledgement(ReceiptStatus::Accepted)));
+        assert_eq!(entry.state(now), "accepted");
     }
 
     #[test]

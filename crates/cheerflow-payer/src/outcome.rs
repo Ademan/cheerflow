@@ -6,6 +6,7 @@ use cheerflow_proto::amount::Sats;
 use cheerflow_proto::endpoint::Endpoint;
 use cheerflow_proto::method::Method;
 use cheerflow_proto::receipt::{self, Acknowledgement, Payment, Receipt, ReceiptStatus, Statement};
+use cheerflow_proto::reply::Bolt11;
 
 use crate::verify::Checked;
 
@@ -91,6 +92,26 @@ pub struct Payable {
     pub due: Sats,
     /// Why a destination was taken away, for the viewer.
     pub notes: Vec<&'static str>,
+    /// The Lightning invoice, taken away because something else has been
+    /// received, yet still unpaid: it can be shown again, with a warning,
+    /// for a payer who would rather overpay than let what they paid fall
+    /// short of the minimum.
+    pub withheld_lightning: Option<Bolt11>,
+}
+
+impl Payable {
+    /// How much more than is due paying the withheld Lightning invoice
+    /// would send.
+    pub fn lightning_overpay(&self) -> Sats {
+        Sats::new(
+            self.checked
+                .invoice
+                .amount
+                .get()
+                .saturating_sub(self.due.get()),
+        )
+        .expect("below the amount")
+    }
 }
 
 /// What may still be paid of `checked` (§3.9): nothing once accepted, which
@@ -102,6 +123,7 @@ pub fn payable(checked: &Checked, outcome: Option<&Outcome>, endpoint: &Endpoint
         checked: checked.clone(),
         due: checked.invoice.amount,
         notes: Vec::new(),
+        withheld_lightning: None,
     };
     let Some(outcome) = outcome else {
         return payable;
@@ -123,7 +145,14 @@ pub fn payable(checked: &Checked, outcome: Option<&Outcome>, endpoint: &Endpoint
     // A Lightning invoice is for its whole amount: once anything has been
     // received it would overpay, and once paid it can't be paid again.
     if !outcome.payments.is_empty() {
-        payable.checked.lightning = None;
+        let paid_by_lightning = outcome
+            .payments
+            .iter()
+            .any(|payment| payment.method() == Some(Method::Lightning));
+        let lightning = payable.checked.lightning.take();
+        if !paid_by_lightning {
+            payable.withheld_lightning = lightning;
+        }
     }
     if !payable.checked.ark.is_empty() {
         let limits = endpoint.vtxo_limits();
@@ -264,11 +293,15 @@ mod tests {
         assert_eq!(rest.due.get(), 1_100);
         assert_eq!(rest.checked.lightning, None);
         assert_eq!(rest.checked.ark.len(), 1);
+        // It can be shown again, with what it would overpay.
+        assert_eq!(rest.withheld_lightning, all.checked.lightning);
+        assert_eq!(rest.lightning_overpay().get(), 1_000);
 
         // Paid by Lightning, short of the minimum: that invoice is spent.
         let part = below(vec![lightning(1_000)]).unwrap();
         let rest = payable(&checked(), Some(&part), &endpoint);
         assert_eq!(rest.checked.lightning, None);
+        assert_eq!(rest.withheld_lightning, None);
         assert_eq!(rest.checked.ark.len(), 1);
 
         // The VTXO cap reached: no Ark either.
