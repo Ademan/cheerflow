@@ -1,0 +1,89 @@
+//! What the page takes from the browser: its own address, the time from its
+//! host, and Web Workers to mine proof of work in.
+
+use cheerflow_payer::clock::Clock;
+use cheerflow_payer::pow::Miner;
+use dioxus::prelude::*;
+use nostr_pow_worker::{PowPool, Progress, UnsignedEvent, WorkerUrls, default_worker_count};
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
+
+const BOOTSTRAP: Asset = asset!("/assets/nostr-pow-worker/bootstrap.js");
+const GLUE: Asset = asset!("/assets/nostr-pow-worker/nostr_pow_worker.js");
+const WASM: Asset = asset!("/assets/nostr-pow-worker/nostr_pow_worker_bg.wasm");
+
+/// The page's query string, e.g. `?e=naddr1…`.
+pub fn query() -> String {
+    web_sys::window()
+        .and_then(|window| window.location().search().ok())
+        .unwrap_or_default()
+}
+
+/// The local clock, in seconds.
+pub fn local_secs() -> u64 {
+    (js_sys::Date::now() / 1000.0) as u64
+}
+
+/// The clock corrected by the page host's `Date` header (a same-origin
+/// request, so the header is readable). No correction if it fails.
+pub async fn clock() -> Clock {
+    let Some(window) = web_sys::window() else {
+        return Clock::default();
+    };
+    let init = web_sys::RequestInit::new();
+    init.set_method("HEAD");
+    init.set_cache(web_sys::RequestCache::NoStore);
+    let href = window.location().href().unwrap_or_default();
+    let response = JsFuture::from(window.fetch_with_str_and_init(&href, &init)).await;
+    let date = response
+        .ok()
+        .and_then(|response| response.dyn_into::<web_sys::Response>().ok())
+        .and_then(|response| response.headers().get("date").ok().flatten());
+    match date {
+        Some(date) => Clock::from_date_header(&date, local_secs()),
+        None => Clock::default(),
+    }
+}
+
+/// Mines in Web Workers, started on first use and kept for retries.
+pub struct WorkerMiner {
+    pool: Option<PowPool>,
+    progress: Signal<Option<Progress>>,
+}
+
+impl WorkerMiner {
+    /// Reports progress to `progress`.
+    pub fn new(progress: Signal<Option<Progress>>) -> WorkerMiner {
+        WorkerMiner {
+            pool: None,
+            progress,
+        }
+    }
+}
+
+impl Miner for WorkerMiner {
+    async fn mine(
+        &mut self,
+        event: UnsignedEvent,
+        bits: u8,
+        clock: Clock,
+    ) -> Result<UnsignedEvent, String> {
+        if self.pool.is_none() {
+            let urls = WorkerUrls {
+                bootstrap: BOOTSTRAP.to_string(),
+                glue: GLUE.to_string(),
+                wasm: WASM.to_string(),
+            };
+            let pool = PowPool::new(&urls, default_worker_count()).map_err(|e| e.to_string())?;
+            self.pool = Some(pool);
+        }
+        let pool = self.pool.as_mut().expect("just started");
+        let mut progress = self.progress;
+        let mined = pool
+            .mine(event, bits, clock.offset, |p| progress.set(Some(p)))
+            .await
+            .map_err(|error| error.to_string());
+        progress.set(None);
+        mined
+    }
+}

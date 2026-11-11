@@ -1,0 +1,378 @@
+//! The page (`cheerflow-spa.md` §2.3), Phase D steps 1 to 3: resolve the
+//! link, show the status, take the form, send the request and wait. The
+//! invoice is shown plainly for now; verifying it and the pay screen come
+//! next (steps 4 and 5).
+
+use cheerflow_payer::clock::Clock;
+use cheerflow_payer::form::{self, Precheck};
+use cheerflow_payer::link::Link;
+use cheerflow_payer::resolve::{self, LiveState, Resolved};
+use cheerflow_payer::send::{self, Draft, GIVE_UP, Received, STILL_WAITING};
+use cheerflow_proto::amount::Denomination;
+use cheerflow_proto::method::Method;
+use cheerflow_proto::receipt::{Acknowledgement, ReceiptStatus, Statement};
+use cheerflow_proto::reply::{ErrorCode, ErrorReply, Invoice, ReplyBody};
+use dioxus::core::Task;
+use dioxus::prelude::*;
+use nostr_pow_worker::Progress;
+
+use crate::browser::{self, WorkerMiner};
+
+const STYLE: &str = "
+body { font-family: system-ui, sans-serif; max-width: 32rem; margin: 2rem auto; padding: 0 1rem; }
+label { display: block; margin-top: 1rem; }
+input, textarea, select { font: inherit; width: 100%; box-sizing: border-box; }
+.row { display: flex; gap: .5rem; } .row input { flex: 1; } .row select { width: auto; }
+.notice { background: #fff4d6; padding: .5rem .75rem; border-radius: .25rem; }
+.error { color: #a00; }
+.count { font-size: .8rem; color: #666; text-align: right; }
+code { word-break: break-all; }
+button { font: inherit; margin-top: 1rem; padding: .5rem 1rem; }
+";
+
+#[component]
+pub fn App() -> Element {
+    let resolved = use_resource(|| async {
+        let link = Link::parse(&browser::query()).map_err(|error| error.to_string())?;
+        let clock = browser::clock().await;
+        let resolved = resolve::resolve(&link, clock.current())
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok::<_, String>((link, clock, resolved))
+    });
+    let body = match &*resolved.read() {
+        None => rsx! { p { "Finding the streamer…" } },
+        Some(Err(error)) => rsx! { p { class: "error", "{error}" } },
+        Some(Ok((link, clock, resolved))) => rsx! {
+            Cheer { link: link.clone(), clock: *clock, resolved: resolved.clone() }
+        },
+    };
+    rsx! {
+        style { {STYLE} }
+        h1 { "Cheer" }
+        {body}
+    }
+}
+
+/// Where a request is.
+#[derive(Clone, Debug, PartialEq)]
+enum Phase {
+    Form,
+    Mining { bits: u8 },
+    Sending,
+    Waiting { still: bool },
+    GaveUp,
+    Failed(String),
+    Refused(ErrorReply),
+    Invoiced(Invoice),
+}
+
+#[component]
+fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
+    let endpoint = resolved.endpoint.clone();
+    let currency = endpoint
+        .currency
+        .filter(|denomination| *denomination != Denomination::Btc);
+    let mut denomination = use_signal(|| currency.unwrap_or(Denomination::Btc));
+    let mut name = use_signal(String::new);
+    let mut message = use_signal(String::new);
+    let mut amount = use_signal(String::new);
+    let mut problem = use_signal(|| None::<String>);
+    let mut phase = use_signal(|| Phase::Form);
+    let mut acknowledgements = use_signal(Vec::<Acknowledgement>::new);
+    let progress = use_signal(|| None::<Progress>);
+    let mut task = use_signal(|| None::<Task>);
+
+    let methods = describe_methods(&endpoint.methods);
+    let max_message = endpoint.max_len_message;
+    let max_name = endpoint.max_len_name;
+    let message_count = message.read().chars().count();
+
+    let send_endpoint = endpoint.clone();
+    let live_event = link.live_event().cloned();
+    let submit = move |_| {
+        let endpoint = send_endpoint.clone();
+        let amount = match form::read_amount(&amount.read(), denomination()) {
+            Ok(amount) => amount,
+            Err(error) => return problem.set(Some(error.to_string())),
+        };
+        let (name, message) = match form::check_text(&endpoint, &name.read(), &message.read()) {
+            Ok(text) => text,
+            Err(error) => return problem.set(Some(error.to_string())),
+        };
+        if let Precheck::Outside(limit) = form::precheck(&endpoint, &amount, |_| None) {
+            let limit = form::describe_limit(&limit);
+            return problem.set(Some(format!("The streamer takes cheers of {limit}.")));
+        }
+        problem.set(None);
+        acknowledgements.set(Vec::new());
+        let draft = Draft {
+            amount,
+            name,
+            message,
+            live_event: live_event.clone(),
+        };
+        let running = spawn(async move {
+            run(endpoint, draft, clock, phase, acknowledgements, progress).await;
+        });
+        task.set(Some(running));
+    };
+    let cancel = move |_| {
+        if let Some(running) = task.take() {
+            running.cancel();
+        }
+        phase.set(Phase::Form);
+    };
+
+    let busy = matches!(
+        phase(),
+        Phase::Mining { .. } | Phase::Sending | Phase::Waiting { .. }
+    );
+    rsx! {
+        if !endpoint.description.is_empty() {
+            p { "{endpoint.description}" }
+        }
+        if !resolved.accepting {
+            p { class: "notice",
+                "It looks like the streamer isn't accepting cheers right now. You can still try."
+            }
+        }
+        if resolved.live == Some(LiveState::Ended) {
+            p { class: "notice", "This stream has ended. You can still cheer." }
+        }
+        if endpoint.methods.is_empty() {
+            p { class: "error", "This streamer takes no payment method this page knows." }
+        } else {
+            p { "{methods}" }
+        }
+
+        label { "Name (optional)"
+            input {
+                value: "{name}",
+                maxlength: max_name.map(|n| n.to_string()),
+                disabled: busy,
+                oninput: move |e| name.set(e.value()),
+            }
+        }
+        label { "Message"
+            textarea {
+                rows: "3",
+                value: "{message}",
+                disabled: busy,
+                oninput: move |e| message.set(e.value()),
+            }
+        }
+        if let Some(max) = max_message {
+            p { class: "count", "{message_count}/{max}" }
+        }
+        label { "Amount" }
+        div { class: "row",
+            input {
+                inputmode: "decimal",
+                value: "{amount}",
+                disabled: busy,
+                oninput: move |e| amount.set(e.value()),
+            }
+            select {
+                disabled: busy,
+                onchange: move |e| {
+                    if let Ok(chosen) = Denomination::parse(&e.value()) {
+                        denomination.set(chosen);
+                    }
+                },
+                if let Some(currency) = currency {
+                    option {
+                        value: "{currency.code()}",
+                        selected: denomination() == currency,
+                        "{currency.code()}"
+                    }
+                }
+                option { value: "BTC", selected: denomination() == Denomination::Btc, "sats" }
+            }
+        }
+        if let Some(problem) = problem() {
+            p { class: "error", "{problem}" }
+        }
+        if busy {
+            button { onclick: cancel, "Cancel" }
+        } else {
+            button { onclick: submit, "Cheer" }
+        }
+
+        Status {
+            phase: phase(),
+            rate: progress().map_or(0.0, |p| p.hashes_per_sec() / 1000.0),
+            endpoint_limits: limits_text(&endpoint),
+        }
+        for ack in acknowledgements() {
+            Payment { ack }
+        }
+    }
+}
+
+/// Sends the request, mining when the endpoint or the service asks, and
+/// waits for the reply, then for acknowledgements.
+async fn run(
+    endpoint: cheerflow_proto::endpoint::Endpoint,
+    draft: Draft,
+    clock: Clock,
+    mut phase: Signal<Phase>,
+    mut acknowledgements: Signal<Vec<Acknowledgement>>,
+    progress: Signal<Option<Progress>>,
+) {
+    let mut miner = WorkerMiner::new(progress);
+    let mut bits = None;
+    loop {
+        let wanted = bits.max(endpoint.pow).unwrap_or(0);
+        phase.set(if wanted > 0 {
+            Phase::Mining { bits: wanted }
+        } else {
+            Phase::Sending
+        });
+        let mut pending = match send::send(&endpoint, &draft, clock, bits, &mut miner).await {
+            Ok(pending) => pending,
+            Err(error) => return phase.set(Phase::Failed(error.to_string())),
+        };
+        phase.set(Phase::Waiting { still: false });
+        let mut reply = next_reply(&mut pending, STILL_WAITING).await;
+        if reply.is_none() {
+            phase.set(Phase::Waiting { still: true });
+            reply = next_reply(&mut pending, GIVE_UP - STILL_WAITING).await;
+        }
+        let Some(reply) = reply else {
+            pending.close().await;
+            return phase.set(Phase::GaveUp);
+        };
+        match reply.body {
+            ReplyBody::Error(ErrorReply {
+                code: ErrorCode::PowRequired(asked),
+                ..
+            }) => {
+                pending.close().await;
+                // A reply must say how much; if it doesn't, ask for more
+                // than was sent.
+                bits = Some(asked.unwrap_or(wanted.saturating_add(4).max(8)));
+            }
+            ReplyBody::Error(error) => {
+                pending.close().await;
+                return phase.set(Phase::Refused(error));
+            }
+            ReplyBody::Invoice(invoice) => {
+                phase.set(Phase::Invoiced(invoice));
+                // Acknowledgements, while the page is open (§3.9).
+                loop {
+                    if let Some(Received::Acknowledgement(ack)) =
+                        pending.next(std::time::Duration::from_secs(3600)).await
+                    {
+                        acknowledgements.write().push(ack);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The next reply within `wait`, passing over acknowledgements that come
+/// first.
+async fn next_reply(
+    pending: &mut send::Pending,
+    wait: std::time::Duration,
+) -> Option<cheerflow_proto::reply::Reply> {
+    match pending.next(wait).await? {
+        Received::Reply(reply) => Some(reply),
+        Received::Acknowledgement(_) => Box::pin(next_reply(pending, wait)).await,
+    }
+}
+
+#[component]
+fn Status(phase: Phase, rate: f64, endpoint_limits: String) -> Element {
+    match phase {
+        Phase::Form => rsx! {},
+        Phase::Mining { bits } => rsx! {
+            p { "Working for the streamer's spam protection ({bits} bits, {rate:.0} kH/s)…" }
+        },
+        Phase::Sending => rsx! { p { "Sending…" } },
+        Phase::Waiting { still: false } => rsx! { p { "Waiting for the streamer…" } },
+        Phase::Waiting { still: true } => rsx! { p { "Still waiting…" } },
+        Phase::GaveUp => rsx! {
+            p { class: "error",
+                "The streamer may not be accepting cheers right now. Try again in a moment."
+            }
+        },
+        Phase::Failed(error) => rsx! { p { class: "error", "{error}" } },
+        Phase::Refused(error) => {
+            let text = match &error.code {
+                ErrorCode::Busy => match error.retry_after {
+                    Some(seconds) => format!("The streamer is busy; try again in {seconds} s."),
+                    None => "The streamer is busy; try again shortly.".to_owned(),
+                },
+                ErrorCode::AmountOutOfRange => {
+                    format!("The amount is outside what the streamer takes. {endpoint_limits}")
+                }
+                ErrorCode::UnsupportedCurrency(codes) => {
+                    let codes: Vec<&str> = codes.iter().map(Denomination::code).collect();
+                    format!("The streamer takes: {}.", codes.join(", "))
+                }
+                ErrorCode::PowRequired(_) => "The streamer asked for more work.".to_owned(),
+                ErrorCode::Invalid | ErrorCode::Unknown(_) => {
+                    format!("The streamer refused the cheer: {}", error.message)
+                }
+            };
+            rsx! { p { class: "error", "{text}" } }
+        }
+        Phase::Invoiced(invoice) => {
+            let sats = form::describe_amount(&cheerflow_proto::amount::Amount::Btc(invoice.amount));
+            rsx! {
+                h2 { "Pay {sats}" }
+                if let Some(bolt11) = &invoice.bolt11 {
+                    p { "Lightning:" }
+                    p { code { "{bolt11.as_str()}" } }
+                }
+                for ark in invoice.ark.iter() {
+                    p { "Ark:" }
+                    p { code { "{ark.address}" } }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn Payment(ack: Acknowledgement) -> Element {
+    let total = form::describe_amount(&cheerflow_proto::amount::Amount::Btc(ack.total()));
+    // Receipts are checked properly with the payments list (step 6).
+    let status = match &ack.statement {
+        Statement::Status(status) => Some(*status),
+        Statement::Receipt(_) => ack.receipt().and_then(Result::ok).map(|r| r.status),
+    };
+    let status = match status {
+        Some(ReceiptStatus::Accepted) => "Received, thank you!",
+        Some(ReceiptStatus::BelowMin) => {
+            "Received, but below the minimum: your name and message won't be shown unless the rest arrives."
+        }
+        None => "Received.",
+    };
+    rsx! { p { "{status} ({total} so far)" } }
+}
+
+fn describe_methods(methods: &[Method]) -> String {
+    match (
+        methods.contains(&Method::Lightning),
+        methods.contains(&Method::Ark),
+    ) {
+        (true, true) => "Pay with Lightning or Ark.",
+        (true, false) => "Pay with Lightning.",
+        (false, true) => "Pay with Ark.",
+        (false, false) => "",
+    }
+    .to_owned()
+}
+
+fn limits_text(endpoint: &cheerflow_proto::endpoint::Endpoint) -> String {
+    let limits: Vec<String> = endpoint.limits.iter().map(form::describe_limit).collect();
+    if limits.is_empty() {
+        String::new()
+    } else {
+        format!("It takes cheers of {}.", limits.join(", "))
+    }
+}

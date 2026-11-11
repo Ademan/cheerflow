@@ -1169,6 +1169,7 @@ version = "0.1.0"
 dependencies = [
  "ark-lib",
  "bip321",
+ "cheerflow-payer",
  "cheerflow-proto",
  "cheerflow-rates",
  "dioxus",
@@ -1181,6 +1182,8 @@ dependencies = [
  "secp256k1-sys 0.10.1",
  "secp256k1-sys 0.14.1",
  "universal-time",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
 ]
 
