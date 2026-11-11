@@ -1447,26 +1447,7 @@ async fn a_payer_cheers_from_a_link() {
 
     // Later, from the history: "check for receipts" finds them again with
     // the reply key alone, the page having closed.
-    let mut entry = Entry {
-        request: pending.request.to_hex(),
-        endpoint: naddr.to_string(),
-        streamer: resolved.endpoint.description.clone(),
-        service: resolved.endpoint.service.to_hex(),
-        relays: resolved
-            .endpoint
-            .relays
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
-        sent_at: Timestamp::now().as_secs(),
-        name: draft.name.clone(),
-        message: draft.message.clone(),
-        requested: "2.10 USD".to_owned(),
-        invoice: None,
-        acknowledgements: Vec::new(),
-        reply_key: None,
-        key_until: None,
-    };
+    let mut entry = Entry::new(pending.request, &resolved.event, &draft, Timestamp::now());
     entry.set_invoice(&reply, pending.reply_keys());
     let lookup = entry.lookup().unwrap();
     pending.close().await;

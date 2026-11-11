@@ -4,14 +4,19 @@
 //! inside an acknowledgement stays exactly as signed), read back with the
 //! same parsing as when they arrived.
 
-use cheerflow_proto::receipt::Acknowledgement;
-use cheerflow_proto::reply::{Reply, ReplyBody};
-use nostr::event::{EventId, UnsignedEvent};
+use cheerflow_proto::amount::Amount;
+use cheerflow_proto::endpoint::Endpoint;
+use cheerflow_proto::receipt::{Acknowledgement, ReceiptStatus};
+use cheerflow_proto::reply::{Invoice, Reply, ReplyBody};
+use nostr::event::{Event, EventId, UnsignedEvent};
 use nostr::key::{Keys, PublicKey, SecretKey};
+use nostr::nips::nip19::{Nip19Coordinate, ToBech32};
 use nostr::types::{RelayUrl, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::outcome::Outcome;
+use crate::send::Draft;
+use crate::verify::{self, Checked};
 
 /// How long a reply key is kept after its invoice expires: as long as
 /// relays keep acknowledgements (`kind:1059`, about a week).
@@ -25,20 +30,15 @@ pub const MAX_ENTRIES: usize = 200;
 pub struct Entry {
     /// The request id, hex.
     pub request: String,
-    /// The endpoint, as an `naddr`.
+    /// The endpoint's signed event (JSON), as it was when the request was
+    /// sent: its service key, relays and limits.
     pub endpoint: String,
-    /// The endpoint's description, to tell streamers apart.
-    pub streamer: String,
-    /// The endpoint's service key, hex: who the acknowledgements are from.
-    pub service: String,
-    /// The endpoint's relays: where acknowledgements are fetched.
-    pub relays: Vec<String>,
     /// When it was sent, Unix seconds.
     pub sent_at: u64,
     pub name: Option<String>,
     pub message: String,
-    /// The amount asked for, for the viewer (`5.00 USD`).
-    pub requested: String,
+    /// The amount asked for: its value and denomination (`5.00`, `USD`).
+    pub amount: [String; 2],
     /// The invoice, as the decrypted reply rumor (JSON).
     pub invoice: Option<String>,
     /// Every acknowledgement, as decrypted rumors (JSON).
@@ -52,13 +52,74 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// An entry for the request `request`, sent at `sent_at` to the
+    /// endpoint in `endpoint_event`.
+    pub fn new(
+        request: EventId,
+        endpoint_event: &Event,
+        draft: &Draft,
+        sent_at: Timestamp,
+    ) -> Entry {
+        Entry {
+            request: request.to_hex(),
+            endpoint: endpoint_event.as_json(),
+            sent_at: sent_at.as_secs(),
+            name: draft.name.clone(),
+            message: draft.message.clone(),
+            amount: [
+                draft.amount.to_value_string(),
+                draft.amount.denomination().code().to_owned(),
+            ],
+            invoice: None,
+            acknowledgements: Vec::new(),
+            reply_key: None,
+            key_until: None,
+        }
+    }
+
+    /// The endpoint, if its event still reads.
+    pub fn endpoint(&self) -> Option<Endpoint> {
+        Endpoint::from_event(&Event::from_json(&self.endpoint).ok()?).ok()
+    }
+
+    /// The endpoint as an `naddr`, with its relays.
+    pub fn naddr(&self) -> Option<String> {
+        let endpoint = self.endpoint()?;
+        Nip19Coordinate::new(endpoint.coordinate(), endpoint.relays)
+            .to_bech32()
+            .ok()
+    }
+
+    /// The amount asked for.
+    pub fn requested(&self) -> Option<Amount> {
+        Amount::parse(&self.amount[0], &self.amount[1]).ok()
+    }
+
+    /// The invoice, checked again as when it arrived (for `expected`, with
+    /// no rates), to show its payment details.
+    pub fn checked(&self, expected: bitcoin::Network) -> Option<Checked> {
+        let reply = self.reply()?;
+        let ReplyBody::Invoice(invoice) = reply.body else {
+            return None;
+        };
+        verify::check(
+            invoice,
+            reply.created_at,
+            &self.requested()?,
+            &self.endpoint()?,
+            expected,
+            |_| None,
+        )
+        .ok()
+    }
+
     /// The invoice, if one came and still reads.
     pub fn reply(&self) -> Option<Reply> {
         let rumor = UnsignedEvent::from_json(self.invoice.as_ref()?).ok()?;
         Reply::from_rumor(&rumor).ok()
     }
 
-    pub fn invoice(&self) -> Option<cheerflow_proto::reply::Invoice> {
+    pub fn invoice(&self) -> Option<Invoice> {
         match self.reply()?.body {
             ReplyBody::Invoice(invoice) => Some(invoice),
             ReplyBody::Error(_) => None,
@@ -108,15 +169,12 @@ impl Entry {
     /// What "check for receipts" needs: the reply key, the service key, the
     /// request and the relays. `None` once the key is gone.
     pub fn lookup(&self) -> Option<Lookup> {
+        let endpoint = self.endpoint()?;
         Some(Lookup {
             reply_keys: self.reply_keys()?,
-            service: PublicKey::from_hex(&self.service).ok()?,
+            service: endpoint.service,
             request: EventId::from_hex(&self.request).ok()?,
-            relays: self
-                .relays
-                .iter()
-                .filter_map(|relay| RelayUrl::parse(relay).ok())
-                .collect(),
+            relays: endpoint.relays,
         })
     }
 
@@ -125,8 +183,8 @@ impl Entry {
     pub fn state(&self, now: Timestamp) -> &'static str {
         if let Some(outcome) = self.outcome() {
             return match outcome.status {
-                Some(cheerflow_proto::receipt::ReceiptStatus::Accepted) => "accepted",
-                Some(cheerflow_proto::receipt::ReceiptStatus::BelowMin) => "below minimum",
+                Some(ReceiptStatus::Accepted) => "accepted",
+                Some(ReceiptStatus::BelowMin) => "below minimum",
                 None => "paid",
             };
         }
@@ -247,13 +305,16 @@ impl History {
 
 #[cfg(test)]
 mod tests {
-    use cheerflow_proto::receipt::{Payment, ReceiptStatus, Statement};
-    use cheerflow_proto::reply::Invoice;
+    use cheerflow_proto::amount::Denomination;
+    use cheerflow_proto::currency::Currency;
+    use cheerflow_proto::kind;
+    use cheerflow_proto::receipt::{Payment, Statement};
     use cheerflow_proto::request::ReplyTarget;
 
     use super::*;
-    use crate::test_keys;
+    use crate::form::read_amount;
     use crate::verify::tests::{CREATED, checked};
+    use crate::{signed, test_keys};
 
     fn target() -> ReplyTarget {
         ReplyTarget {
@@ -269,21 +330,32 @@ mod tests {
     }
 
     fn entry() -> Entry {
-        Entry {
-            request: target().request.to_hex(),
-            endpoint: "naddr1example".to_owned(),
-            streamer: "Ada streams".to_owned(),
-            service: target().service.to_hex(),
-            relays: vec!["wss://relay.example".to_owned()],
-            sent_at: CREATED,
+        let service = target().service.to_hex();
+        let endpoint = signed(
+            &test_keys(1),
+            kind::ENDPOINT,
+            CREATED,
+            &[
+                &["d", ""],
+                &["p", &service, "", "service"],
+                &["relay", "wss://relay.example"],
+                &["method", "lightning"],
+                &["method", "ark"],
+            ],
+        );
+        let usd = Denomination::Fiat(Currency::from_code("USD").unwrap());
+        let draft = Draft {
+            amount: read_amount("2.10", usd).unwrap(),
             name: Some("Bo".to_owned()),
             message: "hi".to_owned(),
-            requested: "2.10 USD".to_owned(),
-            invoice: None,
-            acknowledgements: Vec::new(),
-            reply_key: None,
-            key_until: None,
-        }
+            live_event: None,
+        };
+        Entry::new(
+            target().request,
+            &endpoint,
+            &draft,
+            Timestamp::from_secs(CREATED),
+        )
     }
 
     fn acknowledgement(status: ReceiptStatus) -> Acknowledgement {
@@ -308,6 +380,11 @@ mod tests {
         let reply = Reply::invoice(&target(), Timestamp::from_secs(CREATED), invoice());
         entry.set_invoice(&reply, &test_keys(4));
         assert_eq!(entry.invoice(), Some(invoice()));
+        assert_eq!(entry.requested().unwrap().to_value_string(), "2.10");
+        assert!(entry.naddr().unwrap().starts_with("naddr1"));
+        let again = entry.checked(bitcoin::Network::Bitcoin).unwrap();
+        assert_eq!(again.invoice, invoice());
+        assert_eq!(again.warnings, []);
         assert_eq!(
             entry.state(Timestamp::from_secs(CREATED)),
             "awaiting payment"
@@ -342,7 +419,7 @@ mod tests {
         let exported = history.export();
         assert!(!exported.contains(&test_keys(4).secret_key().to_secret_hex()));
         assert!(!exported.contains("reply_key"));
-        assert!(exported.contains("2.10 USD"));
+        assert!(exported.contains("2.10"));
 
         // Unreadable storage is an empty history.
         assert_eq!(History::from_json("{not json"), History::default());

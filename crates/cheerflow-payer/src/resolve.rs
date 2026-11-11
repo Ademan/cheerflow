@@ -26,6 +26,8 @@ const RELAY_LIST: Kind = Kind::from_u16(10002);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Resolved {
     pub endpoint: Endpoint,
+    /// The endpoint's signed event, kept with the payment history.
+    pub event: Event,
     /// An unexpired `accepting` status was found. Anything else means
     /// "probably not accepting"; the viewer may still try.
     pub accepting: bool,
@@ -78,15 +80,16 @@ impl std::error::Error for ResolveError {}
 /// The version of the endpoint at `coordinate` with the greatest
 /// `created_at`, among `events` that are valid endpoints by its author.
 /// Older versions may name a replaced service key.
-pub fn newest_endpoint(events: &[Event], coordinate: &Coordinate) -> Option<Endpoint> {
+pub fn newest_endpoint(events: &[Event], coordinate: &Coordinate) -> Option<(Endpoint, Event)> {
     events
         .iter()
-        .filter_map(|event| Endpoint::from_event(event).ok())
-        .filter(|endpoint| {
+        .filter_map(|event| Some((Endpoint::from_event(event).ok()?, event)))
+        .filter(|(endpoint, _)| {
             endpoint.identity == coordinate.public_key
                 && endpoint.identifier == coordinate.identifier
         })
-        .max_by_key(|endpoint| endpoint.created_at)
+        .max_by_key(|(endpoint, _)| endpoint.created_at)
+        .map(|(endpoint, event)| (endpoint, event.clone()))
 }
 
 /// Whether the newest valid status by `service` among `events` is an
@@ -235,7 +238,7 @@ pub async fn resolve(link: &Link, now: Timestamp) -> Result<Resolved, ResolveErr
     if !more.is_empty() {
         events.extend(fetch(&client, &more, vec![endpoint_filter]).await);
     }
-    let endpoint = newest_endpoint(&events, &coordinate).ok_or(ResolveError::NotFound)?;
+    let (endpoint, event) = newest_endpoint(&events, &coordinate).ok_or(ResolveError::NotFound)?;
     if endpoint.is_expired(now) {
         return Err(ResolveError::Expired);
     }
@@ -257,6 +260,7 @@ pub async fn resolve(link: &Link, now: Timestamp) -> Result<Resolved, ResolveErr
     client.shutdown().await;
     Ok(Resolved {
         endpoint,
+        event,
         accepting,
         live,
     })
@@ -330,8 +334,9 @@ mod tests {
             impostor,
             tampered,
         ];
-        let endpoint = newest_endpoint(&events, &coordinate).unwrap();
+        let (endpoint, event) = newest_endpoint(&events, &coordinate).unwrap();
         assert_eq!(endpoint.service, new.public_key());
+        assert_eq!(event, events[1]);
         assert_eq!(newest_endpoint(&events[2..], &coordinate), None);
     }
 
