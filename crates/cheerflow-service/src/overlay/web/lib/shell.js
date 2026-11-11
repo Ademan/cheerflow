@@ -91,6 +91,24 @@
   // instance's own custom CSS is passed to the widget to inject.
   const applyCss = (css) => toWidget({ type: "custom_css", css });
 
+  // OBS injects the browser source's custom CSS here as a <style> element
+  // once the page has loaded. Any style but the shell's own (data-cf) is
+  // taken to be that, and passed on too, whenever it changes; the widget
+  // puts the instance's after it, so the instance's wins.
+  let hostCss = "";
+  const forwardHostCss = () => {
+    const css = Array.from(document.querySelectorAll("style:not([data-cf])"))
+      .map((style) => style.textContent)
+      .join("\n");
+    if (css === hostCss) return;
+    hostCss = css;
+    toWidget({ type: "host_css", css });
+  };
+  new MutationObserver(forwardHostCss).observe(document.documentElement, {
+    childList: true, subtree: true, characterData: true,
+  });
+  forwardHostCss();
+
   // OBS's events, where there are any, for the widget and the server.
   const obs = window.obsstudio;
   if (obs) {

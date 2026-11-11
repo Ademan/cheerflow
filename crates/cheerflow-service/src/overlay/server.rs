@@ -571,7 +571,7 @@ fn shell(shared: &Shared, instance: &Instance, mode: Mode) -> Response {
         "<!doctype html>\n<html><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>Cheerflow</title>\
-         <style>html,body{{margin:0;height:100%;overflow:hidden;background:transparent}}\
+         <style data-cf>html,body{{margin:0;height:100%;overflow:hidden;background:transparent}}\
          iframe{{position:fixed;inset:0;width:100%;height:100%;border:0;background:transparent}}\
          </style></head><body>\
          <script id=\"cf-config\" type=\"application/json\">{config}</script>\

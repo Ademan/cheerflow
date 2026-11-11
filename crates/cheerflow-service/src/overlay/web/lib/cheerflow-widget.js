@@ -25,15 +25,18 @@
     if (message && typeof message.type === "string") emit(message.type, message);
   });
 
-  // Custom CSS from the instance, replacing the last.
-  let customStyle = null;
-  on("custom_css", ({ css }) => {
-    if (!customStyle) {
-      customStyle = document.createElement("style");
-      document.head.appendChild(customStyle);
+  // Custom CSS, each kind replacing its last: the browser source's (OBS's
+  // field, forwarded by the shell), then the instance's, which wins.
+  let styles = null;
+  const setStyle = (which, css) => {
+    if (!styles) {
+      styles = { host_css: document.createElement("style"), custom_css: document.createElement("style") };
+      document.head.append(styles.host_css, styles.custom_css);
     }
-    customStyle.textContent = css;
-  });
+    styles[which].textContent = css;
+  };
+  on("host_css", ({ css }) => setStyle("host_css", css));
+  on("custom_css", ({ css }) => setStyle("custom_css", css));
 
   const merge = (defaults, settings) => Object.assign({}, defaults || {}, settings || {});
 
