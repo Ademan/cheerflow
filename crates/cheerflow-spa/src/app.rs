@@ -148,6 +148,13 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
     let send_event = event.clone();
     let live_event = link.live_event().cloned();
     let submit = move |_| {
+        // A part-paid cheer is given up only knowingly.
+        if !part_paid(&acknowledgements.read()).is_empty() {
+            if !browser::confirm(ABANDON) {
+                return;
+            }
+            mark_abandoned(history, &acknowledgements.read());
+        }
         let endpoint = send_endpoint.clone();
         let event = send_event.clone();
         let amount = match form::read_amount(&amount.read(), denomination()) {
@@ -190,6 +197,19 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
         for running in [task.take(), previous.take()].into_iter().flatten() {
             running.cancel();
         }
+        phase.set(Phase::Form);
+    };
+    // Gives up on a part-paid cheer (§3.9): back to the form, and its
+    // history entry marked, so nothing prompts for a top-up.
+    let abandon = move |_| {
+        if !browser::confirm(ABANDON) {
+            return;
+        }
+        mark_abandoned(history, &acknowledgements.read());
+        for running in [task.take(), previous.take()].into_iter().flatten() {
+            running.cancel();
+        }
+        acknowledgements.set(Vec::new());
         phase.set(Phase::Form);
     };
     // The same cheer again, for a fresh invoice (§3.8).
@@ -300,6 +320,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
                 endpoint: endpoint.clone(),
                 clock,
                 on_new_invoice: new_invoice,
+                on_abandon: abandon,
             }
         } else {
             Status {
@@ -477,6 +498,7 @@ fn Invoiced(
     endpoint: Endpoint,
     clock: Clock,
     on_new_invoice: EventHandler<()>,
+    on_abandon: EventHandler<()>,
 ) -> Element {
     // Acknowledgements by request, this invoice's first.
     let mut requests: Vec<String> = vec![request.clone()];
@@ -503,6 +525,9 @@ fn Invoiced(
         .any(|(_, outcome)| outcome.as_ref().is_some_and(Outcome::accepted));
     let payable = outcome::payable(&checked, outcome.as_ref(), &endpoint);
     let amount = checked.invoice.amount;
+    let can_abandon = outcome
+        .as_ref()
+        .is_some_and(|outcome| !outcome.accepted() && !outcome.payments.is_empty());
     rsx! {
         for (id, earlier) in outcomes[1..].iter().cloned() {
             if let Some(earlier) = earlier {
@@ -533,7 +558,51 @@ fn Invoiced(
                 on_new_invoice: Some(on_new_invoice),
             }
         }
+        if can_abandon {
+            div { class: "actions",
+                button { onclick: move |_| on_abandon.call(()), "Abandon this cheer" }
+                span { class: "small", "To start again, without topping this one up." }
+            }
+        }
     }
+}
+
+const ABANDON: &str = "Abandon your part-paid cheer? What you've paid stays with the streamer, \
+                       but your name and message won't be shown unless the rest arrives.";
+
+/// The requests in `acknowledgements` with something received but not
+/// accepted.
+fn part_paid(acknowledgements: &[Acknowledgement]) -> Vec<String> {
+    let mut requests: Vec<String> = Vec::new();
+    for ack in acknowledgements {
+        let id = ack.request.to_hex();
+        if !requests.contains(&id) {
+            requests.push(id);
+        }
+    }
+    requests.retain(|id| {
+        let acks: Vec<Acknowledgement> = acknowledgements
+            .iter()
+            .filter(|ack| ack.request.to_hex() == *id)
+            .cloned()
+            .collect();
+        Outcome::of(&acks)
+            .is_some_and(|outcome| !outcome.accepted() && !outcome.payments.is_empty())
+    });
+    requests
+}
+
+/// Marks the part-paid requests in `acknowledgements` abandoned in the
+/// history.
+fn mark_abandoned(history: Signal<History>, acknowledgements: &[Acknowledgement]) {
+    let requests = part_paid(acknowledgements);
+    browser::remember(history, |history| {
+        for request in &requests {
+            if let Some(entry) = history.get_mut(request) {
+                entry.abandoned = true;
+            }
+        }
+    });
 }
 
 fn describe_methods(methods: &[Method]) -> String {

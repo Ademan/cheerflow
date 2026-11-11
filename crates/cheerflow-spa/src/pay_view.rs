@@ -16,7 +16,8 @@ use crate::browser;
 /// "open in wallet" link. With `arrived` (the invoice's arrival on the
 /// page's monotonic clock), a countdown withdraws the QR 30 s before
 /// expiry and offers `on_new_invoice`, if given; without, it is a history
-/// entry's details, shown as they are.
+/// entry's details, shown as they are. A Lightning invoice withheld after a
+/// partial payment can be shown again, with what it would overpay.
 #[component]
 pub fn Pay(
     payable: Payable,
@@ -26,7 +27,12 @@ pub fn Pay(
     clock: Clock,
     on_new_invoice: Option<EventHandler<()>>,
 ) -> Element {
-    let checked = payable.checked.clone();
+    let mut show_lightning = use_signal(|| false);
+    let withheld = payable.withheld_lightning.clone();
+    let mut checked = payable.checked.clone();
+    if show_lightning() && withheld.is_some() {
+        checked.lightning = withheld.clone();
+    }
     let due = payable.due;
     let tabs = pay::tabs(&checked);
     let mut chosen = use_signal(|| None::<Tab>);
@@ -70,6 +76,13 @@ pub fn Pay(
         _ => None,
     };
     let qr = destination.as_ref().and_then(|d| qr_svg(&d.qr));
+    let overpay =
+        (withheld.is_some() && show_lightning() && tab == Some(Tab::Lightning)).then(|| {
+            (
+                form::describe_amount(&Amount::Btc(checked.invoice.amount)),
+                form::describe_amount(&Amount::Btc(payable.lightning_overpay())),
+            )
+        });
 
     rsx! {
         if partly_paid {
@@ -92,7 +105,7 @@ pub fn Pay(
         if !payable_now {
             if partly_paid {
                 p { class: "notice",
-                    "This invoice is about to expire. You can still top up from your cheers below."
+                    "This invoice is about to expire. You can still top up from your cheers below, or abandon this cheer."
                 }
             } else {
                 p { class: "notice", "This invoice is about to expire. Get a new one to pay." }
@@ -110,6 +123,11 @@ pub fn Pay(
                             "{each.label(&checked)}"
                         }
                     }
+                }
+            }
+            if let Some((whole, extra)) = overpay {
+                p { class: "strong",
+                    "This Lightning invoice is for the whole {whole}. You've already paid part of it, so paying this sends {extra} more than is due."
                 }
             }
             if let Some(svg) = qr {
@@ -143,13 +161,32 @@ pub fn Pay(
                 }
             }
         }
+        if payable_now && withheld.is_some() && !show_lightning() {
+            p { class: "small",
+                "Lightning is hidden: its invoice is for the whole amount, so paying it now would overpay. "
+                button {
+                    class: "link",
+                    onclick: move |_| {
+                        show_lightning.set(true);
+                        chosen.set(Some(Tab::Lightning));
+                    },
+                    "Show it anyway"
+                }
+            }
+        }
     }
 }
 
 /// What has been received for a request, against `amount`, its invoiced
 /// amount: the status, the payments, problems, and the receipt to save.
+/// An `abandoned` cheer isn't prompted for a top-up.
 #[component]
-pub fn Received(outcome: Outcome, amount: Sats, label: Option<String>) -> Element {
+pub fn Received(
+    outcome: Outcome,
+    amount: Sats,
+    label: Option<String>,
+    #[props(default)] abandoned: bool,
+) -> Element {
     let received = outcome.received();
     let paid = form::describe_amount(&Amount::Btc(Sats::new(received).unwrap_or(outcome.total)));
     let asked = form::describe_amount(&Amount::Btc(amount));
@@ -175,6 +212,8 @@ pub fn Received(outcome: Outcome, amount: Sats, label: Option<String>) -> Elemen
             if received != amount.get() {
                 p { "You paid {paid} (requested {asked})." }
             }
+        } else if abandoned {
+            p { "Counted: {total}, short by {remaining}. You abandoned this cheer; anything that still arrives counts." }
         } else {
             p { "Counted so far: {total}; {remaining} to go." }
             p { class: "small",

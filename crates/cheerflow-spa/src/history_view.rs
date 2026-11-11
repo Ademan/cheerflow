@@ -112,6 +112,22 @@ fn EntryView(entry: Entry, clock: Clock) -> Element {
             browser::remember(history, |history| history.remove(&request));
         }
     };
+    let request = entry.request.clone();
+    let abandon = move |_| {
+        if browser::confirm(
+            "Abandon this part-paid cheer? What you've paid stays with the streamer; anything that still arrives counts.",
+        ) {
+            browser::remember(history, |history| {
+                if let Some(entry) = history.get_mut(&request) {
+                    entry.abandoned = true;
+                }
+            });
+        }
+    };
+    let can_abandon = !entry.abandoned
+        && outcome
+            .as_ref()
+            .is_some_and(|outcome| !outcome.accepted() && !outcome.payments.is_empty());
     let now = Timestamp::now();
 
     rsx! {
@@ -140,7 +156,12 @@ fn EntryView(entry: Entry, clock: Clock) -> Element {
             }
             match (&outcome, &invoice) {
                 (Some(outcome), Some(invoice)) => rsx! {
-                    Received { outcome: outcome.clone(), amount: invoice.amount, label: None }
+                    Received {
+                        outcome: outcome.clone(),
+                        amount: invoice.amount,
+                        label: None,
+                        abandoned: entry.abandoned,
+                    }
                 },
                 _ => rsx! {},
             }
@@ -156,6 +177,9 @@ fn EntryView(entry: Entry, clock: Clock) -> Element {
                         onclick: move |_| details.set(!details()),
                         if details() { "Hide payment details" } else { "Show payment details" }
                     }
+                }
+                if can_abandon {
+                    button { onclick: abandon, "Abandon" }
                 }
                 button { onclick: delete, "Delete" }
             }
