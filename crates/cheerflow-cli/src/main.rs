@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use bark::Wallet;
 use bark::payment_request::PaymentInitOutput;
+use bark::vtxo::VtxoState;
 use bitcoin::Amount;
 use cheerflow_service::wallet::{self, SERVER};
 use clap::{Parser, Subcommand};
@@ -184,6 +185,7 @@ async fn vtxos(wallet: &Wallet) -> anyhow::Result<()> {
     let tip = wallet.chain().tip().await?.to_u32();
     let threshold = wallet.config().vtxo_refresh_expiry_threshold;
     let due: Vec<_> = wallet.get_vtxos_to_refresh().await?.iter().map(|v| v.id()).collect();
+    let rounds = wallet.pending_round_states().await?;
     let mut vtxos = wallet.vtxos().await?;
     vtxos.sort_by_key(|v| v.expiry_height());
     println!("VTXOs at height {tip} (refreshed {threshold} blocks before expiry):");
@@ -196,7 +198,17 @@ async fn vtxos(wallet: &Wallet) -> anyhow::Result<()> {
             Some(left) => format!("in {left} blocks"),
             None => format!("{} blocks ago", tip - expiry),
         };
-        let mark = if due.contains(&vtxo.id()) { ", due for refresh" } else { "" };
+        let mark = if due.contains(&vtxo.id()) {
+            ", due for refresh".to_owned()
+        } else if let VtxoState::Locked { holder: Some(holder) } = &vtxo.state
+            && let Some(round) = rounds
+                .iter()
+                .find(|r| r.state().lock_holder().as_ref() == Some(holder))
+        {
+            format!(", in pending round #{}", round.id())
+        } else {
+            String::new()
+        };
         println!(
             "  {} {} {}, expires at {expiry} ({when}){mark}",
             vtxo.id(),
@@ -206,6 +218,28 @@ async fn vtxos(wallet: &Wallet) -> anyhow::Result<()> {
     }
     if let Some(height) = wallet.get_next_required_refresh_blockheight().await? {
         println!("Next refresh due at height {}", height.to_u32());
+    }
+    if !rounds.is_empty() {
+        println!("Pending rounds:");
+    }
+    for round in &rounds {
+        let state = round.state();
+        let inputs = state.locked_pending_inputs();
+        let locked: Amount = inputs.iter().map(|v| v.amount()).sum();
+        print!(
+            "  #{} {}, {} inputs locked ({locked}), {} to come",
+            round.id(),
+            state.flow_kind(),
+            inputs.len(),
+            state.pending_balance(),
+        );
+        match state.funding_tx().map(|tx| tx.compute_txid()) {
+            Some(txid) => match wallet.chain().tx_confirmed(txid).await? {
+                Some(height) => println!(", funding tx {txid} confirmed at {}", height.to_u32()),
+                None => println!(", funding tx {txid} unconfirmed"),
+            },
+            None => println!(),
+        }
     }
     Ok(())
 }
@@ -219,7 +253,17 @@ async fn refresh(wallet: &Wallet, all: bool) -> anyhow::Result<()> {
         wallet.get_vtxos_to_refresh().await?
     };
     if vtxos.is_empty() {
-        println!("Nothing to refresh.");
+        let locked = wallet.pending_round_input_vtxos().await?;
+        if locked.is_empty() {
+            println!("Nothing to refresh.");
+        } else {
+            let total: Amount = locked.iter().map(|v| v.amount()).sum();
+            println!(
+                "Nothing to refresh: {} VTXOs ({total}) are already locked in a pending \
+                 round; `info` shows its progress.",
+                locked.len(),
+            );
+        }
         return Ok(());
     }
     let total: Amount = vtxos.iter().map(|v| v.amount()).sum();
