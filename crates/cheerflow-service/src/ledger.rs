@@ -27,7 +27,7 @@ use crate::delivery::streamlabs::{self, Decision};
 use crate::delivery::{self, Undelivered};
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -307,6 +307,23 @@ ALTER TABLE deliveries ADD COLUMN review TEXT CHECK (review IN ('marked_posted',
 ALTER TABLE deliveries ADD COLUMN reviewed_at INTEGER;
 ";
 
+/// Schema version 6: the relays a request's replies go to, as rows rather
+/// than JSON in each outbox row. They are the endpoint's relays when the
+/// request arrived, the same for every reply to it.
+const REQUEST_RELAYS: &str = "
+CREATE TABLE request_relays (
+    request_id     TEXT NOT NULL REFERENCES requests,
+    url            TEXT NOT NULL,
+    PRIMARY KEY (request_id, url)
+);
+INSERT OR IGNORE INTO request_relays (request_id, url)
+    SELECT o.request_id, j.value
+    FROM outbox o, json_each(o.payload, '$.relays') j
+    WHERE o.kind = 'reply'
+    ORDER BY o.id, j.key;
+ALTER TABLE outbox DROP COLUMN payload;
+";
+
 /// How long a connection waits for another (the overlay's) to finish
 /// writing before giving up.
 pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -520,6 +537,7 @@ impl Ledger {
                 tx.execute_batch(DELIVERIES)?;
                 tx.execute_batch(OVERLAY)?;
                 tx.execute_batch(REVIEW)?;
+                tx.execute_batch(REQUEST_RELAYS)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -541,7 +559,10 @@ impl Ledger {
                     if version < 4 {
                         tx.execute_batch(OVERLAY)?;
                     }
-                    tx.execute_batch(REVIEW)?;
+                    if version < 5 {
+                        tx.execute_batch(REVIEW)?;
+                    }
+                    tx.execute_batch(REQUEST_RELAYS)?;
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
                 }
@@ -733,11 +754,15 @@ impl Ledger {
             )?;
         }
 
-        let relays: Vec<&str> = new.relays.iter().map(RelayUrl::as_str).collect();
+        for relay in new.relays {
+            tx.execute(
+                "INSERT OR IGNORE INTO request_relays (request_id, url) VALUES (?1, ?2)",
+                params![request_id, relay.as_str()],
+            )?;
+        }
         tx.execute(
-            "INSERT INTO outbox (kind, request_id, payload, created_at)
-             VALUES ('reply', ?1, ?2, ?3)",
-            params![request_id, json!({ "relays": relays }).to_string(), now],
+            "INSERT INTO outbox (kind, request_id, created_at) VALUES ('reply', ?1, ?2)",
+            params![request_id, now],
         )?;
         tx.execute(
             "INSERT INTO events (at, kind, request_id, detail) VALUES (?1, 'invoiced', ?2, ?3)",
@@ -880,7 +905,7 @@ impl Ledger {
         let mut statement = self.conn.prepare(
             "SELECT o.id, o.request_id,
                     CASE o.kind WHEN 'reply' THEN i.rumor ELSE o.rumor END,
-                    o.credit_id, r.reply_pubkey, o.payload, o.attempts
+                    o.credit_id, r.reply_pubkey, o.attempts
              FROM outbox o
              JOIN invoices i ON i.request_id = o.request_id
              JOIN requests r ON r.request_id = o.request_id
@@ -898,21 +923,26 @@ impl Ledger {
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
-                row.get::<_, String>(5)?,
-                row.get(6)?,
+                row.get(5)?,
             ))
         })?;
+        let mut relays_of = self
+            .conn
+            .prepare("SELECT url FROM request_relays WHERE request_id = ?1 ORDER BY rowid")?;
         let mut replies = Vec::new();
         for row in rows {
-            let (id, request_id, rumor, acknowledges, reply_key, payload, attempts) = row?;
-            let payload: serde_json::Value = serde_json::from_str(&payload)?;
-            let relays = payload["relays"]
-                .as_array()
-                .context("an outbox reply without relays")?
-                .iter()
-                .map(|relay| relay.as_str().map(str::to_owned))
-                .collect::<Option<_>>()
-                .context("an outbox relay that isn't a string")?;
+            let (id, request_id, rumor, acknowledges, reply_key, attempts): (
+                i64,
+                String,
+                Option<String>,
+                Option<i64>,
+                String,
+                u32,
+            ) = row?;
+            let relays: Vec<String> = relays_of
+                .query_map(params![request_id], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            anyhow::ensure!(!relays.is_empty(), "request {request_id} has no relays");
             replies.push(PendingReply {
                 id,
                 request_id,
@@ -1253,9 +1283,8 @@ impl Ledger {
             )?;
             // Acknowledge it, to the relays the invoice went to.
             tx.execute(
-                "INSERT INTO outbox (kind, request_id, credit_id, payload, created_at)
-                 SELECT 'acknowledgement', ?1, ?2, payload, ?3 FROM outbox
-                 WHERE request_id = ?1 AND kind = 'reply'",
+                "INSERT INTO outbox (kind, request_id, credit_id, created_at)
+                 VALUES ('acknowledgement', ?1, ?2, ?3)",
                 params![request_id, id, secs(now)],
             )?;
             ids.push(id);
@@ -2145,15 +2174,11 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(methods, ["ark", "lightning"]);
-        let payload: String = ledger
-            .conn
-            .query_row(
-                "SELECT payload FROM outbox WHERE done_at IS NULL",
-                [],
-                |row| row.get(0),
-            )
+        let relays = ledger
+            .pending_replies(Timestamp::from_secs(0), 0, 0)
             .unwrap();
-        assert!(payload.contains("ws://127.0.0.1:28777"), "{payload}");
+        assert_eq!(relays.len(), 1);
+        assert_eq!(relays[0].relays, ["ws://127.0.0.1:28777"]);
         assert_eq!(count(&ledger, "events"), 1);
     }
 
@@ -3004,7 +3029,7 @@ mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_REVIEW} DROP INDEX deliveries_request; DROP INDEX deliveries_open;
+                "{DROP_REQUEST_RELAYS} {DROP_REVIEW} DROP INDEX deliveries_request; DROP INDEX deliveries_open;
                      DROP TABLE deliveries; {DROP_OVERLAY} PRAGMA user_version = 1;"
             ))
             .unwrap();
@@ -3016,6 +3041,29 @@ mod tests {
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(count(&ledger, "deliveries"), 0);
+    }
+
+    /// Undoes schema version 6, keeping the relays in the outbox's payload.
+    const DROP_REQUEST_RELAYS: &str = "ALTER TABLE outbox ADD COLUMN payload TEXT;
+        UPDATE outbox SET payload = (SELECT json_object('relays', json_group_array(url))
+            FROM request_relays WHERE request_relays.request_id = outbox.request_id);
+        DROP TABLE request_relays;";
+
+    #[test]
+    fn migrates_a_version_5_ledger() {
+        let temp = TempLedger::new("migrate-5");
+        let mut ledger = with_pool(&temp);
+        invoiced(&mut ledger);
+        ledger
+            .conn
+            .execute_batch(&format!("{DROP_REQUEST_RELAYS} PRAGMA user_version = 5;"))
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        let pending = ledger
+            .pending_replies(Timestamp::from_secs(0), 0, 0)
+            .unwrap();
+        assert_eq!(pending[0].relays, ["ws://127.0.0.1:28777"]);
     }
 
     /// Undoes schema version 4.
@@ -3034,7 +3082,9 @@ mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         ledger
             .conn
-            .execute_batch(&format!("{DROP_REVIEW} PRAGMA user_version = 4;"))
+            .execute_batch(&format!(
+                "{DROP_REQUEST_RELAYS} {DROP_REVIEW} PRAGMA user_version = 4;"
+            ))
             .unwrap();
         drop(ledger);
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
@@ -3056,7 +3106,7 @@ mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_REVIEW} {DROP_OVERLAY} PRAGMA user_version = 3;"
+                "{DROP_REQUEST_RELAYS} {DROP_REVIEW} {DROP_OVERLAY} PRAGMA user_version = 3;"
             ))
             .unwrap();
         drop(ledger);
@@ -3072,7 +3122,7 @@ mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_REVIEW} ALTER TABLE deliveries DROP COLUMN stuck_since; {DROP_OVERLAY}
+                "{DROP_REQUEST_RELAYS} {DROP_REVIEW} ALTER TABLE deliveries DROP COLUMN stuck_since; {DROP_OVERLAY}
                      PRAGMA user_version = 2;"
             ))
             .unwrap();
