@@ -16,6 +16,7 @@ use cheerflow_proto::method::Method;
 use cheerflow_rates::{Http, Oracle, Source, Timing};
 use cheerflow_service::credit::VTXO_LIMITS;
 use cheerflow_service::delivery::{self, ALERT_AGE};
+use cheerflow_service::endpoints::{self, EndpointSettings, PublishTo};
 use cheerflow_service::keys;
 use cheerflow_service::overlay::Feeder;
 use cheerflow_service::overlay::server::{self as overlay_server, DEFAULT_PORT, Event, Overlay};
@@ -61,10 +62,15 @@ const DEFAULT_REGTEST_ENV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ta
 
 #[derive(clap::Args)]
 pub struct Args {
-    /// A relay to listen and publish on (repeat for more); with --regtest,
-    /// the stack's relay by default
-    #[arg(long = "relay", required_unless_present = "regtest")]
+    /// A relay for the endpoint to list, where the service listens and
+    /// publishes (repeat for more). Replaces the saved relays; needed on the
+    /// first run, except with --regtest, whose default is the stack's relay.
+    /// Relays dropped from the list still get the endpoint, for old links
+    #[arg(long = "relay", value_name = "URL")]
     relays: Vec<RelayUrl>,
+    /// Drop a relay from the saved list (repeat for more)
+    #[arg(long = "no-relay", value_name = "URL")]
+    no_relays: Vec<RelayUrl>,
     /// Run on the local regtest stack (`contrib/regtest`) rather than
     /// signet: its Ark server, bitcoind and relay, with a wallet of its own,
     /// created on first run in the stack's data directory (so `regtest
@@ -78,18 +84,28 @@ pub struct Args {
     regtest_env: PathBuf,
     /// The streamer's currency (e.g. USD): the endpoint's display currency,
     /// the overlay's, and Streamlabs' when a cheer's own currency isn't one
-    /// Streamlabs takes
-    #[arg(long)]
+    /// Streamlabs takes. Saved, like --min, --max and --name: later runs
+    /// keep it unless given again
+    #[arg(long, conflicts_with = "no_currency")]
     currency: Option<String>,
-    /// The smallest cheer, in --currency (or BTC without one)
+    /// Remove the saved currency (BTC only)
     #[arg(long)]
+    no_currency: bool,
+    /// The smallest cheer, in the currency (or BTC without one)
+    #[arg(long, conflicts_with = "no_min")]
     min: Option<String>,
-    /// The largest cheer, in --currency (or BTC without one)
+    /// Remove the saved smallest cheer
     #[arg(long)]
+    no_min: bool,
+    /// The largest cheer, in the currency (or BTC without one)
+    #[arg(long, conflicts_with = "no_max")]
     max: Option<String>,
+    /// Remove the saved largest cheer
+    #[arg(long)]
+    no_max: bool,
     /// The streamer's name, for Lightning invoice memos
-    #[arg(long, default_value = "")]
-    name: String,
+    #[arg(long)]
+    name: Option<String>,
     /// Accept cheers at once, rather than starting paused
     #[arg(long)]
     accept: bool,
@@ -211,48 +227,17 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
     } else {
         None
     };
-    let currency = args
-        .currency
-        .as_deref()
-        .map(|code| Currency::from_code(code).with_context(|| format!("no currency {code}")))
-        .transpose()?;
-    let denomination = currency.map_or(Denomination::Btc, Denomination::Fiat);
-    let limit = |kind, value: &Option<String>| -> anyhow::Result<Option<Limit>> {
-        value
-            .as_deref()
-            .map(|value| {
-                Ok(Limit {
-                    kind,
-                    amount: Amount::parse(value, denomination.code())
-                        .with_context(|| format!("bad amount {value}"))?,
-                    method: None,
-                })
-            })
-            .transpose()
-    };
-    let limits: Vec<Limit> = [
-        limit(LimitKind::Min, &args.min)?,
-        limit(LimitKind::Max, &args.max)?,
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-
-    let (setup, relays) = if args.regtest {
+    let (setup, default_relay) = if args.regtest {
         let stack = RegtestStack::read(&args.regtest_env)?;
-        let mut relays = args.relays.clone();
-        if relays.is_empty() {
-            relays.push(RelayUrl::parse(&stack.relay)?);
-        }
         let setup = stack.setup();
         if wallet::mnemonic(datadir).is_err() {
             drop(wallet::create_with(datadir, &setup).await?);
             println!("Created a regtest wallet in {}", datadir.display());
         }
-        println!("Regtest: Ark server {}, relay {}", stack.ark, relays[0]);
-        (setup, relays)
+        println!("Regtest: Ark server {}, relay {}", stack.ark, stack.relay);
+        (setup, Some(RelayUrl::parse(&stack.relay)?))
     } else {
-        (Setup::signet(), args.relays.clone())
+        (Setup::signet(), None)
     };
 
     let derived = keys::derive(
@@ -263,13 +248,28 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
     )?;
     let gap_limit = setup.config.vtxo_key_gap_limit;
     let pool_size = PoolSize::new(POOL_TARGET.min(gap_limit / 2), POOL_BATCH, gap_limit)?;
-    let (service, repairs) =
+    let (mut service, repairs) =
         startup::start(datadir, &setup, derived.service.public_key(), pool_size).await?;
     println!("Started: {repairs:?}");
     println!("Service key: {}", derived.service.public_key());
     println!("Identity: {}", derived.identity.public_key().to_bech32()?);
 
     let now = Timestamp::now();
+    let saved = service.ledger.endpoint_settings(endpoints::DEFAULT)?;
+    let endpoint_settings = apply_flags(saved.clone(), &args, default_relay)?;
+    if saved.as_ref() != Some(&endpoint_settings) {
+        service
+            .ledger
+            .save_endpoint_settings(endpoints::DEFAULT, &endpoint_settings, now)?;
+        println!("Saved the endpoint settings.");
+    }
+    print_settings(&endpoint_settings);
+    let EndpointSettings {
+        currency,
+        name,
+        limits,
+        relays,
+    } = endpoint_settings;
     let endpoint = Endpoint {
         identity: derived.identity.public_key(),
         created_at: now,
@@ -296,13 +296,17 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
         description: String::new(),
     };
     let event = derived.identity.sign_event(endpoint.to_unsigned())?;
-    publish_endpoint(&derived.service, &event, &relays).await?;
+    let publish_to = service.ledger.endpoint_publish_to(endpoints::DEFAULT)?;
+    let took = publish_endpoint(&derived.service, &event, &publish_to).await?;
+    service
+        .ledger
+        .endpoint_published(endpoints::DEFAULT, &took, Timestamp::now())?;
     let naddr = Nip19Coordinate::new(endpoint.coordinate(), relays.clone()).to_bech32()?;
     println!("Endpoint: {naddr}");
     println!("Cheer link: {}", cheer_link(&args.spa_url, &naddr));
 
     let settings = pipeline::Settings {
-        streamer: args.name,
+        streamer: name,
         ..pipeline::Settings::default()
     };
     let mut pipeline = Pipeline::new(derived.service.clone(), settings, now);
@@ -481,24 +485,139 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
     Ok(())
 }
 
+/// The saved endpoint settings, changed by the flags given. The first run
+/// needs relays: from --relay, or with --regtest the stack's.
+fn apply_flags(
+    saved: Option<EndpointSettings>,
+    args: &Args,
+    default_relay: Option<RelayUrl>,
+) -> anyhow::Result<EndpointSettings> {
+    let mut settings = saved.unwrap_or(EndpointSettings {
+        currency: None,
+        name: String::new(),
+        limits: Vec::new(),
+        relays: default_relay.into_iter().collect(),
+    });
+    if args.no_currency {
+        settings.currency = None;
+    } else if let Some(code) = &args.currency {
+        settings.currency =
+            Some(Currency::from_code(code).with_context(|| format!("no currency {code}"))?);
+    }
+    let denomination = settings
+        .currency
+        .map_or(Denomination::Btc, Denomination::Fiat);
+    for (kind, value, remove) in [
+        (LimitKind::Min, &args.min, args.no_min),
+        (LimitKind::Max, &args.max, args.no_max),
+    ] {
+        if !remove && value.is_none() {
+            continue;
+        }
+        settings
+            .limits
+            .retain(|limit| limit.kind != kind || limit.method.is_some());
+        if let Some(value) = value {
+            settings.limits.push(Limit {
+                kind,
+                amount: Amount::parse(value, denomination.code())
+                    .with_context(|| format!("bad amount {value}"))?,
+                method: None,
+            });
+        }
+    }
+    if let Some(name) = &args.name {
+        settings.name.clone_from(name);
+    }
+    if !args.relays.is_empty() {
+        settings.relays.clear();
+        for relay in &args.relays {
+            if !settings.relays.contains(relay) {
+                settings.relays.push(relay.clone());
+            }
+        }
+    }
+    settings
+        .relays
+        .retain(|relay| !args.no_relays.contains(relay));
+    anyhow::ensure!(
+        !settings.relays.is_empty(),
+        "the endpoint has no relays: pass --relay (they are saved for later runs)"
+    );
+    Ok(settings)
+}
+
+fn print_settings(settings: &EndpointSettings) {
+    let relays: Vec<&str> = settings.relays.iter().map(RelayUrl::as_str).collect();
+    println!("Relays: {}", relays.join(" "));
+    let limits: Vec<String> = settings
+        .limits
+        .iter()
+        .map(|limit| {
+            let kind = match limit.kind {
+                LimitKind::Min => "min",
+                LimitKind::Max => "max",
+            };
+            let method = limit
+                .method
+                .map(|method| format!(" ({})", method.name()))
+                .unwrap_or_default();
+            format!(
+                "{kind} {} {}{method}",
+                limit.amount.to_value_string(),
+                limit.amount.denomination().code()
+            )
+        })
+        .collect();
+    println!(
+        "Currency: {}; limits: {}; name: {}",
+        settings
+            .currency
+            .as_ref()
+            .map_or("none (BTC)", Currency::code),
+        if limits.is_empty() {
+            "none".to_owned()
+        } else {
+            limits.join(", ")
+        },
+        if settings.name.is_empty() {
+            "(none)"
+        } else {
+            &settings.name
+        },
+    );
+}
+
 /// Publishes the endpoint to its relays before the service starts listening
-/// there, so viewers can find it.
+/// there, so viewers can find it, and to relays it no longer lists, so old
+/// links find it too. At least one listed relay must take it. Returns the
+/// relays that did.
 async fn publish_endpoint(
     service: &Keys,
     event: &nostr::event::Event,
-    relays: &[RelayUrl],
-) -> anyhow::Result<()> {
-    let client = Relays::connect(service, relays, Timestamp::now()).await?;
-    let published = client.publish(event, relays).await;
+    to: &PublishTo,
+) -> anyhow::Result<Vec<RelayUrl>> {
+    let all: Vec<RelayUrl> = to.listed.iter().chain(&to.removed).cloned().collect();
+    let client = Relays::connect(service, &all, Timestamp::now()).await?;
+    let published = client.publish(event, &all).await;
     client.shutdown().await;
     let published = published?;
     for (relay, reason) in &published.rejected {
-        println!("Endpoint not published to {relay}: {reason}");
+        let unlisted = if to.removed.contains(relay) {
+            " (no longer listed)"
+        } else {
+            ""
+        };
+        println!("Endpoint not published to {relay}{unlisted}: {reason}");
     }
-    if published.accepted.is_empty() {
-        anyhow::bail!("no relay took the endpoint");
+    if !published
+        .accepted
+        .iter()
+        .any(|relay| to.listed.contains(relay))
+    {
+        anyhow::bail!("none of the endpoint's relays took it");
     }
-    Ok(())
+    Ok(published.accepted.into_iter().collect())
 }
 
 fn print_report(report: &Report) {

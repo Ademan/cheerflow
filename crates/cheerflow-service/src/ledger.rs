@@ -27,7 +27,7 @@ use crate::delivery::streamlabs::{self, Decision};
 use crate::delivery::{self, Undelivered};
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -324,6 +324,48 @@ INSERT OR IGNORE INTO request_relays (request_id, url)
 ALTER TABLE outbox DROP COLUMN payload;
 ";
 
+/// Schema version 7: the endpoints' settings (`crate::endpoints`), kept so
+/// a run without flags publishes the same endpoint, and every relay an
+/// endpoint has been published to, so a changed endpoint still reaches the
+/// relays that old links name.
+const ENDPOINTS: &str = "
+-- One row per endpoint this installation publishes, by its `d` tag ('' for
+-- the default).
+CREATE TABLE endpoints (
+    identifier     TEXT PRIMARY KEY,
+    -- ISO 4217 code: the display currency; NULL for BTC only.
+    currency       TEXT,
+    -- The streamer's name, for Lightning invoice memos.
+    name           TEXT NOT NULL DEFAULT ''
+);
+
+-- The endpoint's `min` and `max` tags.
+CREATE TABLE endpoint_limits (
+    identifier     TEXT NOT NULL REFERENCES endpoints,
+    kind           TEXT NOT NULL CHECK (kind IN ('min', 'max')),
+    -- The protocol's decimal string, in `denomination`.
+    amount         TEXT NOT NULL,
+    denomination   TEXT NOT NULL,
+    -- NULL for every method.
+    method         TEXT CHECK (method IN ('lightning', 'ark'))
+);
+CREATE UNIQUE INDEX endpoint_limits_one
+    ON endpoint_limits (identifier, kind, IFNULL(method, ''));
+
+-- Every relay an endpoint has listed. A removed relay keeps its row: the
+-- endpoint is still published there, for links that name it.
+CREATE TABLE endpoint_relays (
+    identifier     TEXT NOT NULL REFERENCES endpoints,
+    url            TEXT NOT NULL,
+    added_at       INTEGER NOT NULL,
+    -- NULL while the endpoint lists it.
+    removed_at     INTEGER,
+    -- When it last took the endpoint.
+    published_at   INTEGER,
+    PRIMARY KEY (identifier, url)
+);
+";
+
 /// How long a connection waits for another (the overlay's) to finish
 /// writing before giving up.
 pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -538,6 +580,7 @@ impl Ledger {
                 tx.execute_batch(OVERLAY)?;
                 tx.execute_batch(REVIEW)?;
                 tx.execute_batch(REQUEST_RELAYS)?;
+                tx.execute_batch(ENDPOINTS)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -562,7 +605,10 @@ impl Ledger {
                     if version < 5 {
                         tx.execute_batch(REVIEW)?;
                     }
-                    tx.execute_batch(REQUEST_RELAYS)?;
+                    if version < 6 {
+                        tx.execute_batch(REQUEST_RELAYS)?;
+                    }
+                    tx.execute_batch(ENDPOINTS)?;
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
                 }
@@ -1877,7 +1923,7 @@ fn coordinate(coordinate: &Coordinate) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
     use std::str::FromStr;
     use std::time::Duration;
@@ -1894,12 +1940,12 @@ mod tests {
     use super::*;
 
     /// A ledger file in a fresh temporary directory, removed on drop.
-    struct TempLedger {
+    pub(crate) struct TempLedger {
         dir: PathBuf,
     }
 
     impl TempLedger {
-        fn new(name: &str) -> TempLedger {
+        pub(crate) fn new(name: &str) -> TempLedger {
             let dir = std::env::temp_dir()
                 .join(format!("cheerflow-ledger-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -1907,7 +1953,7 @@ mod tests {
             TempLedger { dir }
         }
 
-        fn path(&self) -> PathBuf {
+        pub(crate) fn path(&self) -> PathBuf {
             self.dir.join("cheerflow.sqlite3")
         }
     }
@@ -1918,7 +1964,7 @@ mod tests {
         }
     }
 
-    fn identity() -> Identity {
+    pub(crate) fn identity() -> Identity {
         Identity {
             network: Network::Regtest,
             bark_fingerprint: Fingerprint::from_str("0a1b2c3d").unwrap(),
@@ -3029,7 +3075,7 @@ mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_REQUEST_RELAYS} {DROP_REVIEW} DROP INDEX deliveries_request; DROP INDEX deliveries_open;
+                "{DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} DROP INDEX deliveries_request; DROP INDEX deliveries_open;
                      DROP TABLE deliveries; {DROP_OVERLAY} PRAGMA user_version = 1;"
             ))
             .unwrap();
@@ -3041,6 +3087,24 @@ mod tests {
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(count(&ledger, "deliveries"), 0);
+    }
+
+    /// Undoes schema version 7.
+    const DROP_ENDPOINTS: &str =
+        "DROP TABLE endpoint_relays; DROP TABLE endpoint_limits; DROP TABLE endpoints;";
+
+    #[test]
+    fn migrates_a_version_6_ledger() {
+        let temp = TempLedger::new("migrate-6");
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger
+            .conn
+            .execute_batch(&format!("{DROP_ENDPOINTS} PRAGMA user_version = 6;"))
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        assert_eq!(count(&ledger, "endpoints"), 0);
+        assert_eq!(count(&ledger, "endpoint_relays"), 0);
     }
 
     /// Undoes schema version 6, keeping the relays in the outbox's payload.
@@ -3056,7 +3120,9 @@ mod tests {
         invoiced(&mut ledger);
         ledger
             .conn
-            .execute_batch(&format!("{DROP_REQUEST_RELAYS} PRAGMA user_version = 5;"))
+            .execute_batch(&format!(
+                "{DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} PRAGMA user_version = 5;"
+            ))
             .unwrap();
         drop(ledger);
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
@@ -3083,7 +3149,7 @@ mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_REQUEST_RELAYS} {DROP_REVIEW} PRAGMA user_version = 4;"
+                "{DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} PRAGMA user_version = 4;"
             ))
             .unwrap();
         drop(ledger);
@@ -3106,7 +3172,7 @@ mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_REQUEST_RELAYS} {DROP_REVIEW} {DROP_OVERLAY} PRAGMA user_version = 3;"
+                "{DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} {DROP_OVERLAY} PRAGMA user_version = 3;"
             ))
             .unwrap();
         drop(ledger);
@@ -3122,7 +3188,7 @@ mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_REQUEST_RELAYS} {DROP_REVIEW} ALTER TABLE deliveries DROP COLUMN stuck_since; {DROP_OVERLAY}
+                "{DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} ALTER TABLE deliveries DROP COLUMN stuck_since; {DROP_OVERLAY}
                      PRAGMA user_version = 2;"
             ))
             .unwrap();

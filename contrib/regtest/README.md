@@ -20,7 +20,7 @@ contrib/regtest/regtest down
 
 ## Testing the cheer page
 
-`cheerflow serve --regtest` runs the service on the stack: its Ark server, bitcoind and relay, with a wallet of its own in `target/regtest/data/cheerflow-serve` (created on first run, removed by `reset`). No signet funds needed.
+`cheerflow serve --regtest` runs the service on the stack: its Ark server, bitcoind and relay, with a wallet of its own in `target/regtest/data/cheerflow-serve` (created on first run, removed by `reset`). No signet funds needed. The endpoint's settings (`--relay`, `--currency`, `--min`, `--max`, `--name`) are saved in that wallet's ledger, so later runs need only the flags that change something.
 
 ```
 contrib/regtest/regtest up
