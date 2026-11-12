@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use bark::Wallet;
 use bark::payment_request::PaymentInitOutput;
+use bark::subsystem::RoundMovement;
 use bark::vtxo::VtxoState;
 use bitcoin::Amount;
 use cheerflow_service::wallet::{self, SERVER};
@@ -73,10 +74,9 @@ enum Command {
         /// Refresh every spendable VTXO, not just those due
         #[arg(long)]
         all: bool,
-        /// Don't wait for the round: register a delegated participation,
-        /// which the server plays out without us. The wallet finishes it
-        /// (forfeits, new VTXOs) the next time it runs after the round, e.g.
-        /// with `watch` or `serve`.
+        /// Don't wait for the round: store the participation and exit. The
+        /// wallet's daemon (`watch` or `serve`) joins the next round that
+        /// starts while it runs, and plays it out.
         #[arg(long)]
         no_wait: bool,
     },
@@ -253,7 +253,7 @@ async fn vtxos(wallet: &Wallet) -> anyhow::Result<()> {
 }
 
 /// Joins the next round to refresh VTXOs, and waits for it to finish, or
-/// with `no_wait` registers a delegated participation and returns.
+/// with `no_wait` stores the participation for the daemon to play out.
 async fn refresh(wallet: &Wallet, all: bool, no_wait: bool) -> anyhow::Result<()> {
     sync(wallet).await?;
     let vtxos = if all {
@@ -277,26 +277,23 @@ async fn refresh(wallet: &Wallet, all: bool, no_wait: bool) -> anyhow::Result<()
     }
     let total: Amount = vtxos.iter().map(|v| v.amount()).sum();
     if no_wait {
-        let round = if all {
-            wallet
-                .refresh_vtxos_delegated(vtxos.iter().map(|v| v.id()))
-                .await?
-                .map(|state| state.id())
-        } else {
-            wallet.maybe_schedule_maintenance_refresh_delegated().await?
-        };
-        let Some(round) = round else {
+        let ids = vtxos.iter().map(|v| v.id());
+        let Some(participation) = wallet.build_refresh_participation(ids).await? else {
             println!("Nothing was refreshed.");
             return Ok(());
         };
+        let round = wallet
+            .join_next_round(participation, Some(RoundMovement::Refresh))
+            .await?
+            .id();
         println!(
-            "Registered {} VTXOs ({total}) for the next round as pending round #{round}.",
+            "Stored {} VTXOs ({total}) for the next round as pending round #{round}.",
             vtxos.len(),
         );
         eprintln!(
-            "warning: the refresh isn't finished. After the round, run the wallet \
-             (`cheerflow watch` or `serve`) until `info` no longer lists round #{round}: \
-             it must forfeit the old VTXOs to receive the new ones."
+            "warning: nothing happens until the wallet runs: start `cheerflow watch` \
+             (or `serve`) and keep it running until `info` no longer lists round #{round}. \
+             It joins the first round that starts while it runs."
         );
         return Ok(());
     }
