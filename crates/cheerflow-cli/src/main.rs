@@ -66,6 +66,13 @@ enum Command {
         /// carry one
         amount: Option<Amount>,
     },
+    /// Refresh VTXOs in the next round: those due (near expiry, or not worth
+    /// exiting at current fees), or all spendable ones with --all
+    Refresh {
+        /// Refresh every spendable VTXO, not just those due
+        #[arg(long)]
+        all: bool,
+    },
     /// Run the wallet's daemon, print wallet movements, and check that a relay
     /// forwards kind 21059 events
     Watch {
@@ -133,6 +140,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Send { destination, amount } => {
             send(&open(&datadir, false).await?, &destination, amount).await
         }
+        Command::Refresh { all } => refresh(&open(&datadir, false).await?, all).await,
         Command::Watch { relay } => watch(&datadir, &relay).await,
         Command::Serve(args) => serve::serve(&datadir, args).await,
         Command::StreamlabsConnect(args) => serve::connect(&datadir, args).await,
@@ -168,6 +176,63 @@ async fn info(wallet: &Wallet) -> anyhow::Result<()> {
     let onchain = wallet.onchain().context("no on-chain wallet")?;
     println!("On-chain balance: {}", onchain.read().await.balance().await);
     println!("Ark balance: {:#?}", wallet.balance().await?);
+    vtxos(wallet).await
+}
+
+/// Lists unspent VTXOs, soonest expiry first, marking those due for refresh.
+async fn vtxos(wallet: &Wallet) -> anyhow::Result<()> {
+    let tip = wallet.chain().tip().await?.to_u32();
+    let threshold = wallet.config().vtxo_refresh_expiry_threshold;
+    let due: Vec<_> = wallet.get_vtxos_to_refresh().await?.iter().map(|v| v.id()).collect();
+    let mut vtxos = wallet.vtxos().await?;
+    vtxos.sort_by_key(|v| v.expiry_height());
+    println!("VTXOs at height {tip} (refreshed {threshold} blocks before expiry):");
+    if vtxos.is_empty() {
+        println!("  none");
+    }
+    for vtxo in &vtxos {
+        let expiry = vtxo.expiry_height().to_u32();
+        let when = match expiry.checked_sub(tip) {
+            Some(left) => format!("in {left} blocks"),
+            None => format!("{} blocks ago", tip - expiry),
+        };
+        let mark = if due.contains(&vtxo.id()) { ", due for refresh" } else { "" };
+        println!(
+            "  {} {} {}, expires at {expiry} ({when}){mark}",
+            vtxo.id(),
+            vtxo.amount(),
+            vtxo.state.kind(),
+        );
+    }
+    if let Some(height) = wallet.get_next_required_refresh_blockheight().await? {
+        println!("Next refresh due at height {}", height.to_u32());
+    }
+    Ok(())
+}
+
+/// Joins the next round to refresh VTXOs, and waits for it to finish.
+async fn refresh(wallet: &Wallet, all: bool) -> anyhow::Result<()> {
+    sync(wallet).await?;
+    let vtxos = if all {
+        wallet.spendable_vtxos().await?
+    } else {
+        wallet.get_vtxos_to_refresh().await?
+    };
+    if vtxos.is_empty() {
+        println!("Nothing to refresh.");
+        return Ok(());
+    }
+    let total: Amount = vtxos.iter().map(|v| v.amount()).sum();
+    println!("Refreshing {} VTXOs ({total}); waiting for the next round...", vtxos.len());
+    let status = if all {
+        wallet.refresh_vtxos(vtxos.iter().map(|v| v.id())).await?
+    } else {
+        wallet.maintenance_refresh().await?
+    };
+    match status {
+        Some(status) => println!("Round: {status:?}"),
+        None => println!("Nothing was refreshed."),
+    }
     Ok(())
 }
 
