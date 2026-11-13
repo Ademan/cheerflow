@@ -16,7 +16,7 @@
     "week_start": 1,
     "since": 0,
     "include_below_min": true,
-    "font_size": 28,
+    "font_size": "23.3vmin",
     "text_color": "#ffffff",
     "bar_color": "#f7931a",
     "track_color": "#00000080"

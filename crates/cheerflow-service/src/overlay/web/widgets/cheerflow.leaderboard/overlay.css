@@ -1,5 +1,5 @@
 html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
-body { font-family: system-ui, sans-serif; color: var(--text, #fff); font-size: var(--size, 28px);
+body { font-family: system-ui, sans-serif; color: var(--text, #fff); font-size: var(--size, 5.6vmin);
   text-shadow: 0 0.06em 0.2em rgba(0, 0, 0, 0.8); padding: 0.5em; box-sizing: border-box; }
 h1 { font-size: 1.1em; margin: 0 0 0.3em; color: var(--accent, #f7931a); }
 h1:empty { display: none; }

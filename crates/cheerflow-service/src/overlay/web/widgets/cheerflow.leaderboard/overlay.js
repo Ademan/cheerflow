@@ -1,7 +1,7 @@
 "use strict";
 const defaults = {
   title: "Top cheerers", period: "month", week_start: 1, since: 0, count: 5, rank_by: "local",
-  include_below_min: false, anonymous: "Someone", font_size: 28, text_color: "#ffffff",
+  include_below_min: false, anonymous: "Someone", font_size: "5.6vmin", text_color: "#ffffff",
   accent_color: "#f7931a",
 };
 const cf = Cheerflow.overlay({ defaults });

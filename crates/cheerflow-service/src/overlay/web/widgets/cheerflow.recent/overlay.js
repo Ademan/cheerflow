@@ -1,7 +1,7 @@
 "use strict";
 const defaults = {
   count: 5, layout: "list", show_messages: true, include_below_min: false, amount: "local",
-  anonymous: "Someone", font_size: 28, text_color: "#ffffff", accent_color: "#f7931a",
+  anonymous: "Someone", font_size: "7vmin", text_color: "#ffffff", accent_color: "#f7931a",
 };
 const cf = Cheerflow.overlay({ defaults });
 const list = document.getElementById("list");

@@ -15,7 +15,7 @@
     "include_below_min": false,
     "amount": "local",
     "anonymous": "Someone",
-    "font_size": 28,
+    "font_size": "7vmin",
     "text_color": "#ffffff",
     "accent_color": "#f7931a"
   }

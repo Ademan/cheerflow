@@ -1,5 +1,5 @@
 html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
-body { font-family: system-ui, sans-serif; color: var(--text, #fff); font-size: var(--size, 28px);
+body { font-family: system-ui, sans-serif; color: var(--text, #fff); font-size: var(--size, 7vmin);
   text-shadow: 0 0.06em 0.2em rgba(0, 0, 0, 0.8); }
 #list { list-style: none; margin: 0; padding: 0.5em; display: flex; flex-direction: column; gap: 0.3em; }
 #list.ticker { flex-direction: row; white-space: nowrap; gap: 2em; animation: scroll 30s linear infinite; }

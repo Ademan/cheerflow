@@ -1,7 +1,7 @@
 "use strict";
 const defaults = {
   title: "Stream goal", target: 100, unit: "local", period: "since", week_start: 1, since: 0,
-  include_below_min: true, font_size: 28, text_color: "#ffffff", bar_color: "#f7931a",
+  include_below_min: true, font_size: "23.3vmin", text_color: "#ffffff", bar_color: "#f7931a",
   track_color: "#00000080",
 };
 const cf = Cheerflow.overlay({ defaults });
