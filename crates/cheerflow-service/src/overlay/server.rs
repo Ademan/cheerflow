@@ -61,7 +61,7 @@ const SHELL_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'unsaf
 /// alone matches there isn't tested in OBS yet (browser-source.md §11, Q22).
 const WIDGET_CSP: &str = "default-src 'none'; script-src SELF; style-src SELF 'unsafe-inline'; \
                           img-src SELF data: blob:; media-src SELF blob:; font-src SELF; \
-                          connect-src SELF; frame-src SELF";
+                          connect-src SELF; frame-src SELF; form-action 'none'";
 
 /// What the overlay server is started with.
 #[derive(Debug, Clone)]
@@ -1592,6 +1592,7 @@ mod tests {
         );
         assert!(csp.contains(&format!("script-src {ours};")), "{csp}");
         assert!(csp.contains(&format!("connect-src {ours};")), "{csp}");
+        assert!(csp.contains("form-action 'none'"), "{csp}");
     }
 
     #[tokio::test]

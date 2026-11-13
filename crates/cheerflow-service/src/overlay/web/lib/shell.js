@@ -13,7 +13,10 @@
   }[config.mode];
 
   const frame = document.createElement("iframe");
-  frame.setAttribute("sandbox", "allow-scripts");
+  // Settings pages are forms: without allow-forms, a sandboxed frame's
+  // form is never submitted and its submit event never fires. Widgets'
+  // CSP (form-action 'none') stops a submission going anywhere.
+  frame.setAttribute("sandbox", config.mode === "settings" ? "allow-scripts allow-forms" : "allow-scripts");
   frame.setAttribute("allow", "autoplay");
   frame.setAttribute("title", "widget");
   frame.src = config.widget_src;
