@@ -420,7 +420,7 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
     }
     let mut accepting = parts.accept;
 
-    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut lines = stdin_lines();
     let mut stdin_open = true;
     let result = loop {
         tokio::select! {
@@ -448,7 +448,7 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
                     Event::Failed(error) => println!("overlay: {error}"),
                 }
             }
-            line = lines.next_line(), if stdin_open => match line? {
+            line = lines.recv(), if stdin_open => match line {
                 Some(line) => match line.trim() {
                     "accept" => {
                         accepting = true;
@@ -483,6 +483,24 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
     drop(service);
     println!("Stopped.");
     Ok(())
+}
+
+/// Lines from stdin, read on a thread of their own. Tokio's stdin reads on
+/// its blocking pool, and the runtime waits for that read before the
+/// process can exit: after Ctrl-C, `serve` stopped but hung until Enter or
+/// Ctrl-D. A plain thread doesn't hold the process up. The channel closes
+/// at end of input, or on a read error.
+fn stdin_lines() -> mpsc::Receiver<String> {
+    let (sender, receiver) = mpsc::channel(16);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if sender.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    receiver
 }
 
 /// The saved endpoint settings, changed by the flags given. The first run
