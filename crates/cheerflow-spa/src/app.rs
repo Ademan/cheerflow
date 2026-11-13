@@ -36,7 +36,7 @@ input, textarea, select { font: inherit; width: 100%; box-sizing: border-box; }
 .error { color: #a00; }
 .strong { background: #fde2e2; color: #800; padding: .5rem .75rem; border-radius: .25rem; }
 .test { background: #222; color: #fff; padding: .25rem .75rem; text-align: center; }
-.count { font-size: .8rem; color: #666; text-align: right; }
+.count { display: block; font-size: .8rem; color: #666; text-align: right; }
 code { word-break: break-all; }
 button { font: inherit; margin-top: 1rem; padding: .5rem 1rem; }
 .tabs { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: 1rem; }
@@ -49,9 +49,14 @@ button { font: inherit; margin-top: 1rem; padding: .5rem 1rem; }
 .small { font-size: .85rem; color: #555; }
 .thanks { background: #e2f5e2; color: #1a5a1a; padding: .5rem .75rem; border-radius: .25rem; }
 .payments { margin: .25rem 0; padding-left: 1.25rem; }
+.history { list-style: none; margin: 0; padding: 0; }
 .entry { border-top: 1px solid #ddd; padding: .25rem 0; }
 .entry .details { padding: 0 0 .5rem .75rem; }
 button.link { background: none; border: none; padding: .25rem 0; margin: 0; text-align: left; color: #0645ad; cursor: pointer; }
+.fields { display: grid; grid-template-columns: auto 1fr; gap: .25rem .75rem; }
+.fields dt { color: #555; } .fields dd { margin: 0; overflow-wrap: anywhere; }
+.strong strong { font-weight: inherit; }
+summary { margin-top: 1rem; cursor: pointer; color: #0645ad; }
 ";
 
 #[component]
@@ -75,7 +80,7 @@ pub fn App() -> Element {
     });
     let body = match &*resolved.read() {
         None => rsx! { p { "Finding the streamer…" } },
-        Some(Err(error)) => rsx! { p { class: "error", "{error}" } },
+        Some(Err(error)) => rsx! { p { class: "error", role: "alert", "{error}" } },
         Some(Ok((link, clock, resolved))) => rsx! {
             Cheer { link: link.clone(), clock: *clock, resolved: resolved.clone() }
         },
@@ -86,9 +91,11 @@ pub fn App() -> Element {
         if network != bitcoin::Network::Bitcoin {
             p { class: "test", "Test build: {network}. Payments here aren't real bitcoin." }
         }
-        h1 { "Cheer" }
-        {body}
-        HistoryView {}
+        main {
+            h1 { "Cheer" }
+            {body}
+            HistoryView {}
+        }
     }
 }
 
@@ -266,6 +273,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
         }
         label { "Message"
             textarea {
+                id: "message",
                 rows: "3",
                 value: "{message}",
                 disabled: busy,
@@ -273,17 +281,20 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
             }
         }
         if let Some(max) = max_message {
-            p { class: "count", "{message_count}/{max}" }
+            // Not announced as it changes: it would speak at every key.
+            output { class: "count", "for": "message", aria_live: "off", "{message_count}/{max}" }
         }
-        label { "Amount" }
+        label { r#for: "amount", "Amount" }
         div { class: "row",
             input {
+                id: "amount",
                 inputmode: "decimal",
                 value: "{amount}",
                 disabled: busy,
                 oninput: move |e| amount.set(e.value()),
             }
             select {
+                aria_label: "Currency",
                 disabled: busy,
                 onchange: move |e| {
                     if let Ok(chosen) = Denomination::parse(&e.value()) {
@@ -301,7 +312,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
             }
         }
         if let Some(problem) = problem() {
-            p { class: "error", "{problem}" }
+            p { class: "error", role: "alert", "{problem}" }
         }
         if busy {
             button { onclick: cancel, "Cancel" }
@@ -309,6 +320,14 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
             button { onclick: submit, "Cheer" }
         }
 
+        // Always there, so screen readers announce the changes in it.
+        div { role: "status",
+            Status {
+                phase: phase(),
+                rate: progress().map_or(0.0, |p| p.hashes_per_sec() / 1000.0),
+                endpoint_limits: limits_text(&endpoint),
+            }
+        }
         if let Phase::Invoiced { checked, arrived, request } = phase() {
             Invoiced {
                 checked,
@@ -321,12 +340,6 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
                 clock,
                 on_new_invoice: new_invoice,
                 on_abandon: abandon,
-            }
-        } else {
-            Status {
-                phase: phase(),
-                rate: progress().map_or(0.0, |p| p.hashes_per_sec() / 1000.0),
-                endpoint_limits: limits_text(&endpoint),
             }
         }
     }

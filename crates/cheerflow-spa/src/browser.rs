@@ -129,9 +129,19 @@ pub fn json_data_url(json: &str) -> String {
 
 /// Unix seconds as a local date and time.
 pub fn local_time(secs: u64) -> String {
-    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(secs as f64 * 1000.0));
-    date.to_locale_string("default", &wasm_bindgen::JsValue::UNDEFINED)
+    date(secs)
+        .to_locale_string("default", &wasm_bindgen::JsValue::UNDEFINED)
         .into()
+}
+
+/// Unix seconds as an ISO 8601 date and time in UTC, for a `time`
+/// element's `datetime`.
+pub fn iso_time(secs: u64) -> String {
+    date(secs).to_iso_string().into()
+}
+
+fn date(secs: u64) -> js_sys::Date {
+    js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(secs as f64 * 1000.0))
 }
 
 /// Mines in Web Workers, started on first use and kept for retries.

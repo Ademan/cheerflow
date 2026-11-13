@@ -34,35 +34,44 @@ pub fn HistoryView() -> Element {
         }
     };
     rsx! {
-        h2 { "Your cheers" }
-        p { class: "small",
-            "Kept only in this browser. The download leaves out the keys used to fetch receipts."
-        }
-        div { class: "actions",
-            a { href: "{download}", download: "cheerflow-history.json", "Download" }
-            button { onclick: clear, "Clear history" }
-        }
-        for entry in entries {
-            {
-                let request = entry.request.clone();
-                let is_open = open().as_deref() == Some(request.as_str());
-                let requested = entry
-                    .requested()
-                    .map_or_else(|| "?".to_owned(), |amount| form::describe_amount(&amount));
-                let when = browser::local_time(entry.sent_at);
-                let state = entry.state(now);
-                rsx! {
-                    div { class: "entry", key: "{request}",
-                        button {
-                            class: "link",
-                            onclick: move |_| {
-                                let request = request.clone();
-                                open.set(if is_open { None } else { Some(request) });
-                            },
-                            "{when} · {requested} · {state}"
-                        }
-                        if is_open {
-                            EntryView { entry, clock }
+        section { aria_labelledby: "history",
+            h2 { id: "history", "Your cheers" }
+            p { class: "small",
+                "Kept only in this browser. The download leaves out the keys used to fetch receipts."
+            }
+            div { class: "actions",
+                a { href: "{download}", download: "cheerflow-history.json", "Download" }
+                button { onclick: clear, "Clear history" }
+            }
+            // Newest first.
+            ol { class: "history",
+                for entry in entries {
+                    {
+                        let request = entry.request.clone();
+                        let is_open = open().as_deref() == Some(request.as_str());
+                        let requested = entry.requested().map_or_else(
+                            || "?".to_owned(),
+                            |amount| form::describe_amount(&amount),
+                        );
+                        let when = browser::local_time(entry.sent_at);
+                        let iso = browser::iso_time(entry.sent_at);
+                        let state = entry.state(now);
+                        rsx! {
+                            li { class: "entry", key: "{request}",
+                                button {
+                                    class: "link",
+                                    aria_expanded: "{is_open}",
+                                    onclick: move |_| {
+                                        let request = request.clone();
+                                        open.set(if is_open { None } else { Some(request) });
+                                    },
+                                    time { datetime: "{iso}", "{when}" }
+                                    " · {requested} · {state}"
+                                }
+                                if is_open {
+                                    EntryView { entry, clock }
+                                }
+                            }
                         }
                     }
                 }
@@ -137,22 +146,24 @@ fn EntryView(entry: Entry, clock: Clock) -> Element {
                     p { "{endpoint.description}" }
                 }
             }
-            p {
-                "Name: {entry.name.as_deref().unwrap_or(\"(none)\")}"
-                br {}
-                "Message: {entry.message}"
-            }
-            if let Some(invoice) = &invoice {
-                p {
-                    "Invoice: {form::describe_amount(&Amount::Btc(invoice.amount))}, "
-                    if invoice.expiration < now {
-                        "expired {browser::local_time(invoice.expiration.as_secs())}."
-                    } else {
-                        "expires {browser::local_time(invoice.expiration.as_secs())}."
+            dl { class: "fields",
+                dt { "Name" }
+                dd { "{entry.name.as_deref().unwrap_or(\"(none)\")}" }
+                dt { "Message" }
+                dd { "{entry.message}" }
+                dt { "Invoice" }
+                if let Some(invoice) = &invoice {
+                    dd {
+                        "{form::describe_amount(&Amount::Btc(invoice.amount))}, "
+                        if invoice.expiration < now { "expired " } else { "expires " }
+                        time { datetime: "{browser::iso_time(invoice.expiration.as_secs())}",
+                            "{browser::local_time(invoice.expiration.as_secs())}"
+                        }
+                        "."
                     }
+                } else {
+                    dd { "None came." }
                 }
-            } else {
-                p { "No invoice came." }
             }
             match (&outcome, &invoice) {
                 (Some(outcome), Some(invoice)) => rsx! {
@@ -169,32 +180,41 @@ fn EntryView(entry: Entry, clock: Clock) -> Element {
                 if entry.lookup().is_some() {
                     button { onclick: check, "Check for receipts" }
                 }
-                if let Some(status) = checking() {
-                    span { class: "small", "{status}" }
-                }
-                if checked.is_some() && !outcome.as_ref().is_some_and(|o| o.accepted()) {
-                    button {
-                        onclick: move |_| details.set(!details()),
-                        if details() { "Hide payment details" } else { "Show payment details" }
-                    }
-                }
+                // Always there, so screen readers announce the result.
+                output { class: "small", "{checking().unwrap_or_default()}" }
                 if can_abandon {
                     button { onclick: abandon, "Abandon" }
                 }
                 button { onclick: delete, "Delete" }
             }
-            if details() {
-                if let (Some(checked), Some(endpoint)) = (&checked, &endpoint) {
-                    p { class: "strong",
-                        "This is a historical invoice, do not pay it again unless you know what you are doing!"
-                    }
-                    Pay {
-                        payable: outcome::payable(checked, outcome.as_ref(), endpoint),
-                        arrived: None,
-                        requested: entry.requested(),
-                        ark_advice: pay::ark_advice(endpoint),
-                        clock,
-                        on_new_invoice: None,
+            if let (Some(checked), Some(endpoint)) = (&checked, &endpoint) {
+                if !outcome.as_ref().is_some_and(|o| o.accepted()) {
+                    // Opened and closed here, not by the browser, so the pay
+                    // screen (its QR, its clock) only exists while it shows.
+                    details { open: details(),
+                        summary {
+                            onclick: move |event| {
+                                event.prevent_default();
+                                details.set(!details());
+                            },
+                            "Payment details"
+                        }
+                        if details() {
+                            p { class: "strong",
+                                strong {
+                                    "This is a historical invoice, do not pay it again unless you know what you are doing!"
+                                }
+                            }
+                            Pay {
+                                payable: outcome::payable(checked, outcome.as_ref(), endpoint),
+                                arrived: None,
+                                requested: entry.requested(),
+                                ark_advice: pay::ark_advice(endpoint),
+                                clock,
+                                on_new_invoice: None,
+                                heading: false,
+                            }
+                        }
                     }
                 }
             }

@@ -17,7 +17,9 @@ use crate::browser;
 /// page's monotonic clock), a countdown withdraws the QR 30 s before
 /// expiry and offers `on_new_invoice`, if given; without, it is a history
 /// entry's details, shown as they are. A Lightning invoice withheld after a
-/// partial payment can be shown again, with what it would overpay.
+/// partial payment can be shown again, with what it would overpay. Its
+/// title is an `h2` with `heading`, a paragraph without (in the history,
+/// below the history's own `h2`).
 #[component]
 pub fn Pay(
     payable: Payable,
@@ -26,6 +28,7 @@ pub fn Pay(
     ark_advice: Option<String>,
     clock: Clock,
     on_new_invoice: Option<EventHandler<()>>,
+    #[props(default = true)] heading: bool,
 ) -> Element {
     let mut show_lightning = use_signal(|| false);
     let withheld = payable.withheld_lightning.clone();
@@ -85,10 +88,17 @@ pub fn Pay(
         });
 
     rsx! {
-        if partly_paid {
-            h2 { "Pay the remaining {sats}" }
-        } else {
-            h2 { "Pay {sats}" }
+        {
+            let title = if partly_paid {
+                format!("Pay the remaining {sats}")
+            } else {
+                format!("Pay {sats}")
+            };
+            if heading {
+                rsx! { h2 { "{title}" } }
+            } else {
+                rsx! { p { "{title}" } }
+            }
         }
         if let Some(in_currency) = in_currency {
             p { "That's {in_currency}." }
@@ -97,7 +107,11 @@ pub fn Pay(
             p { class: "small", "Streamer's rate: {quote}" }
         }
         for warning in checked.warnings.iter() {
-            p { class: if warning.is_strong() { "strong" } else { "notice" }, "{warning.text()}" }
+            if warning.is_strong() {
+                p { class: "strong", strong { "{warning.text()}" } }
+            } else {
+                p { class: "notice", "{warning.text()}" }
+            }
         }
         for note in payable.notes.iter() {
             p { class: "notice", "{note}" }
@@ -115,10 +129,11 @@ pub fn Pay(
             }
         } else if let (Some(tab), Some(destination)) = (tab, destination) {
             if tabs.len() > 1 {
-                div { class: "tabs",
+                div { class: "tabs", role: "group", aria_label: "Pay with",
                     for each in tabs.iter().copied() {
                         button {
                             class: if each == tab { "chosen" },
+                            aria_pressed: "{each == tab}",
                             onclick: move |_| chosen.set(Some(each)),
                             "{each.label(&checked)}"
                         }
@@ -127,14 +142,24 @@ pub fn Pay(
             }
             if let Some((whole, extra)) = overpay {
                 p { class: "strong",
-                    "This Lightning invoice is for the whole {whole}. You've already paid part of it, so paying this sends {extra} more than is due."
+                    strong {
+                        "This Lightning invoice is for the whole {whole}. You've already paid part of it, so paying this sends {extra} more than is due."
+                    }
                 }
             }
             if let Some(svg) = qr {
-                div { class: "qr", dangerous_inner_html: "{svg}" }
+                div {
+                    class: "qr",
+                    role: "img",
+                    aria_label: "QR code to pay with {tab.label(&checked)}",
+                    dangerous_inner_html: "{svg}",
+                }
             }
             if let Some(countdown) = countdown {
-                p { class: "small", "Time left to pay: {countdown.describe(now())}" }
+                // A timer isn't announced as it ticks.
+                p { class: "small", role: "timer",
+                    "Time left to pay: {countdown.describe(now())}"
+                }
             }
             if let Some(description) = description {
                 p { class: "small", "Your wallet should show: {description}" }
@@ -156,8 +181,11 @@ pub fn Pay(
                     "Copy"
                 }
                 a { href: "{destination.open}", "Open in wallet" }
-                if copied() == Some(tab) {
-                    span { class: "small", "Copied." }
+                // Always there, so screen readers announce it.
+                output { class: "small",
+                    if copied() == Some(tab) {
+                        "Copied."
+                    }
                 }
             }
         }
@@ -231,7 +259,9 @@ pub fn Received(
             }
         }
         for problem in outcome.problems.iter() {
-            p { class: "strong", "Something in the streamer's acknowledgements doesn't add up: {problem}" }
+            p { class: "strong",
+                strong { "Something in the streamer's acknowledgements doesn't add up: {problem}" }
+            }
         }
         if let Some((href, file)) = receipt {
             p {
