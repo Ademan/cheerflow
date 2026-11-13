@@ -475,7 +475,10 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
                     }
                 },
                 // Without a terminal, run until Ctrl-C.
-                None => stdin_open = false,
+                None => {
+                    stdin_open = false;
+                    println!("No more commands from stdin; Ctrl-C stops the service.");
+                }
             },
         }
     };
@@ -494,7 +497,13 @@ fn stdin_lines() -> mpsc::Receiver<String> {
     let (sender, receiver) = mpsc::channel(16);
     std::thread::spawn(move || {
         for line in std::io::stdin().lines() {
-            let Ok(line) = line else { break };
+            let line = match line {
+                Ok(line) => line,
+                Err(error) => {
+                    println!("Can't read stdin: {error}");
+                    break;
+                }
+            };
             if sender.blocking_send(line).is_err() {
                 break;
             }
