@@ -563,6 +563,7 @@ fn shell(shared: &Shared, instance: &Instance, mode: Mode) -> Response {
     };
     let config = json!({
         "mode": mode.name(),
+        "name": manifest.name,
         "widget_src": format!("/w/{}/{page}", manifest.id),
     });
     // Inside a <script> element: no "<" may close it.
@@ -1530,6 +1531,7 @@ mod tests {
         let (head, body) = get(f.overlay.addr, &f.host(), &f.path()).await;
         assert!(head.starts_with("http/1.1 200"), "{head}");
         assert!(body.contains("cf-config") && body.contains("/w/cheerflow.alert/overlay.html"));
+        assert!(body.contains(r#""name":"Alert box""#), "{body}");
         assert!(head.contains("content-security-policy: default-src 'none'"));
         assert!(head.contains("referrer-policy: no-referrer"));
 

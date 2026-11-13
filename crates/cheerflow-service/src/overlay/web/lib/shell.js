@@ -18,7 +18,9 @@
   // CSP (form-action 'none') stops a submission going anywhere.
   frame.setAttribute("sandbox", config.mode === "settings" ? "allow-scripts allow-forms" : "allow-scripts");
   frame.setAttribute("allow", "autoplay");
-  frame.setAttribute("title", "widget");
+  // Named by the widget, from its manifest; the tab too, for settings.
+  frame.setAttribute("title", config.name);
+  document.title = config.mode === "settings" ? `${config.name} settings` : config.name;
   frame.src = config.widget_src;
   document.body.appendChild(frame);
 
