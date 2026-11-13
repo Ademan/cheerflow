@@ -22,7 +22,7 @@ const value = (cheer, by) => {
 
 const render = () => {
   const s = cf.settings;
-  document.documentElement.style.setProperty("--size", `${Number(s.font_size) || 28}px`);
+  document.documentElement.style.setProperty("--size", Cheerflow.cssSize(s.font_size, defaults.font_size));
   document.documentElement.style.setProperty("--text", s.text_color);
   document.documentElement.style.setProperty("--accent", s.accent_color);
   Cheerflow.text(title, s.title);

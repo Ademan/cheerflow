@@ -15,7 +15,7 @@ const start = () => Cheerflow.periodStart(cf.settings.period, {
 const render = () => {
   const s = cf.settings;
   const root = document.documentElement.style;
-  root.setProperty("--size", `${Number(s.font_size) || 28}px`);
+  root.setProperty("--size", Cheerflow.cssSize(s.font_size, defaults.font_size));
   root.setProperty("--text", s.text_color);
   root.setProperty("--bar", s.bar_color);
   root.setProperty("--track", s.track_color);

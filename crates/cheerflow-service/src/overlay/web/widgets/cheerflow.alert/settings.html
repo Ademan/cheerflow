@@ -29,7 +29,10 @@
         <option value="top">Top</option>
       </select>
     </label>
-    <label>Text size (px) <input name="font_size" type="number" min="12" max="200"></label>
+    <label>Text size
+      <span class="size"><input data-size="font_size" data-ref="600" type="number" min="12" max="200"><select data-size-unit="font_size" aria-label="Text size unit"><option value="px">px</option><option value="vmin">% of the box</option></select></span>
+    </label>
+    <p class="hint">"% of the box" is of the browser source's shorter side, so the text grows and shrinks with it.</p>
     <label>Text colour <input name="text_color" type="color"></label>
     <label>Accent colour <input name="accent_color" type="color"></label>
     <fieldset>
@@ -53,6 +56,7 @@
   </form>
 </main>
 <script src="/lib/cheerflow-widget.js"></script>
+<script src="/lib/cheerflow-form.js"></script>
 <script src="settings.js"></script>
 </body>
 </html>

@@ -15,9 +15,9 @@ html, body { margin: 0; height: 100%; overflow: hidden; background: transparent;
 #alert.visible { opacity: 1; transform: none; }
 #alert[hidden] { display: none; }
 #image { max-height: 40vh; max-width: 60vw; }
-#headline { font-weight: 800; font-size: var(--size, 48px); }
+#headline { font-weight: 800; font-size: var(--size, 8vmin); }
 #headline .accent { color: var(--accent, #f7931a); }
 #message {
-  font-size: calc(var(--size, 48px) * 0.6); overflow-wrap: anywhere;
+  font-size: calc(var(--size, 8vmin) * 0.6); overflow-wrap: anywhere;
   max-height: 30vh; overflow: hidden;
 }

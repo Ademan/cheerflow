@@ -2,7 +2,7 @@
 const defaults = {
   template: "{name} cheered {amount}!", anonymous: "Someone", amount: "local", duration: 8,
   show_message: true, follow_suggestion: true, image: null, sound: null, volume: 0.8,
-  font_size: 48, text_color: "#ffffff", accent_color: "#f7931a", position: "bottom",
+  font_size: "8vmin", text_color: "#ffffff", accent_color: "#f7931a", position: "bottom",
 };
 const form = document.getElementById("form");
 const status = document.getElementById("status");
@@ -10,12 +10,14 @@ const say = (text) => Cheerflow.text(status, text);
 
 Cheerflow.settingsPage({ defaults }).then((page) => {
   let assets = { image: page.settings.image, sound: page.settings.sound };
+  const sizes = CheerflowForm.sizes(form);
   const fill = (settings) => {
     for (const element of form.elements) {
       if (!element.name || !(element.name in settings)) continue;
       if (element.type === "checkbox") element.checked = !!settings[element.name];
       else element.value = settings[element.name];
     }
+    sizes.fill(settings);
     assets = { image: settings.image, sound: settings.sound };
     Cheerflow.text(document.getElementById("image-state"), assets.image ? "Image set" : "No image");
     Cheerflow.text(document.getElementById("sound-state"), assets.sound ? "Sound set" : "No sound");
@@ -28,7 +30,7 @@ Cheerflow.settingsPage({ defaults }).then((page) => {
       else if (element.type === "number" || element.type === "range") settings[element.name] = Number(element.value);
       else settings[element.name] = element.value;
     }
-    return Object.assign(settings, assets);
+    return Object.assign(sizes.read(settings), assets);
   };
   fill(page.settings);
   page.onChange((settings) => { fill(settings); say("Changed in another window"); });

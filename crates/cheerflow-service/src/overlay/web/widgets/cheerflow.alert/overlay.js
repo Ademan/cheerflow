@@ -2,7 +2,7 @@
 const defaults = {
   template: "{name} cheered {amount}!", anonymous: "Someone", amount: "local", duration: 8,
   show_message: true, follow_suggestion: true, image: null, sound: null, volume: 0.8,
-  font_size: 48, text_color: "#ffffff", accent_color: "#f7931a", position: "bottom",
+  font_size: "8vmin", text_color: "#ffffff", accent_color: "#f7931a", position: "bottom",
 };
 const cf = Cheerflow.overlay({ defaults });
 const stage = document.getElementById("stage");
@@ -13,7 +13,7 @@ const message = document.getElementById("message");
 
 cf.onSettings((settings) => {
   stage.className = settings.position;
-  document.documentElement.style.setProperty("--size", `${Number(settings.font_size) || 48}px`);
+  document.documentElement.style.setProperty("--size", Cheerflow.cssSize(settings.font_size, defaults.font_size));
   document.documentElement.style.setProperty("--text", settings.text_color);
   document.documentElement.style.setProperty("--accent", settings.accent_color);
 });

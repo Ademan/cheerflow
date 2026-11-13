@@ -63,6 +63,29 @@
       return match ? `/a/${match[1]}` : null;
     },
 
+    /// A size setting as { value, unit }, or null if it isn't one: a
+    /// positive number with a unit of px or one relative to the browser
+    /// source's size (vmin, vmax, vh, vw). A bare number is px. Units
+    /// relative to the font (%, em, rem) are refused: they don't follow
+    /// the source's size.
+    parseSize(setting) {
+      if (typeof setting === "number") {
+        return Number.isFinite(setting) && setting > 0 ? { value: setting, unit: "px" } : null;
+      }
+      if (typeof setting !== "string") return null;
+      const match = /^\s*(\d+(?:\.\d*)?|\.\d+)\s*(px|vmin|vmax|vh|vw)?\s*$/i.exec(setting);
+      if (!match || !(Number(match[1]) > 0)) return null;
+      return { value: Number(match[1]), unit: (match[2] || "px").toLowerCase() };
+    },
+
+    /// A size setting as a CSS length, for a custom property; `fallback`
+    /// (the default) where the setting isn't a size. "" if neither is,
+    /// which removes the property.
+    cssSize(setting, fallback) {
+      const size = Cheerflow.parseSize(setting) || Cheerflow.parseSize(fallback);
+      return size ? `${size.value}${size.unit}` : "";
+    },
+
     /// An amount for display. `which`: "local" (the streamer's currency),
     /// "credited" or "requested" (the viewer's), or "sats". Falls back to
     /// sats when the chosen amount is missing.

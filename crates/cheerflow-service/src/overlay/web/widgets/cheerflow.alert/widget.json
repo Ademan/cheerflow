@@ -6,7 +6,7 @@
   "overlay": "overlay.html",
   "settings_page": "settings.html",
   "feeds": ["alerts", "status"],
-  "size": [1920, 1080],
+  "size": [800, 600],
   "alert_timeout": 60,
   "remote_origins": [],
   "defaults": {
@@ -19,7 +19,7 @@
     "image": null,
     "sound": null,
     "volume": 0.8,
-    "font_size": 48,
+    "font_size": "8vmin",
     "text_color": "#ffffff",
     "accent_color": "#f7931a",
     "position": "bottom"
