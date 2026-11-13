@@ -1,5 +1,5 @@
 <!doctype html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <title>Goal settings</title>
@@ -28,15 +28,15 @@
     <label>Weeks start on
       <select name="week_start"><option value="1">Monday</option><option value="0">Sunday</option></select>
     </label>
-    <div class="actions"><button type="button" id="reset">Start counting now</button><span id="since"></span></div>
+    <div class="actions"><button type="button" id="reset">Start counting now</button><output id="since"></output></div>
     <label class="check"><input name="include_below_min" type="checkbox"> Count cheers below the minimum</label>
     <label>Text size
-      <span class="size"><input data-size="font_size" data-ref="120" type="number" min="10" max="120"><select data-size-unit="font_size" aria-label="Text size unit"><option value="px">px</option><option value="vmin">% of the box</option></select></span>
+      <span class="size"><input data-size="font_size" data-ref="120" type="number" min="10" max="120" aria-describedby="size-hint"><select data-size-unit="font_size" aria-label="Text size unit"><option value="px">px</option><option value="vmin">% of the box</option></select></span>
     </label>
-    <p class="hint">"% of the box" is of the browser source's shorter side, so the text grows and shrinks with it.</p>
+    <p class="hint" id="size-hint">"% of the box" is of the browser source's shorter side, so the text grows and shrinks with it.</p>
     <label>Text colour <input name="text_color" type="color"></label>
     <label>Bar colour <input name="bar_color" type="color"></label>
-    <div class="actions"><button type="submit">Save</button><span id="status" role="status"></span></div>
+    <div class="actions"><button type="submit">Save</button><output id="status"></output></div>
   </form>
 </main>
 <script src="/lib/cheerflow-widget.js"></script>

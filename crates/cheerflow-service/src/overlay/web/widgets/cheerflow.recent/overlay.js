@@ -31,7 +31,8 @@ const render = () => {
     // A message only where it was paid for: the cheer, or a top-up that
     // meets min on its own.
     if (s.show_messages && paid && cheer.meets_min && cheer.message) {
-      const message = document.createElement("span");
+      // The viewer's words, quoted.
+      const message = document.createElement("q");
       message.className = "message";
       Cheerflow.text(message, cheer.message);
       item.append(message);

@@ -6,5 +6,5 @@ body { font-family: system-ui, sans-serif; color: var(--text, #fff); font-size: 
 @keyframes scroll { from { transform: translateX(100vw); } to { transform: translateX(-100%); } }
 .name { font-weight: 700; color: var(--accent, #f7931a); }
 .amount { font-weight: 700; margin-left: 0.4em; }
-.message { display: block; font-size: 0.75em; overflow-wrap: anywhere; }
+.message { display: block; font-size: 0.75em; overflow-wrap: anywhere; quotes: none; }
 #list.ticker .message { display: inline; margin-left: 0.5em; }
