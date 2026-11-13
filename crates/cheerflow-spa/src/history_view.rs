@@ -58,18 +58,22 @@ pub fn HistoryView() -> Element {
                         let state = entry.state(now);
                         rsx! {
                             li { class: "entry", key: "{request}",
-                                button {
-                                    class: "link",
-                                    aria_expanded: "{is_open}",
-                                    onclick: move |_| {
-                                        let request = request.clone();
-                                        open.set(if is_open { None } else { Some(request) });
-                                    },
-                                    time { datetime: "{iso}", "{when}" }
-                                    " · {requested} · {state}"
-                                }
-                                if is_open {
-                                    EntryView { entry, clock }
+                                // Opened and closed here, not by the browser:
+                                // one entry at a time, and an entry's details
+                                // only exist while shown.
+                                details { open: is_open,
+                                    summary {
+                                        onclick: move |event| {
+                                            event.prevent_default();
+                                            let request = request.clone();
+                                            open.set(if is_open { None } else { Some(request) });
+                                        },
+                                        time { datetime: "{iso}", "{when}" }
+                                        " · {requested} · {state}"
+                                    }
+                                    if is_open {
+                                        EntryView { entry, clock }
+                                    }
                                 }
                             }
                         }

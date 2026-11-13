@@ -57,6 +57,7 @@ button.link { background: none; border: none; padding: .25rem 0; margin: 0; text
 .fields dt { color: #555; } .fields dd { margin: 0; overflow-wrap: anywhere; }
 .strong strong { font-weight: inherit; }
 summary { margin-top: 1rem; cursor: pointer; color: #0645ad; }
+.entry summary { margin: 0; padding: .25rem 0; }
 ";
 
 #[component]
