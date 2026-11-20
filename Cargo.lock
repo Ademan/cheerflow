@@ -1178,6 +1178,7 @@ dependencies = [
  "cheerflow-payer",
  "cheerflow-proto",
  "cheerflow-rates",
+ "cheerflow-theme",
  "dioxus",
  "getrandom 0.4.3",
  "js-sys",
@@ -1195,6 +1196,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cheerflow-theme"
+version = "0.1.0"
+
+[[package]]
 name = "cheerflow-wallet"
 version = "0.1.0"
 dependencies = [
@@ -1202,6 +1207,7 @@ dependencies = [
  "bark-wallet",
  "bitcoin",
  "cheerflow-service",
+ "cheerflow-theme",
  "clap",
  "dioxus",
  "futures-util",

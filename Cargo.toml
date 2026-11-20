@@ -7,6 +7,7 @@ members = [
     "crates/cheerflow-rates",
     "crates/cheerflow-service",
     "crates/cheerflow-spa",
+    "crates/cheerflow-theme",
     "crates/cheerflow-wallet",
     "crates/nostr-pow",
     "crates/nostr-pow-worker",
@@ -18,6 +19,7 @@ cheerflow-payer = { path = "crates/cheerflow-payer" }
 cheerflow-proto = { path = "crates/cheerflow-proto" }
 cheerflow-rates = { path = "crates/cheerflow-rates" }
 cheerflow-service = { path = "crates/cheerflow-service" }
+cheerflow-theme = { path = "crates/cheerflow-theme" }
 nostr-pow = { path = "crates/nostr-pow" }
 nostr-pow-worker = { path = "crates/nostr-pow-worker" }
 

@@ -1,0 +1,34 @@
+/* Cheerflow's theme: colours and type shared by the cheer page and the
+   wallet. Placeholder (Redwood Overlook, dark only). To replace it, change
+   the values here, and BACKGROUND in lib.rs to match --cf-bg; pages use
+   only these variables, never colours of their own.
+
+   Roles:
+   bg            the page
+   surface       cards, notices, fields
+   raised        chosen or hovered things on a surface
+   border        dividing lines and card edges
+   border-strong edges that must be seen: form fields, outlined buttons
+   primary       the main action, links, focus, accents
+   on-primary    text on a primary fill
+   secondary     second accent; also success
+   text, muted   body text; labels and minor details
+   danger        errors
+   warning       warnings that need attention */
+:root {
+  color-scheme: dark;
+  --cf-bg: #111D21;
+  --cf-surface: #1B3031;
+  --cf-raised: #294247;
+  --cf-border: #48676D;
+  --cf-border-strong: #5E8087;
+  --cf-primary: #8ABCD5;
+  --cf-on-primary: #10212A;
+  --cf-secondary: #86C4AC;
+  --cf-text: #EBF4F4;
+  --cf-muted: #B3C9CC;
+  --cf-danger: #F0918A;
+  --cf-warning: #E3C27A;
+  --cf-font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+}
