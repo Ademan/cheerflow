@@ -78,7 +78,8 @@ button.primary:hover { filter: brightness(1.08); }
 .cheers p { margin: .125rem 0 0; color: var(--cf-muted); }
 .settings label { display: block; font-size: .85rem; font-weight: 600; margin-top: 1rem; }
 .settings label:first-of-type { margin-top: .5rem; }
-.settings input, .settings select { display: block; width: 100%; box-sizing: border-box; margin-top: .25rem; }
+.settings input, .settings select, .settings textarea { display: block; width: 100%; box-sizing: border-box; margin-top: .25rem; }
+textarea { font: inherit; font-size: .9rem; color: var(--cf-text); background: var(--cf-bg); border: 1px solid var(--cf-border-strong); border-radius: .375rem; padding: .375rem .5rem; resize: vertical; }
 select { font: inherit; color: var(--cf-text); background: var(--cf-bg); border: 1px solid var(--cf-border-strong); border-radius: .375rem; padding: .375rem .5rem; }
 .hint { font-size: .8rem; color: var(--cf-muted); margin: .25rem 0 0; }
 .header-action { margin-left: auto; }
@@ -390,6 +391,12 @@ fn App() -> Element {
                     saving: current.saving.clone(),
                     running,
                 }
+                RelaysView {
+                    relays: current.relays.clone(),
+                    saving: current.relays_saving.clone(),
+                    running,
+                    accepting: current.accepting == Some(true),
+                }
             }
             div { hidden: settings_open(),
             match &current.phase {
@@ -636,15 +643,75 @@ fn SettingsView(settings: Option<Form>, saving: Option<Saving>, running: bool) -
                     "Undo changes"
                 }
                 output { role: "status",
-                    match &saving {
-                        Some(Saving::InProgress) => rsx! { "Saving…" },
-                        Some(Saving::Saved { unreached }) if unreached.is_empty() => rsx! { "Saved. Your cheer page shows the new settings." },
-                        Some(Saving::Saved { unreached }) => rsx! { "Saved, but {unreached.join(\", \")} didn't take the update." },
-                        Some(Saving::Failed(why)) => rsx! { span { class: "error", "Not saved: {why}" } },
-                        None => rsx! {},
-                    }
+                    {saving_status(&saving, "Saved. Your cheer page shows the new settings.")}
                 }
             }
         }
     }
 }
+
+/// What the saving of a form says, for its status line.
+fn saving_status(saving: &Option<Saving>, saved: &str) -> Element {
+    match saving {
+        Some(Saving::InProgress) => rsx! { "Saving…" },
+        Some(Saving::Saved { unreached }) if unreached.is_empty() => rsx! { "{saved}" },
+        Some(Saving::Saved { unreached }) => {
+            rsx! { "Saved, but {unreached.join(\", \")} didn't take the update." }
+        }
+        Some(Saving::Failed(why)) => rsx! { span { class: "error", "Not saved: {why}" } },
+        None => rsx! {},
+    }
+}
+
+/// The relays: changing them restarts the service, so only while paused.
+#[component]
+fn RelaysView(relays: Vec<String>, saving: Option<Saving>, running: bool, accepting: bool) -> Element {
+    let channels = use_context::<Channels>();
+    let in_use = relays.join("\n");
+    let mut draft = use_signal(|| in_use.clone());
+    let requests = channels.requests.clone();
+    let save = move |event: FormEvent| {
+        event.prevent_default();
+        let _ = requests.send(Request::SetRelays(draft()));
+    };
+    let in_progress = saving == Some(Saving::InProgress);
+    let changed = draft.read().trim() != in_use;
+    rsx! {
+        form { class: "card settings", onsubmit: save,
+            h2 { "Relays" }
+            p { class: "hint",
+                "Your cheer link names these Nostr relays, and viewers reach Cheerflow through them. One address per line. "
+                "Cheerflow connects only to these. A relay you remove still gets your cheer settings, for links that name it."
+            }
+            label { r#for: "relays", "Relays" }
+            textarea {
+                id: "relays",
+                rows: "{relays.len().max(3)}",
+                spellcheck: "false",
+                value: "{draft}",
+                oninput: move |event| draft.set(event.value()),
+            }
+            if accepting {
+                p { class: "hint", "Changing relays restarts Cheerflow, so pause cheers first." }
+            }
+            div { class: "controls",
+                button {
+                    class: "primary",
+                    r#type: "submit",
+                    disabled: !running || accepting || in_progress || !changed,
+                    "Save and restart"
+                }
+                button {
+                    r#type: "button",
+                    disabled: in_progress || !changed,
+                    onclick: move |_| draft.set(in_use.clone()),
+                    "Undo changes"
+                }
+                output { role: "status",
+                    {saving_status(&saving, "Saved. Your cheer link changed: copy it again.")}
+                }
+            }
+        }
+    }
+}
+

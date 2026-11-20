@@ -17,15 +17,17 @@ use cheerflow_service::endpoints::{self, EndpointSettings};
 use cheerflow_service::host::{self, Overlays, Running};
 use cheerflow_service::keys::Derived;
 use cheerflow_service::ledger::Ledger;
+use cheerflow_service::overlay::Feeder;
 use cheerflow_service::overlay::instances::Instances;
-use cheerflow_service::overlay::server::{DEFAULT_PORT, Overlay};
+use cheerflow_service::overlay::server::{DEFAULT_PORT, Event as OverlayEvent, Overlay};
 use cheerflow_service::overlay::store::Store;
 use cheerflow_service::overlay::widgets::{self, Registry};
 use cheerflow_service::pipeline::{self, Pipeline};
+use cheerflow_service::pool::PoolSize;
 use cheerflow_service::profile;
 use cheerflow_service::run::{self, Command, NewSettings, Report};
 use cheerflow_service::sink::{Delivery, MockSink, Sink};
-use cheerflow_service::startup::LEDGER_FILE;
+use cheerflow_service::startup::{LEDGER_FILE, Service};
 use cheerflow_service::streamlabs::{self, Account, Streamlabs};
 use cheerflow_service::user_value::{AlertCreatedAt, WordsSavedAt};
 use cheerflow_service::wallet::{self, Setup};
@@ -33,7 +35,7 @@ use nostr::key::Keys;
 use nostr::types::{RelayUrl, Timestamp};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::settings::Form;
+use crate::settings::{self, Form};
 use crate::state::{self, Balance, Cheer, Name, Saving, Update};
 
 /// How often the balance is read besides after credits: payments that
@@ -53,6 +55,9 @@ pub enum Request {
     SetName(String),
     /// Apply the settings form.
     ApplySettings(Form),
+    /// Change the relays, one URL per line: restarts the service, so only
+    /// while paused.
+    SetRelays(String),
     /// Send the recovery words, to show.
     ShowWords,
     /// The streamer says they saved the recovery words.
@@ -111,8 +116,10 @@ pub fn start(
     (requests, updates)
 }
 
-/// Opens the wallet (creating it on first run), publishes the endpoint,
-/// starts the overlay and runs the service until asked to stop.
+/// Opens the wallet (creating it on first run) and starts the overlay,
+/// then runs the service in sessions ([`session`]) until asked to stop: a
+/// change of relays ends one and starts the next, while the wallet and the
+/// overlay (and OBS's connections to it) stay up.
 async fn run(
     options: Options,
     requests: &mut mpsc::UnboundedReceiver<Request>,
@@ -136,6 +143,115 @@ async fn run(
             settings
         }
     };
+    let _ = updates.send(Update::BackedUp(
+        service.ledger.user_value(WordsSavedAt)?.is_some(),
+    ));
+    let delivery_settings = delivery::Settings {
+        currency: settings.currency,
+        alert_age: ALERT_AGE,
+        salt: keys.salt,
+    };
+    let store = Store::open(&datadir.join(LEDGER_FILE))?;
+    create_alert(datadir, &mut service.ledger, &store)?;
+    let Overlays {
+        feeder,
+        overlay,
+        mut events,
+    } = host::start_overlay(datadir, DEFAULT_PORT, delivery_settings).await?;
+    send_overlays(datadir, &overlay, &updates);
+
+    let pool_size = opened.pool_size;
+    let mut session = Session {
+        service,
+        keys,
+        feeder: Some(feeder),
+        pool_size,
+        after: None,
+    };
+    loop {
+        let ended =
+            run_session(session, (&options, &store), &mut events, requests, &updates).await?;
+        let Ended::Restart(restart) = ended else {
+            return Ok(());
+        };
+        let Restart {
+            stopped,
+            keys,
+            relays,
+            created_at,
+        } = *restart;
+        let mut service = stopped.service;
+        // As the session left them (changed live, perhaps), with the new
+        // relays. A relay dropped keeps its row: the endpoint is still
+        // published there, for links that name it.
+        let mut settings = service
+            .ledger
+            .endpoint_settings(endpoints::DEFAULT)?
+            .context("no endpoint settings")?;
+        settings.relays = relays;
+        service
+            .ledger
+            .save_endpoint_settings(endpoints::DEFAULT, &settings, Timestamp::now())?;
+        session = Session {
+            service,
+            keys,
+            feeder: stopped.overlay,
+            pool_size,
+            after: Some(created_at),
+        };
+    }
+}
+
+/// What a session starts with.
+struct Session {
+    service: Service,
+    keys: Derived,
+    /// The overlay's feeder; `None` only if a session lost it.
+    feeder: Option<Feeder>,
+    pool_size: PoolSize,
+    /// When the endpoint the last session published was created; its
+    /// next version must be newer.
+    after: Option<Timestamp>,
+}
+
+/// How a session ended.
+enum Ended {
+    /// Quit, or the window closed: the wallet's daemon is stopped.
+    Stopped,
+    /// To start again on other relays.
+    Restart(Box<Restart>),
+}
+
+/// What the next session starts from.
+struct Restart {
+    stopped: run::Stopped,
+    keys: Derived,
+    relays: Vec<RelayUrl>,
+    /// When the last endpoint version was created.
+    created_at: Timestamp,
+}
+
+/// Publishes the endpoint from the saved settings and runs the loop with
+/// it until it ends.
+async fn run_session(
+    session: Session,
+    (options, store): (&Options, &Store),
+    events: &mut mpsc::Receiver<OverlayEvent>,
+    requests: &mut mpsc::UnboundedReceiver<Request>,
+    updates: &mpsc::UnboundedSender<Update>,
+) -> anyhow::Result<Ended> {
+    let datadir = &options.datadir;
+    let Session {
+        mut service,
+        keys,
+        feeder,
+        pool_size,
+        after,
+    } = session;
+    let settings = service
+        .ledger
+        .endpoint_settings(endpoints::DEFAULT)?
+        .context("no endpoint settings")?;
     let identity = keys.identity.clone();
     let name = Name {
         name: profile::effective_name(&settings.name, &identity.public_key()),
@@ -143,12 +259,17 @@ async fn run(
     };
     let _ = updates.send(Update::Name(name.clone()));
     let _ = updates.send(Update::Settings(Form::from_settings(&settings)));
-    let _ = updates.send(Update::BackedUp(
-        service.ledger.user_value(WordsSavedAt)?.is_some(),
+    let _ = updates.send(Update::Relays(
+        settings
+            .relays
+            .iter()
+            .map(|relay| relay.to_string())
+            .collect(),
     ));
     let account = Account::load(datadir)?;
     let streamlabs = account.is_some();
-    let published = host::publish_endpoint(&mut service, &keys, &settings, streamlabs).await?;
+    let published =
+        host::publish_endpoint(&mut service, &keys, &settings, streamlabs, after).await?;
     for rejected in &published.rejected {
         let _ = updates.send(Update::Notice(format!(
             "{} didn't take the cheer link: {}",
@@ -159,7 +280,7 @@ async fn run(
         link: host::cheer_link(&options.spa_url, &published.naddr),
     });
     spawn_profile(
-        identity.clone(),
+        identity,
         name.name.clone(),
         settings.relays.clone(),
         updates.clone(),
@@ -178,21 +299,16 @@ async fn run(
         alert_age: ALERT_AGE,
         salt: keys.salt,
     };
-    let store = Store::open(&datadir.join(LEDGER_FILE))?;
-    create_alert(datadir, &mut service.ledger, &store)?;
-    let overlays = host::start_overlay(datadir, DEFAULT_PORT, delivery_settings.clone()).await?;
-    send_overlays(datadir, &overlays.overlay, &updates);
-    let created_at = published.endpoint.created_at;
     let parts = Parts {
         service,
         keys,
-        settings: settings.clone(),
+        settings,
         streamlabs,
-        created_at,
+        created_at: published.endpoint.created_at,
         pipeline,
         rates,
-        pool_size: opened.pool_size,
-        overlays,
+        pool_size,
+        feeder,
         store,
         datadir: datadir.clone(),
     };
@@ -207,21 +323,21 @@ async fn run(
                 sink,
                 settings: delivery_settings,
             };
-            run_loop(parts, delivery, requests, &updates).await
+            run_loop(parts, delivery, events, requests, updates).await
         }
         None => {
             let delivery = Delivery {
                 sink: Arc::new(MockSink::new()),
                 settings: delivery_settings,
             };
-            run_loop(parts, delivery, requests, &updates).await
+            run_loop(parts, delivery, events, requests, updates).await
         }
     }
 }
 
 /// What the loop runs with, besides its sink.
-struct Parts {
-    service: cheerflow_service::startup::Service,
+struct Parts<'a> {
+    service: Service,
     keys: Derived,
     /// The default endpoint's settings, as published.
     settings: EndpointSettings,
@@ -231,9 +347,9 @@ struct Parts {
     created_at: Timestamp,
     pipeline: Pipeline,
     rates: Oracle<Http>,
-    pool_size: cheerflow_service::pool::PoolSize,
-    overlays: Overlays,
-    store: Store,
+    pool_size: PoolSize,
+    feeder: Option<Feeder>,
+    store: &'a Store,
     datadir: PathBuf,
 }
 
@@ -242,22 +358,31 @@ struct Current {
     keys: Derived,
     settings: EndpointSettings,
     streamlabs: bool,
+    /// When the endpoint published last was created.
+    created_at: Timestamp,
     renewal: tokio::task::JoinHandle<()>,
 }
 
+/// Why the loop is stopping.
+enum Exit {
+    /// The loop ended by itself (failed, or its commands closed).
+    Ended(Result<anyhow::Result<run::Stopped>, tokio::task::JoinError>),
+    /// Quit, answered on the channel once stopped; `None`: the window is
+    /// gone.
+    Quit(Option<std_mpsc::Sender<()>>),
+    /// The streamer changed the relays.
+    Restart(Vec<RelayUrl>),
+}
+
 /// Runs the loop, passing the window's requests on and its reports back,
-/// until asked to stop or the loop fails.
+/// until asked to stop or restart, or the loop fails.
 async fn run_loop<S: Sink + Send + Sync + 'static>(
-    parts: Parts,
+    parts: Parts<'_>,
     delivery: Delivery<S>,
+    events: &mut mpsc::Receiver<OverlayEvent>,
     requests: &mut mpsc::UnboundedReceiver<Request>,
     updates: &mpsc::UnboundedSender<Update>,
-) -> anyhow::Result<()> {
-    let Overlays {
-        feeder,
-        overlay: _overlay,
-        mut events,
-    } = parts.overlays;
+) -> anyhow::Result<Ended> {
     let Running {
         commands,
         mut reports,
@@ -268,7 +393,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
         parts.pipeline,
         parts.rates,
         delivery,
-        Some(feeder),
+        parts.feeder,
         parts.pool_size,
     );
     let renew = host::signer(&parts.keys, &parts.settings, parts.streamlabs);
@@ -277,16 +402,17 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
         keys: parts.keys,
         settings: parts.settings,
         streamlabs: parts.streamlabs,
+        created_at: parts.created_at,
     };
     let store = parts.store;
     let datadir = parts.datadir;
-    send_cheers(&store, updates);
+    send_cheers(store, updates);
     let mut accepting = false;
     let mut balance = tokio::time::interval(BALANCE_INTERVAL);
 
-    let (finished, done) = loop {
+    let exit = loop {
         tokio::select! {
-            finished = &mut running => break (Some(finished), None),
+            finished = &mut running => break Exit::Ended(finished),
             Some(report) = reports.recv() => {
                 if let Report::Status { accepting: now, .. } = &report {
                     accepting = *now;
@@ -299,7 +425,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                     send_balance(&commands, updates).await;
                 }
                 if cheers {
-                    send_cheers(&store, updates);
+                    send_cheers(store, updates);
                 }
             }
             Some(event) = events.recv() => {
@@ -321,6 +447,26 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                 Some(Request::ApplySettings(form)) => {
                     apply_form(form, &mut current, &commands, updates).await;
                 }
+                Some(Request::SetRelays(text)) => {
+                    let failed = |why: String| {
+                        let _ = updates.send(Update::RelaysSaving(Saving::Failed(why)));
+                    };
+                    match settings::parse_relays(&text) {
+                        Err(why) => failed(why),
+                        Ok(relays) if relays == current.settings.relays => {
+                            failed("Those are the relays in use.".to_owned())
+                        }
+                        // A restart while accepting would drop requests
+                        // unannounced; paused, payers already know.
+                        Ok(_) if accepting => failed(
+                            "Pause cheers first: changing relays restarts the service.".to_owned(),
+                        ),
+                        Ok(relays) => {
+                            let _ = updates.send(Update::RelaysSaving(Saving::InProgress));
+                            break Exit::Restart(relays);
+                        }
+                    }
+                }
                 Some(Request::ShowWords) => match wallet::mnemonic(&datadir) {
                     Ok(mnemonic) => {
                         let words = mnemonic.to_string().split(' ').map(str::to_owned).collect();
@@ -340,27 +486,31 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                         Err(error) => Update::Notice(format!("Couldn't save that: {error:#}")),
                     });
                 }
-                Some(Request::Shutdown(done)) => break (None, Some(done)),
+                Some(Request::Shutdown(done)) => break Exit::Quit(Some(done)),
                 // The window is gone.
-                None => break (None, None),
+                None => break Exit::Quit(None),
             },
         }
     };
     current.renewal.abort();
-    let finished = match finished {
-        Some(finished) => finished,
-        None => {
+    let finished = match &exit {
+        Exit::Ended(_) => None,
+        Exit::Quit(_) | Exit::Restart(_) => {
             let _ = commands.send(Command::Shutdown).await;
-            match tokio::time::timeout(STOP_TIMEOUT, running).await {
-                Ok(finished) => finished,
-                Err(_) => {
-                    if let Some(done) = done {
-                        let _ = done.send(());
-                    }
-                    anyhow::bail!("the service didn't stop in time");
-                }
-            }
+            Some(tokio::time::timeout(STOP_TIMEOUT, &mut running).await)
         }
+    };
+    let finished = match (exit, finished) {
+        (Exit::Ended(finished), _) => (finished, None, None),
+        (Exit::Quit(done), Some(Ok(finished))) => (finished, done, None),
+        (Exit::Restart(relays), Some(Ok(finished))) => (finished, None, Some(relays)),
+        (Exit::Quit(done), _) => {
+            if let Some(done) = done {
+                let _ = done.send(());
+            }
+            anyhow::bail!("the service didn't stop in time");
+        }
+        (Exit::Restart(_), _) => anyhow::bail!("the service didn't stop in time to restart"),
     };
     // What the loop reported as it stopped, such as its last `paused`.
     while let Ok(report) = reports.try_recv() {
@@ -368,18 +518,33 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
             let _ = updates.send(update);
         }
     }
-    let result = match finished? {
-        Ok(service) => {
-            service.wallet.stop_daemon_wait().await?;
-            let _ = updates.send(Update::Stopped(None));
-            Ok(())
+    let (finished, done, restart) = finished;
+    let stopped = match finished? {
+        Ok(stopped) => stopped,
+        Err(error) => {
+            if let Some(done) = done {
+                let _ = done.send(());
+            }
+            return Err(error);
         }
-        Err(error) => Err(error),
     };
+    if let Some(relays) = restart {
+        let _ = updates.send(Update::Restarting);
+        return Ok(Ended::Restart(Box::new(Restart {
+            stopped,
+            keys: current.keys,
+            relays,
+            created_at: current.created_at,
+        })));
+    }
+    let result = stopped.service.wallet.stop_daemon_wait().await;
+    if result.is_ok() {
+        let _ = updates.send(Update::Stopped(None));
+    }
     if let Some(done) = done {
         let _ = done.send(());
     }
-    result
+    result.map(|()| Ended::Stopped)
 }
 
 /// Creates the alert box on first run, unless overlays were already set up
@@ -468,7 +633,7 @@ async fn apply_form(
             currency.code()
         ));
     }
-    let now = Timestamp::now();
+    let now = host::next_created_at(Some(current.created_at), Timestamp::now());
     let sign = host::signer(&current.keys, &new, current.streamlabs);
     let endpoint = match sign(now) {
         Ok(endpoint) => endpoint,
@@ -496,6 +661,7 @@ async fn apply_form(
 
     current.renewal.abort();
     current.renewal = host::spawn_renewal(commands.clone(), now, sign);
+    current.created_at = now;
     if new.name != current.settings.name {
         let _ = updates.send(Update::Name(Name {
             name: streamer.clone(),
@@ -610,25 +776,9 @@ mod tests {
         };
         let (requests, mut updates) = start(options);
 
-        let name = wait_for(&mut updates, "the name", |u| matches!(u, Update::Name(_)));
-        let Update::Name(name) = name else {
-            unreachable!()
-        };
-        assert!(name.derived, "{name:?}");
-        assert_eq!(name.name.split(' ').count(), 2, "{name:?}");
         wait_for(&mut updates, "not backed up", |u| {
             *u == Update::BackedUp(false)
         });
-        let started = wait_for(&mut updates, "the cheer link", |u| {
-            matches!(u, Update::Started { .. })
-        });
-        let Update::Started { link } = started else {
-            unreachable!()
-        };
-        assert!(
-            link.starts_with("http://localhost:8080/?e=naddr1"),
-            "{link}"
-        );
         let overlays = wait_for(&mut updates, "the overlays", |u| {
             matches!(u, Update::Overlays(_))
         });
@@ -641,6 +791,22 @@ mod tests {
                 .drag_url
                 .ends_with("?layer-name=Alert%20box&layer-width=800&layer-height=600"),
             "{overlays:?}"
+        );
+        let name = wait_for(&mut updates, "the name", |u| matches!(u, Update::Name(_)));
+        let Update::Name(name) = name else {
+            unreachable!()
+        };
+        assert!(name.derived, "{name:?}");
+        assert_eq!(name.name.split(' ').count(), 2, "{name:?}");
+        let started = wait_for(&mut updates, "the cheer link", |u| {
+            matches!(u, Update::Started { .. })
+        });
+        let Update::Started { link } = started else {
+            unreachable!()
+        };
+        assert!(
+            link.starts_with("http://localhost:8080/?e=naddr1"),
+            "{link}"
         );
         // The cheers list is read as the loop starts, before its first
         // status.
@@ -692,6 +858,30 @@ mod tests {
         requests.send(Request::ApplySettings(backwards)).unwrap();
         wait_for(&mut updates, "refused", |u| {
             matches!(u, Update::Saving(Saving::Failed(_)))
+        });
+
+        // Relays: refused while accepting; paused, the service restarts on
+        // them, with a new link. The second relay is never up: the
+        // endpoint only needs one to take it.
+        let relays = format!("{}\nws://127.0.0.1:9", stack.relay);
+        requests.send(Request::SetRelays(relays.clone())).unwrap();
+        wait_for(&mut updates, "refused while accepting", |u| {
+            matches!(u, Update::RelaysSaving(Saving::Failed(_)))
+        });
+        requests.send(Request::Pause).unwrap();
+        wait_for(&mut updates, "paused", |u| *u == Update::Accepting(false));
+        requests.send(Request::SetRelays(relays)).unwrap();
+        wait_for(&mut updates, "restarting", |u| *u == Update::Restarting);
+        let restarted = wait_for(&mut updates, "the new link", |u| {
+            matches!(u, Update::Started { .. })
+        });
+        assert_ne!(
+            restarted,
+            Update::Started { link },
+            "the link names the relays"
+        );
+        wait_for(&mut updates, "paused again", |u| {
+            *u == Update::Accepting(false)
         });
 
         requests.send(Request::ShowWords).unwrap();

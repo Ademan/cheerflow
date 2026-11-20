@@ -6,6 +6,7 @@
 use cheerflow_proto::amount::{Amount, Limit, LimitKind};
 use cheerflow_proto::currency::Currency;
 use cheerflow_service::endpoints::EndpointSettings;
+use nostr::types::RelayUrl;
 
 /// The longest name the streamer can set, in characters.
 pub const MAX_NAME: usize = 100;
@@ -117,6 +118,31 @@ fn greater(a: &Amount, b: &Amount) -> bool {
     }
 }
 
+/// The most relays an endpoint lists here: each is connected to and
+/// published to, and the link names them.
+pub const MAX_RELAYS: usize = 10;
+
+/// Relays, one URL per line (blank lines skipped, repeats dropped), or
+/// what's wrong with them, for the streamer. These are the streamer's
+/// choice, so Cheerflow may connect to them (`cheerflow-wallet.md` §3.2).
+pub fn parse_relays(text: &str) -> Result<Vec<RelayUrl>, String> {
+    let mut relays: Vec<RelayUrl> = Vec::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let relay = RelayUrl::parse(line)
+            .map_err(|_| format!("\"{line}\" isn't a relay address (wss://…)."))?;
+        if !relays.contains(&relay) {
+            relays.push(relay);
+        }
+    }
+    if relays.is_empty() {
+        return Err("Cheerflow needs at least one relay.".to_owned());
+    }
+    if relays.len() > MAX_RELAYS {
+        return Err(format!("At most {MAX_RELAYS} relays."));
+    }
+    Ok(relays)
+}
+
 /// The currency choices: [`BTC`], then every ISO 4217 currency by code.
 pub fn currency_choices() -> Vec<String> {
     std::iter::once(BTC.to_owned())
@@ -193,6 +219,19 @@ mod tests {
                 .apply(&current)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn reads_relays() {
+        let relays =
+            parse_relays(" wss://relay.one \n\nwss://relay.one\nws://localhost:7777\n").unwrap();
+        assert_eq!(relays.len(), 2, "{relays:?}");
+        assert!(parse_relays(" \n").is_err(), "none");
+        assert!(parse_relays("https://example.com").is_err(), "not a relay");
+        let many: String = (0..=MAX_RELAYS)
+            .map(|n| format!("wss://r{n}.example\n"))
+            .collect();
+        assert!(parse_relays(&many).is_err(), "too many");
     }
 
     #[test]

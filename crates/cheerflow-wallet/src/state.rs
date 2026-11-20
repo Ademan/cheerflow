@@ -140,6 +140,10 @@ pub struct State {
     pub settings: Option<Form>,
     /// The last attempt to save the settings.
     pub saving: Option<Saving>,
+    /// The relays in use.
+    pub relays: Vec<String>,
+    /// The last attempt to change the relays.
+    pub relays_saving: Option<Saving>,
 }
 
 /// A change to what the window shows.
@@ -159,6 +163,10 @@ pub enum Update {
     Overlays(Vec<Overlay>),
     Settings(Form),
     Saving(Saving),
+    Relays(Vec<String>),
+    RelaysSaving(Saving),
+    /// The service stopped to start again on other relays.
+    Restarting,
     Stopped(Option<String>),
 }
 
@@ -168,6 +176,11 @@ impl State {
             Update::Started { link } => {
                 self.phase = Phase::Running;
                 self.link = Some(link);
+                if self.relays_saving == Some(Saving::InProgress) {
+                    self.relays_saving = Some(Saving::Saved {
+                        unreached: Vec::new(),
+                    });
+                }
             }
             Update::Accepting(accepting) => self.accepting = Some(accepting),
             Update::Balance(balance) => self.balance = Some(balance),
@@ -190,6 +203,12 @@ impl State {
             Update::Overlays(overlays) => self.overlays = overlays,
             Update::Settings(form) => self.settings = Some(form),
             Update::Saving(saving) => self.saving = Some(saving),
+            Update::Relays(relays) => self.relays = relays,
+            Update::RelaysSaving(saving) => self.relays_saving = Some(saving),
+            Update::Restarting => {
+                self.phase = Phase::Starting;
+                self.accepting = None;
+            }
             Update::Stopped(error) => {
                 self.phase = Phase::Stopped(error);
                 self.accepting = None;
@@ -394,6 +413,28 @@ mod tests {
             derived: false,
         }));
         assert!(state.accept_warnings().is_empty());
+    }
+
+    #[test]
+    fn follows_a_restart() {
+        let mut state = State::default();
+        state.apply(Update::Started {
+            link: "old".to_owned(),
+        });
+        state.apply(Update::RelaysSaving(Saving::InProgress));
+        state.apply(Update::Restarting);
+        assert_eq!(state.phase, Phase::Starting);
+        state.apply(Update::Started {
+            link: "new".to_owned(),
+        });
+        assert_eq!(state.phase, Phase::Running);
+        assert_eq!(state.link.as_deref(), Some("new"));
+        assert_eq!(
+            state.relays_saving,
+            Some(Saving::Saved {
+                unreached: Vec::new()
+            })
+        );
     }
 
     #[test]
