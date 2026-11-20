@@ -16,4 +16,5 @@ pub mod run;
 pub mod sink;
 pub mod startup;
 pub mod streamlabs;
+pub mod user_value;
 pub mod wallet;

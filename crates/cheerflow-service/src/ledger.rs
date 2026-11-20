@@ -27,7 +27,7 @@ use crate::delivery::streamlabs::{self, Decision};
 use crate::delivery::{self, Undelivered};
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -366,6 +366,22 @@ CREATE TABLE endpoint_relays (
 );
 ";
 
+/// Schema version 8: the app's own setup state (`cheerflow-wallet.md`
+/// §3.1.1), read and written as [`crate::user_value`]s. One row.
+const APP_SETUP: &str = "
+CREATE TABLE app_setup (
+    id                INTEGER PRIMARY KEY CHECK (id = 1),
+    -- When the streamer said they saved their recovery words; NULL until
+    -- then.
+    words_saved_at    INTEGER,
+    -- When first-run overlay setup ran (the alert box was created, or
+    -- instances already existed); NULL until then. Removing the alert box
+    -- doesn't clear it, so it isn't created again.
+    alert_created_at  INTEGER
+);
+INSERT INTO app_setup (id) VALUES (1);
+";
+
 /// How long a connection waits for another (the overlay's) to finish
 /// writing before giving up.
 pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -581,6 +597,7 @@ impl Ledger {
                 tx.execute_batch(REVIEW)?;
                 tx.execute_batch(REQUEST_RELAYS)?;
                 tx.execute_batch(ENDPOINTS)?;
+                tx.execute_batch(APP_SETUP)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -608,7 +625,10 @@ impl Ledger {
                     if version < 6 {
                         tx.execute_batch(REQUEST_RELAYS)?;
                     }
-                    tx.execute_batch(ENDPOINTS)?;
+                    if version < 7 {
+                        tx.execute_batch(ENDPOINTS)?;
+                    }
+                    tx.execute_batch(APP_SETUP)?;
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
                 }
@@ -3075,7 +3095,7 @@ pub(crate) mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} DROP INDEX deliveries_request; DROP INDEX deliveries_open;
+                "{DROP_APP_SETUP} {DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} DROP INDEX deliveries_request; DROP INDEX deliveries_open;
                      DROP TABLE deliveries; {DROP_OVERLAY} PRAGMA user_version = 1;"
             ))
             .unwrap();
@@ -3089,6 +3109,22 @@ pub(crate) mod tests {
         assert_eq!(count(&ledger, "deliveries"), 0);
     }
 
+    /// Undoes schema version 8.
+    const DROP_APP_SETUP: &str = "DROP TABLE app_setup;";
+
+    #[test]
+    fn migrates_a_version_7_ledger() {
+        let temp = TempLedger::new("migrate-7");
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger
+            .conn
+            .execute_batch(&format!("{DROP_APP_SETUP} PRAGMA user_version = 7;"))
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        assert_eq!(count(&ledger, "app_setup"), 1);
+    }
+
     /// Undoes schema version 7.
     const DROP_ENDPOINTS: &str =
         "DROP TABLE endpoint_relays; DROP TABLE endpoint_limits; DROP TABLE endpoints;";
@@ -3099,7 +3135,9 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         ledger
             .conn
-            .execute_batch(&format!("{DROP_ENDPOINTS} PRAGMA user_version = 6;"))
+            .execute_batch(&format!(
+                "{DROP_APP_SETUP} {DROP_ENDPOINTS} PRAGMA user_version = 6;"
+            ))
             .unwrap();
         drop(ledger);
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
@@ -3121,7 +3159,7 @@ pub(crate) mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} PRAGMA user_version = 5;"
+                "{DROP_APP_SETUP} {DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} PRAGMA user_version = 5;"
             ))
             .unwrap();
         drop(ledger);
@@ -3149,7 +3187,7 @@ pub(crate) mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} PRAGMA user_version = 4;"
+                "{DROP_APP_SETUP} {DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} PRAGMA user_version = 4;"
             ))
             .unwrap();
         drop(ledger);
@@ -3172,7 +3210,7 @@ pub(crate) mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} {DROP_OVERLAY} PRAGMA user_version = 3;"
+                "{DROP_APP_SETUP} {DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} {DROP_OVERLAY} PRAGMA user_version = 3;"
             ))
             .unwrap();
         drop(ledger);
@@ -3188,7 +3226,7 @@ pub(crate) mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} ALTER TABLE deliveries DROP COLUMN stuck_since; {DROP_OVERLAY}
+                "{DROP_APP_SETUP} {DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} ALTER TABLE deliveries DROP COLUMN stuck_since; {DROP_OVERLAY}
                      PRAGMA user_version = 2;"
             ))
             .unwrap();

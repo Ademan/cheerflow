@@ -17,7 +17,7 @@ use cheerflow_proto::endpoint::Endpoint;
 
 use crate::endpoints::{self, PublishTo};
 use crate::host;
-use crate::ledger::Credit;
+use crate::ledger::{Credit, Ledger};
 use crate::outbox::{self, Flushed};
 use crate::overlay::Feeder;
 use crate::overlay::feed::Prepared;
@@ -29,6 +29,7 @@ use crate::relay::{HEARTBEAT_INTERVAL, Published, Relays};
 use crate::review::{self, Then};
 use crate::sink::{self, Delivered, Delivery, Sink};
 use crate::startup::Service;
+use crate::user_value::UserValue;
 
 /// How often the ledger is reconciled with Bark, the pool topped up and
 /// unsent replies retried, besides when Bark reports a movement.
@@ -55,6 +56,9 @@ pub enum Command {
     /// Save the streamer's name in the default endpoint's settings and use
     /// it in invoice memos from now on, answering whether it was saved.
     SetName(String, oneshot::Sender<anyhow::Result<()>>),
+    /// Read or write a [`UserValue`]; made by [`user_value`] and
+    /// [`set_user_value`].
+    UserValue(UserValueRequest),
     /// Answer with the wallet's balance.
     Balance(oneshot::Sender<anyhow::Result<bark::Balance>>),
     /// Act on the review queue (`cheerflow-wallet.md` §3.17), answering on
@@ -63,6 +67,52 @@ pub enum Command {
         review::Action,
         oneshot::Sender<anyhow::Result<review::Answer>>,
     ),
+}
+
+/// A typed read or write of a [`UserValue`], run on the loop's ledger. Only
+/// [`user_value`] and [`set_user_value`] make one, so the loop gives no
+/// other access to the ledger.
+pub struct UserValueRequest(Box<dyn FnOnce(&mut Ledger) + Send + Sync>);
+
+impl std::fmt::Debug for UserValueRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UserValueRequest")
+    }
+}
+
+/// The value `which` names, from the running loop.
+pub async fn user_value<V: UserValue>(
+    commands: &mpsc::Sender<Command>,
+    which: V,
+) -> anyhow::Result<V::Value> {
+    let (reply, answer) = oneshot::channel();
+    let request = UserValueRequest(Box::new(move |ledger: &mut Ledger| {
+        let _ = reply.send(ledger.user_value(which));
+    }));
+    ask(commands, Command::UserValue(request), answer).await
+}
+
+/// Sets the value `which` names, through the running loop.
+pub async fn set_user_value<V: UserValue>(
+    commands: &mpsc::Sender<Command>,
+    which: V,
+    value: V::Value,
+) -> anyhow::Result<()> {
+    let (reply, answer) = oneshot::channel();
+    let request = UserValueRequest(Box::new(move |ledger: &mut Ledger| {
+        let _ = reply.send(ledger.set_user_value(which, value));
+    }));
+    ask(commands, Command::UserValue(request), answer).await
+}
+
+async fn ask<T>(
+    commands: &mpsc::Sender<Command>,
+    command: Command,
+    answer: oneshot::Receiver<anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let stopped = || anyhow::anyhow!("the service has stopped");
+    commands.send(command).await.map_err(|_| stopped())?;
+    answer.await.map_err(|_| stopped())?
 }
 
 /// What the loop did, for the log.
@@ -180,6 +230,9 @@ pub async fn run(
                         }),
                     }
                     let _ = reply.send(published);
+                }
+                Some(Command::UserValue(UserValueRequest(run))) => {
+                    run(&mut runner.service.ledger);
                 }
                 Some(Command::SetName(name, reply)) => {
                     let saved = runner.save_name(&name);
