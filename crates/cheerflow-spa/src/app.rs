@@ -340,6 +340,11 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
                     }
                 }
                 option { value: "BTC", selected: denomination() == Denomination::Btc, "sats" }
+                // Chosen before a newer endpoint changed its currency: kept,
+                // and shown, rather than silently swapped.
+                if denomination() != Denomination::Btc && Some(denomination()) != currency {
+                    option { value: "{denomination().code()}", selected: true, "{denomination().code()}" }
+                }
             }
         }
         if let Some(problem) = problem() {
