@@ -17,6 +17,7 @@ mod review;
 mod service;
 mod settings;
 mod state;
+mod status;
 
 use std::cell::Cell;
 use std::panic::AssertUnwindSafe;
@@ -42,6 +43,7 @@ use tokio::sync::mpsc;
 use crate::quit::Risk;
 use crate::service::{Options, Request, STOP_TIMEOUT};
 use crate::settings::{BTC, Form, MAX_NAME, currency_choices};
+use crate::status::{Fix, Severity};
 use crate::state::{Phase, Saving, State, Update, group};
 
 static STARTED: OnceLock<Instant> = OnceLock::new();
@@ -72,8 +74,14 @@ button:disabled { opacity: .5; cursor: default; }
 button.primary { background: var(--cf-primary); color: var(--cf-on-primary); border-color: transparent; }
 button.primary:hover { filter: brightness(1.08); }
 .link { word-break: break-all; font-size: .9rem; }
-.notices { list-style: none; margin: 1rem 0; padding: 0; }
-.notices li { background: var(--cf-surface); border: 1px solid var(--cf-border); border-left: .25rem solid var(--cf-warning); border-radius: .5rem; padding: .5rem .75rem; margin-bottom: .5rem; }
+.status { list-style: none; margin: 1rem 0; padding: 0; }
+.status li { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; justify-content: space-between; background: var(--cf-surface); border: 1px solid var(--cf-border); border-left: .25rem solid var(--cf-primary); border-radius: .5rem; padding: .5rem .75rem; margin-bottom: .5rem; }
+.status li.warning { border-left-color: var(--cf-warning); }
+.status li span { flex: 1 1 16rem; }
+.activity { list-style: none; margin: 0; padding: 0; }
+.activity li { display: flex; flex-wrap: wrap; gap: .5rem; align-items: baseline; border-top: 1px solid var(--cf-border); padding: .5rem 0; }
+.activity li:first-child { border-top: 0; }
+.activity li span:first-child { flex: 1 1 16rem; }
 .cheers { list-style: none; margin: 0; padding: 0; }
 .cheers li { border-top: 1px solid var(--cf-border); padding: .5rem 0; }
 .cheers .amount { float: right; color: var(--cf-primary); font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -261,6 +269,7 @@ enum View {
     Main,
     Settings,
     Review,
+    Activity,
 }
 
 #[component]
@@ -268,8 +277,6 @@ fn App() -> Element {
     let channels = use_context::<Channels>();
     let mut state = use_signal(State::default);
     let mut copied = use_signal(|| None::<bool>);
-    // What the name field holds.
-    let mut name_input = use_signal(String::new);
     // The warnings before Accept are shown once per run (§3.1.1).
     let mut confirming = use_signal(|| false);
     let mut warned = use_signal(|| false);
@@ -397,6 +404,9 @@ fn App() -> Element {
     };
 
     let warnings = current.accept_warnings();
+    let entries = status::entries(&current);
+    let unread = current.unread();
+    let now = nostr::types::Timestamp::now();
     let accept = {
         let (requests, has_warnings) = (requests.clone(), !warnings.is_empty());
         move |_| {
@@ -415,17 +425,6 @@ fn App() -> Element {
             let _ = requests.send(Request::Accept);
         }
     };
-    let save_name = {
-        let requests = requests.clone();
-        move |event: FormEvent| {
-            event.prevent_default();
-            let name = name_input();
-            if !name.trim().is_empty() {
-                let _ = requests.send(Request::SetName(name));
-                name_input.set(String::new());
-            }
-        }
-    };
     rsx! {
         style { {cheerflow_theme::CSS} }
         style { {STYLE} }
@@ -435,14 +434,23 @@ fn App() -> Element {
                 span { class: pill_class, "{pill}" }
                 div { class: "header-action controls",
                     if view() != View::Main {
-                        button { onclick: move |_| view.set(View::Main), "Back" }
+                        button {
+                            onclick: move |_| {
+                                if view() == View::Activity {
+                                    state.write().mark_read();
+                                }
+                                view.set(View::Main);
+                            },
+                            "Back"
+                        }
                     } else {
-                        if !current.review.is_empty() {
-                            button {
-                                class: "attention",
-                                onclick: move |_| view.set(View::Review),
-                                "Review ({current.review.len()})"
-                            }
+                        button {
+                            class: if unread > 0 { "attention" } else { "" },
+                            onclick: move |_| {
+                                state.write().mark_read();
+                                view.set(View::Activity);
+                            },
+                            if unread > 0 { "Activity ({unread})" } else { "Activity" }
                         }
                         button { onclick: move |_| view.set(View::Settings), "Settings" }
                     }
@@ -489,6 +497,30 @@ fn App() -> Element {
                     }
                 }
             }
+            if view() == View::Activity {
+                section { class: "card",
+                    h2 { "Activity" }
+                    if current.activity.is_empty() {
+                        p { class: "muted", "Nothing has happened yet." }
+                    } else {
+                        ul { class: "activity",
+                            for event in current.activity.iter() {
+                                li { key: "{event.id}",
+                                    span { "{event.text()}" }
+                                    span { class: "muted", " · {review::ago(event.last_at, now)}" }
+                                    button {
+                                        onclick: { let id = event.id; move |_| state.write().dismiss(id) },
+                                        "Dismiss"
+                                    }
+                                }
+                            }
+                        }
+                        div { class: "controls",
+                            button { onclick: move |_| state.write().activity.clear(), "Clear all" }
+                        }
+                    }
+                }
+            }
             if view() == View::Review {
                 ReviewView {
                     items: current.review.clone(),
@@ -498,6 +530,10 @@ fn App() -> Element {
                 }
             }
             if view() == View::Settings {
+                RecoveryView {
+                    backed_up: current.backed_up,
+                    words: current.words.clone(),
+                }
                 SettingsView {
                     settings: current.settings.clone(),
                     saving: current.saving.clone(),
@@ -555,30 +591,22 @@ fn App() -> Element {
                     }
                 }
             }
-            if !current.notices.is_empty() {
-                ul { class: "notices", role: "status",
-                    for notice in current.notices.iter() {
-                        li { "{notice}" }
-                    }
-                }
-            }
-            if current.backed_up == Some(false) {
-                section { class: "card attention",
-                    h2 { "Save your recovery words" }
-                    p { "These words are the only way to get your money back if this computer breaks or is lost. Write them down on paper and keep them somewhere safe. Anyone who sees them can take your money." }
-                    if let Some(words) = &current.words {
-                        ol { class: "words",
-                            for word in words.iter() {
-                                li { "{word}" }
+            if running && !entries.is_empty() {
+                ul { class: "status", role: "status",
+                    for entry in entries.iter() {
+                        li {
+                            key: "{entry.key}",
+                            class: if entry.severity == Severity::Warning { "warning" } else { "info" },
+                            span { "{entry.text}" }
+                            if let Some((fix, label)) = entry.fix {
+                                button {
+                                    onclick: move |_| view.set(match fix {
+                                        Fix::Review => View::Review,
+                                        Fix::Settings => View::Settings,
+                                    }),
+                                    "{label}"
+                                }
                             }
-                        }
-                        div { class: "controls",
-                            button { class: "primary", onclick: { let requests = requests.clone(); move |_| { let _ = requests.send(Request::BackedUp); } }, "I've written them down" }
-                            button { onclick: move |_| state.write().apply(Update::Words(None)), "Hide" }
-                        }
-                    } else {
-                        div { class: "controls",
-                            button { onclick: { let requests = requests.clone(); move |_| { let _ = requests.send(Request::ShowWords); } }, "Show the words" }
                         }
                     }
                 }
@@ -599,26 +627,6 @@ fn App() -> Element {
                     }
                 }
             }
-            if let Some(name) = &current.name {
-                section { class: if name.derived { "card attention" } else { "card" },
-                    div { class: "label", "Your name" }
-                    p { "Your cheer page says \"Cheer for " strong { "{name.name}" } "\"." }
-                    if name.derived {
-                        p { class: "muted", "That name was made up for you. Set the name your viewers know you by." }
-                    }
-                    form { class: "controls", onsubmit: save_name,
-                        input {
-                            r#type: "text",
-                            aria_label: "Your name",
-                            placeholder: "{name.name}",
-                            maxlength: "{MAX_NAME}",
-                            value: "{name_input}",
-                            oninput: move |event| name_input.set(event.value()),
-                        }
-                        button { r#type: "submit", disabled: !running || name_input().trim().is_empty(), "Save" }
-                    }
-                }
-            }
             if let Some(balance) = current.balance {
                 section { class: "card",
                     div { class: "label", "Balance" }
@@ -626,21 +634,9 @@ fn App() -> Element {
                     if balance.incoming > 0 {
                         div { class: "muted", "{group(balance.incoming)} sats arriving" }
                     }
-                    match (current.out_of_round, current.thresholds) {
-                        (Some((_, refreshing)), _) if refreshing > 0 => rsx! {
-                            div { class: "muted", "Refreshing {group(refreshing)} sats in the next Ark round" }
-                        },
-                        (Some((waiting, _)), Some(thresholds)) if waiting > thresholds.on_pause => rsx! {
-                            div { class: "warning-text",
-                                "{group(waiting)} sats wait for a refresh: Cheerflow refreshes them when you pause"
-                                if waiting <= thresholds.while_accepting { ", or above {group(thresholds.while_accepting)} sats" }
-                                "."
-                            }
-                        },
-                        (Some((waiting, _)), _) if waiting > 0 => rsx! {
-                            div { class: "muted", "{group(waiting)} sats wait for a refresh" }
-                        },
-                        _ => rsx! {},
+                    // Above the lower threshold, the status strip says more.
+                    if let Some((waiting, 0)) = current.out_of_round && waiting > 0 {
+                        div { class: "muted", "{group(waiting)} sats of it wait for a refresh" }
                     }
                 }
             }
@@ -1150,6 +1146,45 @@ fn RefreshView(
             div { class: "controls",
                 button { class: "primary", r#type: "submit", disabled: !running || in_progress || !changed, "Save" }
                 output { role: "status", {saving_status(&saving, "Saved.")} }
+            }
+        }
+    }
+}
+
+/// The recovery words (§3.1.1): shown on request, until the streamer says
+/// they saved them.
+#[component]
+fn RecoveryView(backed_up: Option<bool>, words: Option<Vec<String>>) -> Element {
+    let channels = use_context::<Channels>();
+    let send = {
+        let requests = channels.requests.clone();
+        move |request: Request| {
+            let _ = requests.send(request);
+        }
+    };
+    rsx! {
+        section { class: if backed_up == Some(false) { "card attention" } else { "card" },
+            h2 { "Recovery words" }
+            p { "These words are the only way to get your money back if this computer breaks or is lost. Write them down on paper and keep them somewhere safe. Anyone who sees them can take your money." }
+            if backed_up == Some(true) {
+                p { class: "muted", "You said you've written them down." }
+            }
+            if let Some(words) = &words {
+                ol { class: "words",
+                    for word in words.iter() {
+                        li { "{word}" }
+                    }
+                }
+                div { class: "controls",
+                    if backed_up == Some(false) {
+                        button { class: "primary", onclick: { let send = send.clone(); move |_| send(Request::BackedUp) }, "I've written them down" }
+                    }
+                    button { onclick: { let send = send.clone(); move |_| send(Request::HideWords) }, "Hide" }
+                }
+            } else {
+                div { class: "controls",
+                    button { onclick: move |_| send(Request::ShowWords), "Show the words" }
+                }
             }
         }
     }

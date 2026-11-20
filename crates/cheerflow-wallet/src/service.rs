@@ -56,8 +56,6 @@ const ALERT_WIDGET: &str = "cheerflow.alert";
 pub enum Request {
     Accept,
     Pause,
-    /// Set the streamer's name, leaving the other settings as they are.
-    SetName(String),
     /// Apply the settings form.
     ApplySettings(Form),
     /// Change the relays, one URL per line: restarts the service, so only
@@ -80,6 +78,8 @@ pub enum Request {
     QuitWhenDone,
     /// Send the recovery words, to show.
     ShowWords,
+    /// Stop showing the recovery words.
+    HideWords,
     /// The streamer says they saved the recovery words.
     BackedUp,
     /// Publish `paused`, stop, and answer once stopped. A std channel, so
@@ -491,15 +491,12 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                 send_review(&commands, updates).await;
             }
             request = requests.recv() => match request {
-                Some(Request::Accept) => commands.send(Command::Accept).await?,
-                Some(Request::Pause) => commands.send(Command::Pause).await?,
-                Some(Request::SetName(name)) => {
-                    let form = Form {
-                        name,
-                        ..Form::from_settings(&current.settings)
-                    };
-                    apply_form(form, &mut current, &commands, updates).await;
+                Some(Request::Accept) => {
+                    commands.send(Command::Accept).await?;
+                    // Whether OBS shows the alert box matters from now on.
+                    send_overlays(&datadir, overlay, updates).await;
                 }
+                Some(Request::Pause) => commands.send(Command::Pause).await?,
                 Some(Request::ApplySettings(form)) => {
                     apply_form(form, &mut current, &commands, updates).await;
                 }
@@ -596,6 +593,9 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                         )));
                     }
                 },
+                Some(Request::HideWords) => {
+                    let _ = updates.send(Update::Words(None));
+                }
                 Some(Request::BackedUp) => {
                     let saved =
                         run::set_user_value(&commands, WordsSavedAt, Some(Timestamp::now())).await;
@@ -710,6 +710,7 @@ async fn send_overlays(datadir: &Path, overlay: &Overlay, updates: &mpsc::Unboun
                     drag_url: overlay.drag_url(&instance, size),
                     url: summary.url,
                     widget: manifest.map_or(instance.widget.clone(), |m| m.name),
+                    alerts: summary.alerts,
                     pages: summary.pages,
                     id: instance.id,
                     name: instance.name,
@@ -1004,6 +1005,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(overlays.len(), 1, "the alert box: {overlays:?}");
+        assert!(overlays[0].alerts, "the OBS warning counts on it");
         assert!(
             overlays[0]
                 .drag_url
@@ -1042,7 +1044,13 @@ mod tests {
             matches!(u, Update::Balance(_))
         });
 
-        requests.send(Request::SetName(" Ada ".to_owned())).unwrap();
+        let named = Form {
+            name: " Ada ".to_owned(),
+            currency: "USD".to_owned(),
+            min: String::new(),
+            max: String::new(),
+        };
+        requests.send(Request::ApplySettings(named)).unwrap();
         wait_for(&mut updates, "the name set", |u| {
             *u == Update::Name(Name {
                 name: "Ada".to_owned(),

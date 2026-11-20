@@ -2,15 +2,17 @@
 //! from the Dioxus code so it's tested natively.
 
 use cheerflow_service::overlay::server::Event as OverlayEvent;
+use cheerflow_service::pipeline::{Dropped, Outcome};
 use cheerflow_service::refresh::Thresholds;
 use cheerflow_service::review::{Candidate, Item};
 use cheerflow_service::run::Report;
+use nostr::types::Timestamp;
 use serde_json::Value;
 
 use crate::settings::Form;
 
-/// How many notices the window keeps.
-pub const NOTICES: usize = 5;
+/// How many events Activity keeps.
+pub const ACTIVITY: usize = 50;
 /// How many recent cheers it shows.
 pub const RECENT: u32 = 10;
 
@@ -74,6 +76,46 @@ pub struct Balance {
     pub incoming: u64,
 }
 
+/// Something that happened, for Activity. Repeats are grouped into one,
+/// moved to the top, with a count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    pub id: u64,
+    pub kind: EventKind,
+    /// How many times it happened.
+    pub count: u32,
+    pub first_at: Timestamp,
+    pub last_at: Timestamp,
+    /// Not yet seen in Activity.
+    pub unread: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    /// Something to say, as is.
+    Notice(String),
+    /// A cheer request arrived while paused and was dropped: its payer gets
+    /// no reply, so only the streamer can notice (`cheerflow-wallet.md` §4).
+    DroppedWhilePaused,
+}
+
+impl Event {
+    pub fn text(&self) -> String {
+        match &self.kind {
+            EventKind::Notice(text) if self.count == 1 => text.clone(),
+            EventKind::Notice(text) => format!("{text} ({} times)", self.count),
+            EventKind::DroppedWhilePaused if self.count == 1 => {
+                "A viewer tried to cheer while cheers were paused, and got no answer. Press Accept cheers to take them."
+                    .to_owned()
+            }
+            EventKind::DroppedWhilePaused => format!(
+                "{} cheer requests arrived while cheers were paused, and got no answer. Press Accept cheers to take them.",
+                self.count
+            ),
+        }
+    }
+}
+
 /// The name the cheer page shows ("Cheer for <name>").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name {
@@ -95,6 +137,8 @@ pub struct Overlay {
     pub drag_url: String,
     /// The widget type's name, e.g. "Alert box".
     pub widget: String,
+    /// The widget shows alerts.
+    pub alerts: bool,
     /// OBS pages showing it now.
     pub pages: usize,
 }
@@ -140,8 +184,10 @@ pub struct State {
     pub balance: Option<Balance>,
     /// Newest first.
     pub cheers: Vec<Cheer>,
-    /// Things the streamer should know, newest first.
-    pub notices: Vec<String>,
+    /// What happened that the streamer should know, newest first.
+    pub activity: Vec<Event>,
+    /// The id the next new event gets.
+    pub next_event: u64,
     pub name: Option<Name>,
     /// Whether the streamer said they saved their recovery words; `None`
     /// until known.
@@ -188,7 +234,10 @@ pub enum Update {
     Accepting(bool),
     Balance(Balance),
     Cheers(Vec<Cheer>),
+    /// Something happened: an event for Activity.
     Notice(String),
+    /// A cheer request was dropped because cheers were paused.
+    DroppedWhilePaused,
     Name(Name),
     BackedUp(bool),
     /// Show the recovery words, or hide them (`None`).
@@ -222,6 +271,11 @@ pub enum Update {
 
 impl State {
     pub fn apply(&mut self, update: Update) {
+        self.apply_at(update, Timestamp::now());
+    }
+
+    /// [`State::apply`], with events dated `now`.
+    pub fn apply_at(&mut self, update: Update, now: Timestamp) {
         match update {
             Update::Started { link } => {
                 self.phase = Phase::Running;
@@ -235,13 +289,8 @@ impl State {
             Update::Accepting(accepting) => self.accepting = Some(accepting),
             Update::Balance(balance) => self.balance = Some(balance),
             Update::Cheers(cheers) => self.cheers = cheers,
-            Update::Notice(notice) => {
-                // A failure repeating at every retry shows once.
-                if self.notices.first() != Some(&notice) {
-                    self.notices.insert(0, notice);
-                    self.notices.truncate(NOTICES);
-                }
-            }
+            Update::Notice(notice) => self.happened(EventKind::Notice(notice), now),
+            Update::DroppedWhilePaused => self.happened(EventKind::DroppedWhilePaused, now),
             Update::Name(name) => self.name = Some(name),
             Update::BackedUp(backed_up) => {
                 self.backed_up = Some(backed_up);
@@ -297,10 +346,55 @@ impl State {
         }) = &self.name
         {
             warnings.push(format!(
-                "Your cheer page says \"Cheer for {name}\", a name made up for you. Set your own below."
+                "Your cheer page says \"Cheer for {name}\", a name made up for you. Set your own in Settings."
             ));
         }
         warnings
+    }
+}
+
+impl State {
+    /// Adds an event, or counts a repeat of one: a failure repeating at
+    /// every retry, or request after request dropped, shows once.
+    fn happened(&mut self, kind: EventKind, now: Timestamp) {
+        let event = match self.activity.iter().position(|event| event.kind == kind) {
+            Some(index) => {
+                let mut event = self.activity.remove(index);
+                event.count += 1;
+                event.last_at = now;
+                event.unread = true;
+                event
+            }
+            None => {
+                self.next_event += 1;
+                Event {
+                    id: self.next_event,
+                    kind,
+                    count: 1,
+                    first_at: now,
+                    last_at: now,
+                    unread: true,
+                }
+            }
+        };
+        self.activity.insert(0, event);
+        self.activity.truncate(ACTIVITY);
+    }
+
+    /// Events not yet seen in Activity.
+    pub fn unread(&self) -> usize {
+        self.activity.iter().filter(|event| event.unread).count()
+    }
+
+    /// Activity was looked at.
+    pub fn mark_read(&mut self) {
+        for event in &mut self.activity {
+            event.unread = false;
+        }
+    }
+
+    pub fn dismiss(&mut self, id: u64) {
+        self.activity.retain(|event| event.id != id);
     }
 }
 
@@ -322,6 +416,7 @@ pub fn from_report(report: &Report) -> Vec<Update> {
             }
             updates
         }
+        Report::Handled(Outcome::Dropped(Dropped::Paused)) => vec![Update::DroppedWhilePaused],
         Report::Delivered(delivered) if delivered.reconnect => vec![Update::Notice(
             "Streamlabs refused its token: reconnect it.".to_owned(),
         )],
@@ -445,33 +540,61 @@ mod tests {
         }
         assert_eq!(state.accepting, Some(true));
         assert_eq!(
-            state.notices.len(),
+            state.activity.len(),
             1,
             "no relay took it: {:?}",
-            state.notices
+            state.activity
         );
         state.apply(Update::Stopped(Some("the relay client stopped".to_owned())));
         assert_eq!(state.accepting, None);
     }
 
     #[test]
-    fn keeps_a_few_notices_without_repeats() {
+    fn groups_repeats_in_activity() {
         let mut state = State::default();
+        let at = Timestamp::from_secs;
         let failed = Report::Failed {
             task: "status",
             error: "timeout".to_owned(),
         };
-        for _ in 0..3 {
+        for n in 0..3 {
             for update in from_report(&failed) {
-                state.apply(update);
+                state.apply_at(update, at(100 + n));
             }
         }
-        assert_eq!(state.notices.len(), 1);
-        for n in 0..10 {
+        assert_eq!(state.activity.len(), 1);
+        assert_eq!(state.activity[0].count, 3);
+        assert!(state.activity[0].text().ends_with("(3 times)"));
+
+        // Dropped requests group too, and the newest repeat comes first.
+        let dropped = Report::Handled(Outcome::Dropped(Dropped::Paused));
+        for n in 0..30 {
+            for update in from_report(&dropped) {
+                state.apply_at(update, at(200 + n));
+            }
+        }
+        state.apply_at(Update::Notice("other".to_owned()), at(300));
+        for update in from_report(&dropped) {
+            state.apply_at(update, at(301));
+        }
+        let newest = &state.activity[0];
+        assert_eq!(
+            (newest.kind.clone(), newest.count),
+            (EventKind::DroppedWhilePaused, 31)
+        );
+        assert_eq!((newest.first_at, newest.last_at), (at(200), at(301)));
+        assert!(newest.text().starts_with("31 cheer requests"));
+        assert_eq!(state.unread(), 3);
+        state.mark_read();
+        assert_eq!(state.unread(), 0);
+        let id = state.activity[1].id;
+        state.dismiss(id);
+        assert_eq!(state.activity.len(), 2);
+
+        for n in 0..ACTIVITY {
             state.apply(Update::Notice(n.to_string()));
         }
-        assert_eq!(state.notices.len(), NOTICES);
-        assert_eq!(state.notices[0], "9");
+        assert_eq!(state.activity.len(), ACTIVITY);
     }
 
     #[test]
