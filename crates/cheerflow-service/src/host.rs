@@ -65,10 +65,6 @@ pub const DEFAULT_RELAYS: [&str; 3] = [
     "wss://offchain.pub",
 ];
 
-/// The cheer page's address during development (`dx serve`'s), until the
-/// pilot's host is decided.
-pub const DEV_SPA_URL: &str = "http://localhost:8080/";
-
 /// The default endpoint's settings before the streamer changes any
 /// (`cheerflow-wallet.md` §3.1.1): USD, no limits of the streamer's own,
 /// no name yet, and `relays`.

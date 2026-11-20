@@ -1,6 +1,7 @@
-//! The streamer's Bark wallet: where it lives and how to open it. Signet, on
-//! Second's Ark server, unless a [`Setup`] says otherwise (as regtest tests
-//! do).
+//! The streamer's Bark wallet: where it lives and how to open it, and the
+//! network profile everything network-specific derives from ([`profile`]):
+//! one network choice gives the Ark server, the chain source, the data
+//! directory and the cheer page's address.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -12,11 +13,12 @@ use bark::onchain::OnchainWallet;
 use bark::persist::BarkPersister;
 use bark::persist::sqlite::SqliteClient;
 use bark::{Config, OpenWalletArgs, Wallet, WalletSeed};
-use bitcoin::Network;
+/// The network type every network choice uses.
+pub use bitcoin::Network;
 
-pub const NETWORK: Network = Network::Signet;
-pub const SERVER: &str = "https://ark.signet.2nd.dev";
-pub const ESPLORA: &str = "https://esplora.signet.2nd.dev";
+/// The network Cheerflow runs on unless told otherwise: signet, for the
+/// pilot.
+pub const DEFAULT_NETWORK: Network = Network::Signet;
 const USER_AGENT: &str = "cheerflow/0.1.0";
 const MNEMONIC_FILE: &str = "mnemonic";
 const DB_FILE: &str = "db.sqlite";
@@ -32,11 +34,54 @@ const DB_FILE: &str = "db.sqlite";
 /// and 1 MB on a 2023 laptop CPU.
 pub const GAP_LIMIT: u32 = 10_000;
 
+/// What depends on the network, all in one place. Nothing else names a
+/// network's servers or addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Profile {
+    pub network: Network,
+    /// The Ark server; `None` where none is chosen yet. Regtest's comes
+    /// from the stack ([`RegtestStack`]).
+    pub ark_server: Option<&'static str>,
+    /// The chain source (Esplora); regtest uses the stack's bitcoind. To
+    /// become a setting.
+    pub esplora: Option<&'static str>,
+    /// Where the cheer page built for this network is hosted: cheer links
+    /// start with it. A page is built for one network
+    /// (`CHEERFLOW_NETWORK`), so each network has its own.
+    pub spa_url: &'static str,
+}
+
+/// The profile of `network`; only mainnet, signet and regtest have one.
+pub fn profile(network: Network) -> anyhow::Result<Profile> {
+    Ok(match network {
+        Network::Bitcoin => Profile {
+            network,
+            ark_server: None,
+            esplora: Some("https://mempool.space/api"),
+            spa_url: "https://tip.cheerflow.org/",
+        },
+        Network::Signet => Profile {
+            network,
+            ark_server: Some("https://ark.signet.2nd.dev"),
+            esplora: Some("https://esplora.signet.2nd.dev"),
+            spa_url: "https://signet.tip.cheerflow.org/",
+        },
+        Network::Regtest => Profile {
+            network,
+            ark_server: None,
+            esplora: None,
+            // `dx serve`'s, with the page built for regtest.
+            spa_url: "http://localhost:8080/",
+        },
+        other => bail!("Cheerflow doesn't run on {other}"),
+    })
+}
+
 /// The platform's per-user data directory (e.g. `$XDG_DATA_HOME` on Linux),
 /// then `cheerflow/<network>`.
-pub fn default_datadir() -> anyhow::Result<PathBuf> {
+pub fn default_datadir(network: Network) -> anyhow::Result<PathBuf> {
     let data = dirs::data_dir().context("no data directory for this platform; pass --datadir")?;
-    Ok(data.join("cheerflow").join(NETWORK.to_string()))
+    Ok(data.join("cheerflow").join(network.to_string()))
 }
 
 /// The network a wallet is on, and Bark's settings for it (servers, chain
@@ -48,18 +93,26 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// Signet, on Second's Ark server.
-    pub fn signet() -> Setup {
-        Setup {
-            network: NETWORK,
+    /// A public network, from its [`profile`]. Regtest runs on the local
+    /// stack instead ([`RegtestStack::setup`]).
+    pub fn new(network: Network) -> anyhow::Result<Setup> {
+        let profile = profile(network)?;
+        if network == Network::Regtest {
+            bail!("regtest runs on the local stack: pass --regtest");
+        }
+        let server = profile
+            .ark_server
+            .with_context(|| format!("no Ark server is chosen for {network} yet"))?;
+        Ok(Setup {
+            network,
             config: Config {
-                server_address: SERVER.to_owned(),
-                esplora_address: Some(ESPLORA.to_owned()),
+                server_address: server.to_owned(),
+                esplora_address: profile.esplora.map(str::to_owned),
                 user_agent: Some(USER_AGENT.to_owned()),
                 vtxo_key_gap_limit: GAP_LIMIT,
-                ..Config::network_default(NETWORK)
+                ..Config::network_default(network)
             },
-        }
+        })
     }
 }
 
@@ -120,11 +173,6 @@ impl RegtestStack {
     }
 }
 
-/// Creates a signet wallet in `datadir`; see [`create_with`].
-pub async fn create(datadir: &Path) -> anyhow::Result<Wallet> {
-    create_with(datadir, &Setup::signet()).await
-}
-
 /// Creates a wallet in `datadir`, writing a new mnemonic to `datadir/mnemonic`.
 pub async fn create_with(datadir: &Path, setup: &Setup) -> anyhow::Result<Wallet> {
     let mnemonic_path = datadir.join(MNEMONIC_FILE);
@@ -149,11 +197,6 @@ fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
         .open(path)?;
     file.write_all(contents.as_bytes())?;
     Ok(())
-}
-
-/// Opens the signet wallet in `datadir`; see [`open_with`].
-pub async fn open(datadir: &Path, run_daemon: bool) -> anyhow::Result<Wallet> {
-    open_with(datadir, &Setup::signet(), run_daemon).await
 }
 
 /// Opens the wallet in `datadir`. With `run_daemon`, Bark's background tasks
@@ -223,4 +266,27 @@ pub fn describe_movement(movement: &Movement) -> String {
         line.push_str(&format!(", payment hash {hash}"));
     }
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_network_has_its_own_page() {
+        let page = |network| profile(network).unwrap().spa_url;
+        assert_eq!(page(Network::Bitcoin), "https://tip.cheerflow.org/");
+        assert_eq!(page(Network::Signet), "https://signet.tip.cheerflow.org/");
+        assert_eq!(page(Network::Regtest), "http://localhost:8080/");
+        assert!(profile(Network::Testnet).is_err());
+    }
+
+    #[test]
+    fn sets_up_public_networks_only() {
+        let signet = Setup::new(Network::Signet).unwrap();
+        assert_eq!(signet.network, Network::Signet);
+        assert_eq!(signet.config.server_address, "https://ark.signet.2nd.dev");
+        assert!(Setup::new(Network::Regtest).is_err(), "the stack's");
+        assert!(Setup::new(Network::Bitcoin).is_err(), "no Ark server yet");
+    }
 }
