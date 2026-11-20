@@ -1,5 +1,5 @@
 //! The page (`cheerflow-spa.md` §2.3), Phase D steps 1 to 6: resolve the
-//! link, show the status, take the form, send the request and wait, check
+//! link, show the status and keep it current (§3.2.1), take the form, send the request and wait, check
 //! the invoice, show the pay screen and what has been received, and keep
 //! the payment history.
 
@@ -12,6 +12,7 @@ use cheerflow_payer::pay;
 use cheerflow_payer::resolve::{self, LiveState, Resolved};
 use cheerflow_payer::send::{self, Draft, GIVE_UP, Received, STILL_WAITING};
 use cheerflow_payer::verify::{self, Checked};
+use cheerflow_payer::watch::Watch;
 use cheerflow_proto::amount::Denomination;
 use cheerflow_proto::endpoint::Endpoint;
 use cheerflow_proto::method::Method;
@@ -128,8 +129,30 @@ enum Phase {
 
 #[component]
 fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
+    // What the link resolves to now: watched for as long as the page is
+    // open (§3.2.1). The watch also wakes when a status or the endpoint
+    // expires, so what's shown is rechecked then.
+    let mut current = use_signal(|| resolved.clone());
+    let watch_link = link.clone();
+    use_future(move || {
+        let link = watch_link.clone();
+        let start = current.peek().clone();
+        async move {
+            let mut watch = Watch::start(&link, start).await;
+            loop {
+                let now = watch.changed(clock).await.clone();
+                current.set(now);
+            }
+        }
+    });
+    let resolved = current();
+    let now = clock.current();
     let endpoint = resolved.endpoint.clone();
     let event = resolved.event.clone();
+    let expired = endpoint.is_expired(now);
+    // The endpoint the cheer in progress was sent with: its new invoices,
+    // its checks and its pay screen keep to it, whatever arrives since.
+    let mut sent = use_signal(|| None::<(Endpoint, Event)>);
     let history = use_context::<Signal<History>>();
     let currency = endpoint
         .currency
@@ -190,6 +213,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
             live_event: live_event.clone(),
         };
         draft.set(Some(new.clone()));
+        sent.set(Some((endpoint.clone(), event.clone())));
         let running = spawn(async move {
             let signals = Signals {
                 phase,
@@ -220,13 +244,12 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
         acknowledgements.set(Vec::new());
         phase.set(Phase::Form);
     };
-    // The same cheer again, for a fresh invoice (§3.8).
-    let again_endpoint = endpoint.clone();
-    let again_event = event.clone();
+    // The same cheer again, for a fresh invoice (§3.8), to the endpoint it
+    // was first sent with.
     let new_invoice = move |_| {
-        let Some(again) = draft() else { return };
-        let endpoint = again_endpoint.clone();
-        let event = again_event.clone();
+        let (Some(again), Some((endpoint, event))) = (draft(), sent()) else {
+            return;
+        };
         if let Some(older) = previous.take() {
             older.cancel();
         }
@@ -247,17 +270,24 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
         phase(),
         Phase::Mining { .. } | Phase::Sending | Phase::Waiting { .. }
     );
+    let sent_endpoint = sent().map_or_else(|| endpoint.clone(), |(endpoint, _)| endpoint);
     rsx! {
         if !endpoint.description.is_empty() {
             p { "{endpoint.description}" }
         }
-        if !resolved.accepting {
-            p { class: "notice",
-                "It looks like the streamer isn't accepting cheers right now. You can still try."
+        // Always there, so screen readers announce the notices as they
+        // come and go.
+        div { role: "status",
+            if expired {
+                p { class: "error", "This cheer link has expired." }
+            } else if !resolved.accepting(now) {
+                p { class: "notice",
+                    "It looks like the streamer isn't accepting cheers right now. You can still try."
+                }
             }
-        }
-        if resolved.live == Some(LiveState::Ended) {
-            p { class: "notice", "This stream has ended. You can still cheer." }
+            if resolved.live_state() == Some(LiveState::Ended) {
+                p { class: "notice", "This stream has ended. You can still cheer." }
+            }
         }
         if endpoint.methods.is_empty() {
             p { class: "error", "This streamer takes no payment method this page knows." }
@@ -317,7 +347,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
         }
         if busy {
             button { onclick: cancel, "Cancel" }
-        } else {
+        } else if !expired {
             button { onclick: submit, "Cheer" }
         }
 
@@ -326,7 +356,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
             Status {
                 phase: phase(),
                 rate: progress().map_or(0.0, |p| p.hashes_per_sec() / 1000.0),
-                endpoint_limits: limits_text(&endpoint),
+                endpoint_limits: limits_text(&sent_endpoint),
             }
         }
         if let Phase::Invoiced { checked, arrived, request } = phase() {
@@ -336,8 +366,8 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
                 request,
                 acknowledgements: acknowledgements(),
                 requested: draft().map(|draft| draft.amount),
-                ark_advice: pay::ark_advice(&endpoint),
-                endpoint: endpoint.clone(),
+                ark_advice: pay::ark_advice(&sent_endpoint),
+                endpoint: sent_endpoint.clone(),
                 clock,
                 on_new_invoice: new_invoice,
                 on_abandon: abandon,
