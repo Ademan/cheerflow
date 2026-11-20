@@ -648,6 +648,17 @@ fn print_report(report: &Report) {
                 );
             }
         }
+        // Every 30 s: only when something is out of round.
+        Report::OutOfRound {
+            waiting,
+            refreshing,
+        } => {
+            if *refreshing > 0 {
+                println!("[{now}] refreshing {refreshing} sats received out of round");
+            } else if *waiting > 0 {
+                println!("[{now}] {waiting} sats received out of round wait for a refresh");
+            }
+        }
         Report::Review(items) => {
             for item in items {
                 println!("[{now}] to review: {}", crate::review::summary(item));
