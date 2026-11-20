@@ -29,35 +29,42 @@ use crate::history_view::HistoryView;
 use crate::pay_view::{Pay, Received as ReceivedView};
 
 const STYLE: &str = "
-body { font-family: system-ui, sans-serif; max-width: 32rem; margin: 2rem auto; padding: 0 1rem; }
+body { font-family: var(--cf-font); background: var(--cf-bg); color: var(--cf-text); line-height: 1.5; max-width: 32rem; margin: 2rem auto; padding: 0 1rem; }
+h1, h2 { line-height: 1.2; letter-spacing: -.02em; }
+a, summary, button.link { color: var(--cf-primary); }
+:focus-visible { outline: 2px solid var(--cf-primary); outline-offset: 2px; }
 label { display: block; margin-top: 1rem; }
-input, textarea, select { font: inherit; width: 100%; box-sizing: border-box; }
+input, textarea, select { font: inherit; width: 100%; box-sizing: border-box; color: var(--cf-text); background: var(--cf-surface); border: 1px solid var(--cf-border-strong); border-radius: .375rem; padding: .375rem .5rem; }
 .row { display: flex; gap: .5rem; } .row input { flex: 1; } .row select { width: auto; }
-.notice { background: #fff4d6; padding: .5rem .75rem; border-radius: .25rem; }
-.error { color: #a00; }
-.strong { background: #fde2e2; color: #800; padding: .5rem .75rem; border-radius: .25rem; }
-.test { background: #222; color: #fff; padding: .25rem .75rem; text-align: center; }
-.count { display: block; font-size: .8rem; color: #666; text-align: right; }
+.notice, .strong, .thanks { background: var(--cf-surface); border: 1px solid var(--cf-border); border-radius: .5rem; padding: .5rem .75rem; }
+.strong { border-left: .25rem solid var(--cf-warning); }
+.thanks { border-left: .25rem solid var(--cf-secondary); color: var(--cf-secondary); }
+.error { color: var(--cf-danger); }
+.test { background: var(--cf-warning); color: var(--cf-bg); padding: .25rem .75rem; text-align: center; }
+.count { display: block; font-size: .8rem; color: var(--cf-muted); text-align: right; }
 code { word-break: break-all; }
-button { font: inherit; margin-top: 1rem; padding: .5rem 1rem; }
+button { font: inherit; font-weight: 600; margin-top: 1rem; padding: .5rem 1rem; color: var(--cf-text); background: var(--cf-surface); border: 1px solid var(--cf-border-strong); border-radius: .375rem; cursor: pointer; }
+button:hover { background: var(--cf-raised); }
+button.primary { background: var(--cf-primary); color: var(--cf-on-primary); border-color: transparent; }
+button.primary:hover { filter: brightness(1.08); }
 .tabs { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: 1rem; }
-.tabs button { margin: 0; padding: .25rem .75rem; border: 1px solid #999; background: #fff; border-radius: .25rem; }
-.tabs button.chosen { background: #222; color: #fff; }
-.qr { display: block; width: 100%; max-width: 20rem; margin: 1rem auto; background: #fff; }
+.tabs button { margin: 0; padding: .25rem .75rem; }
+.tabs button.chosen { background: var(--cf-primary); color: var(--cf-on-primary); border-color: transparent; }
+/* QR codes stay dark on white, whatever the theme, for scanners. */
+.qr { display: block; width: 100%; max-width: 20rem; margin: 1rem auto; background: #fff; border-radius: .5rem; overflow: hidden; }
 .qr svg { display: block; width: 100%; height: auto; }
 .actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
 .actions button { margin: 0; }
-.small { font-size: .85rem; color: #555; }
-.thanks { background: #e2f5e2; color: #1a5a1a; padding: .5rem .75rem; border-radius: .25rem; }
+.small { font-size: .85rem; color: var(--cf-muted); }
 .payments { margin: .25rem 0; padding-left: 1.25rem; }
 .history { list-style: none; margin: 0; padding: 0; }
-.entry { border-top: 1px solid #ddd; padding: .25rem 0; }
+.entry { border-top: 1px solid var(--cf-border); padding: .25rem 0; }
 .entry .details { padding: 0 0 .5rem .75rem; }
-button.link { background: none; border: none; padding: .25rem 0; margin: 0; text-align: left; color: #0645ad; cursor: pointer; }
+button.link { background: none; border: none; padding: .25rem 0; margin: 0; text-align: left; font-weight: inherit; }
 .fields { display: grid; grid-template-columns: auto 1fr; gap: .25rem .75rem; }
-.fields dt { color: #555; } .fields dd { margin: 0; overflow-wrap: anywhere; }
+.fields dt { color: var(--cf-muted); } .fields dd { margin: 0; overflow-wrap: anywhere; }
 .strong strong { font-weight: inherit; }
-summary { margin-top: 1rem; cursor: pointer; color: #0645ad; }
+summary { margin-top: 1rem; cursor: pointer; }
 .entry summary { margin: 0; padding: .25rem 0; }
 ";
 
@@ -89,6 +96,7 @@ pub fn App() -> Element {
     };
     let network = browser::network();
     rsx! {
+        style { {cheerflow_theme::CSS} }
         style { {STYLE} }
         if network != bitcoin::Network::Bitcoin {
             p { class: "test", "Test build: {network}. Payments here aren't real bitcoin." }
@@ -353,7 +361,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
         if busy {
             button { onclick: cancel, "Cancel" }
         } else if !expired {
-            button { onclick: submit, "Cheer" }
+            button { class: "primary", onclick: submit, "Cheer" }
         }
 
         // Always there, so screen readers announce the changes in it.
