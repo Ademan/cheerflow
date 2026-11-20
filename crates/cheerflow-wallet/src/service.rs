@@ -10,10 +10,12 @@ use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
 use anyhow::Context;
+use cheerflow_proto::currency::Currency;
 use cheerflow_rates::{Http, Oracle, Source, Timing};
 use cheerflow_service::delivery::{self, ALERT_AGE};
-use cheerflow_service::endpoints;
+use cheerflow_service::endpoints::{self, EndpointSettings};
 use cheerflow_service::host::{self, Overlays, Running};
+use cheerflow_service::keys::Derived;
 use cheerflow_service::ledger::Ledger;
 use cheerflow_service::overlay::instances::Instances;
 use cheerflow_service::overlay::server::{DEFAULT_PORT, Overlay};
@@ -21,7 +23,7 @@ use cheerflow_service::overlay::store::Store;
 use cheerflow_service::overlay::widgets::{self, Registry};
 use cheerflow_service::pipeline::{self, Pipeline};
 use cheerflow_service::profile;
-use cheerflow_service::run::{self, Command, Report};
+use cheerflow_service::run::{self, Command, NewSettings, Report};
 use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::LEDGER_FILE;
 use cheerflow_service::streamlabs::{self, Account, Streamlabs};
@@ -31,7 +33,8 @@ use nostr::key::Keys;
 use nostr::types::{RelayUrl, Timestamp};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::state::{self, Balance, Cheer, Name, Update};
+use crate::settings::Form;
+use crate::state::{self, Balance, Cheer, Name, Saving, Update};
 
 /// How often the balance is read besides after credits: payments that
 /// aren't cheers, and refreshes, change it too.
@@ -40,17 +43,16 @@ const BALANCE_INTERVAL: Duration = Duration::from_secs(30);
 /// How long quitting waits for the service to publish `paused` and stop.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The longest name the streamer can set, in characters.
-pub const MAX_NAME: usize = 100;
-
 /// The widget created on first run (`cheerflow-wallet.md` §3.1.1).
 const ALERT_WIDGET: &str = "cheerflow.alert";
 
 pub enum Request {
     Accept,
     Pause,
-    /// Set the streamer's name.
+    /// Set the streamer's name, leaving the other settings as they are.
     SetName(String),
+    /// Apply the settings form.
+    ApplySettings(Form),
     /// Send the recovery words, to show.
     ShowWords,
     /// The streamer says they saved the recovery words.
@@ -140,6 +142,7 @@ async fn run(
         derived: settings.name.trim().is_empty(),
     };
     let _ = updates.send(Update::Name(name.clone()));
+    let _ = updates.send(Update::Settings(Form::from_settings(&settings)));
     let _ = updates.send(Update::BackedUp(
         service.ledger.user_value(WordsSavedAt)?.is_some(),
     ));
@@ -179,19 +182,19 @@ async fn run(
     create_alert(datadir, &mut service.ledger, &store)?;
     let overlays = host::start_overlay(datadir, DEFAULT_PORT, delivery_settings.clone()).await?;
     send_overlays(datadir, &overlays.overlay, &updates);
-    let renew = host::signer(&keys, &settings, streamlabs);
     let created_at = published.endpoint.created_at;
     let parts = Parts {
         service,
-        keys: keys.service,
+        keys,
+        settings: settings.clone(),
+        streamlabs,
+        created_at,
         pipeline,
         rates,
         pool_size: opened.pool_size,
         overlays,
         store,
         datadir: datadir.clone(),
-        identity,
-        relays: settings.relays.clone(),
     };
     match account {
         Some(account) => {
@@ -204,14 +207,14 @@ async fn run(
                 sink,
                 settings: delivery_settings,
             };
-            run_loop(parts, delivery, (created_at, renew), requests, &updates).await
+            run_loop(parts, delivery, requests, &updates).await
         }
         None => {
             let delivery = Delivery {
                 sink: Arc::new(MockSink::new()),
                 settings: delivery_settings,
             };
-            run_loop(parts, delivery, (created_at, renew), requests, &updates).await
+            run_loop(parts, delivery, requests, &updates).await
         }
     }
 }
@@ -219,17 +222,27 @@ async fn run(
 /// What the loop runs with, besides its sink.
 struct Parts {
     service: cheerflow_service::startup::Service,
-    keys: nostr::key::Keys,
+    keys: Derived,
+    /// The default endpoint's settings, as published.
+    settings: EndpointSettings,
+    /// Whether donations go to Streamlabs, whose limits then apply.
+    streamlabs: bool,
+    /// When the published endpoint was created, for its renewal.
+    created_at: Timestamp,
     pipeline: Pipeline,
     rates: Oracle<Http>,
     pool_size: cheerflow_service::pool::PoolSize,
     overlays: Overlays,
     store: Store,
     datadir: PathBuf,
-    /// The identity key, for the profile.
-    identity: Keys,
-    /// The endpoint's relays, where the profile goes too.
-    relays: Vec<RelayUrl>,
+}
+
+/// The endpoint as the streamer has set it, and its renewal.
+struct Current {
+    keys: Derived,
+    settings: EndpointSettings,
+    streamlabs: bool,
+    renewal: tokio::task::JoinHandle<()>,
 }
 
 /// Runs the loop, passing the window's requests on and its reports back,
@@ -237,10 +250,6 @@ struct Parts {
 async fn run_loop<S: Sink + Send + Sync + 'static>(
     parts: Parts,
     delivery: Delivery<S>,
-    (created_at, renew): (
-        Timestamp,
-        impl Fn(Timestamp) -> anyhow::Result<nostr::event::Event> + Send + 'static,
-    ),
     requests: &mut mpsc::UnboundedReceiver<Request>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> anyhow::Result<()> {
@@ -255,16 +264,22 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
         task: mut running,
     } = host::spawn(
         parts.service,
-        parts.keys,
+        parts.keys.service.clone(),
         parts.pipeline,
         parts.rates,
         delivery,
         Some(feeder),
         parts.pool_size,
     );
-    let renewal = host::spawn_renewal(commands.clone(), created_at, renew);
+    let renew = host::signer(&parts.keys, &parts.settings, parts.streamlabs);
+    let mut current = Current {
+        renewal: host::spawn_renewal(commands.clone(), parts.created_at, renew),
+        keys: parts.keys,
+        settings: parts.settings,
+        streamlabs: parts.streamlabs,
+    };
     let store = parts.store;
-    let (datadir, identity, relays) = (parts.datadir, parts.identity, parts.relays);
+    let datadir = parts.datadir;
     send_cheers(&store, updates);
     let mut accepting = false;
     let mut balance = tokio::time::interval(BALANCE_INTERVAL);
@@ -297,7 +312,14 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                 Some(Request::Accept) => commands.send(Command::Accept).await?,
                 Some(Request::Pause) => commands.send(Command::Pause).await?,
                 Some(Request::SetName(name)) => {
-                    set_name(name, &commands, (&identity, &relays), updates).await;
+                    let form = Form {
+                        name,
+                        ..Form::from_settings(&current.settings)
+                    };
+                    apply_form(form, &mut current, &commands, updates).await;
+                }
+                Some(Request::ApplySettings(form)) => {
+                    apply_form(form, &mut current, &commands, updates).await;
                 }
                 Some(Request::ShowWords) => match wallet::mnemonic(&datadir) {
                     Ok(mnemonic) => {
@@ -324,7 +346,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
             },
         }
     };
-    renewal.abort();
+    current.renewal.abort();
     let finished = match finished {
         Some(finished) => finished,
         None => {
@@ -419,41 +441,88 @@ fn spawn_profile(
     });
 }
 
-/// [`Request::SetName`]: saved, used in invoice memos, and published.
-async fn set_name(
-    name: String,
+/// Applies the settings form: checked, then published, saved and used
+/// through the loop ([`Command::ApplySettings`]); the renewal follows the
+/// new settings, and a changed name republishes the profile.
+async fn apply_form(
+    form: Form,
+    current: &mut Current,
     commands: &mpsc::Sender<Command>,
-    (identity, relays): (&Keys, &[RelayUrl]),
     updates: &mpsc::UnboundedSender<Update>,
 ) {
-    let name = name.trim().to_owned();
-    if name.is_empty() || name.chars().count() > MAX_NAME {
-        let _ = updates.send(Update::Notice(format!(
-            "A name has 1 to {MAX_NAME} characters."
-        )));
-        return;
-    }
-    let (reply, answer) = oneshot::channel();
-    if commands
-        .send(Command::SetName(name.clone(), reply))
-        .await
-        .is_err()
+    let _ = updates.send(Update::Saving(Saving::InProgress));
+    let failed = |why: String| {
+        let _ = updates.send(Update::Saving(Saving::Failed(why)));
+    };
+    let new = match form.apply(&current.settings) {
+        Ok(new) => new,
+        Err(why) => return failed(why),
+    };
+    // A currency nobody prices would leave every cheer in it unpriced.
+    if let Some(currency) = new.currency
+        && new.currency != current.settings.currency
+        && !has_rate(currency).await
     {
-        return;
+        return failed(format!(
+            "Cheerflow couldn't get a bitcoin price in {} from its rate sources, so it couldn't price cheers in it. Try again later, or choose another currency.",
+            currency.code()
+        ));
     }
-    match answer.await {
-        Ok(Ok(())) => {
-            let _ = updates.send(Update::Name(Name {
-                name: name.clone(),
-                derived: false,
-            }));
-            spawn_profile(identity.clone(), name, relays.to_vec(), updates.clone());
-        }
-        Ok(Err(error)) => {
-            let _ = updates.send(Update::Notice(format!("Couldn't save the name: {error:#}")));
-        }
-        Err(_) => {}
+    let now = Timestamp::now();
+    let sign = host::signer(&current.keys, &new, current.streamlabs);
+    let endpoint = match sign(now) {
+        Ok(endpoint) => endpoint,
+        Err(error) => return failed(format!("Couldn't sign the new settings: {error:#}")),
+    };
+    let identity = current.keys.identity.public_key();
+    let streamer = profile::effective_name(&new.name, &identity);
+    let (reply, answer) = oneshot::channel();
+    let command = Command::ApplySettings(
+        Box::new(NewSettings {
+            settings: new.clone(),
+            endpoint,
+            streamer: streamer.clone(),
+        }),
+        reply,
+    );
+    if commands.send(command).await.is_err() {
+        return failed("The service has stopped.".to_owned());
     }
+    let unreached = match answer.await {
+        Ok(Ok(rejected)) => rejected.into_iter().map(|r| r.relay.to_string()).collect(),
+        Ok(Err(error)) => return failed(format!("Couldn't publish the new settings: {error:#}")),
+        Err(_) => return failed("The service has stopped.".to_owned()),
+    };
+
+    current.renewal.abort();
+    current.renewal = host::spawn_renewal(commands.clone(), now, sign);
+    if new.name != current.settings.name {
+        let _ = updates.send(Update::Name(Name {
+            name: streamer.clone(),
+            derived: new.name.is_empty(),
+        }));
+        spawn_profile(
+            current.keys.identity.clone(),
+            streamer,
+            new.relays.clone(),
+            updates.clone(),
+        );
+    }
+    let _ = updates.send(Update::Settings(Form::from_settings(&new)));
+    let _ = updates.send(Update::Saving(Saving::Saved { unreached }));
+    current.settings = new;
+}
+
+/// Whether the rate sources price `currency` now.
+async fn has_rate(currency: Currency) -> bool {
+    let Ok(http) = Http::new() else {
+        return false;
+    };
+    let oracle = Oracle::new(http, Source::native_defaults(), Timing::default());
+    oracle
+        .quote(currency, Timestamp::now().as_secs())
+        .await
+        .is_some()
 }
 
 async fn send_balance(commands: &mpsc::Sender<Command>, updates: &mpsc::UnboundedSender<Update>) {
@@ -592,6 +661,39 @@ mod tests {
                 derived: false,
             })
         });
+        // Limits, applied live; then a form that can't be applied.
+        let limited = Form {
+            name: "Ada".to_owned(),
+            currency: "USD".to_owned(),
+            min: "1".to_owned(),
+            max: "50".to_owned(),
+        };
+        requests
+            .send(Request::ApplySettings(limited.clone()))
+            .unwrap();
+        // Shown with the currency's decimal places.
+        let shown = Form {
+            min: "1.00".to_owned(),
+            max: "50.00".to_owned(),
+            ..limited.clone()
+        };
+        wait_for(&mut updates, "the new settings", |u| {
+            *u == Update::Settings(shown.clone())
+        });
+        wait_for(&mut updates, "saved", |u| {
+            *u == Update::Saving(Saving::Saved {
+                unreached: Vec::new(),
+            })
+        });
+        let backwards = Form {
+            min: "60".to_owned(),
+            ..limited
+        };
+        requests.send(Request::ApplySettings(backwards)).unwrap();
+        wait_for(&mut updates, "refused", |u| {
+            matches!(u, Update::Saving(Saving::Failed(_)))
+        });
+
         requests.send(Request::ShowWords).unwrap();
         let words = wait_for(&mut updates, "the words", |u| {
             matches!(u, Update::Words(Some(_)))

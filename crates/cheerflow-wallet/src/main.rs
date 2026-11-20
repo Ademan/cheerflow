@@ -13,6 +13,7 @@
 //! Usage: `cheerflow-wallet [--datadir DIR] [--regtest] [--spa-url URL]`.
 
 mod service;
+mod settings;
 mod state;
 
 use std::cell::Cell;
@@ -37,8 +38,9 @@ use dioxus::prelude::*;
 use nostr::types::RelayUrl;
 use tokio::sync::mpsc;
 
-use crate::service::{MAX_NAME, Options, Request, STOP_TIMEOUT};
-use crate::state::{Phase, State, Update, group};
+use crate::service::{Options, Request, STOP_TIMEOUT};
+use crate::settings::{BTC, Form, MAX_NAME, currency_choices};
+use crate::state::{Phase, Saving, State, Update, group};
 
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
@@ -74,6 +76,12 @@ button.primary:hover { filter: brightness(1.08); }
 .cheers li { border-top: 1px solid var(--cf-border); padding: .5rem 0; }
 .cheers .amount { float: right; color: var(--cf-primary); font-weight: 700; font-variant-numeric: tabular-nums; }
 .cheers p { margin: .125rem 0 0; color: var(--cf-muted); }
+.settings label { display: block; font-size: .85rem; font-weight: 600; margin-top: 1rem; }
+.settings label:first-of-type { margin-top: .5rem; }
+.settings input, .settings select { display: block; width: 100%; box-sizing: border-box; margin-top: .25rem; }
+select { font: inherit; color: var(--cf-text); background: var(--cf-bg); border: 1px solid var(--cf-border-strong); border-radius: .375rem; padding: .375rem .5rem; }
+.hint { font-size: .8rem; color: var(--cf-muted); margin: .25rem 0 0; }
+.header-action { margin-left: auto; }
 .card.attention { border-left: .25rem solid var(--cf-warning); }
 .card h2 { margin-top: 0; }
 .warnings { margin: .5rem 0; padding-left: 1.25rem; }
@@ -225,6 +233,7 @@ fn App() -> Element {
     // The warnings before Accept are shown once per run (§3.1.1).
     let mut confirming = use_signal(|| false);
     let mut warned = use_signal(|| false);
+    let mut settings_open = use_signal(|| false);
 
     let tray = use_hook(|| match build_tray() {
         Ok(tray) => {
@@ -368,7 +377,21 @@ fn App() -> Element {
             header {
                 h1 { "Cheerflow" }
                 span { class: pill_class, "{pill}" }
+                button {
+                    class: "header-action",
+                    aria_pressed: "{settings_open()}",
+                    onclick: move |_| settings_open.toggle(),
+                    if settings_open() { "Back" } else { "Settings" }
+                }
             }
+            if settings_open() {
+                SettingsView {
+                    settings: current.settings.clone(),
+                    saving: current.saving.clone(),
+                    running,
+                }
+            }
+            div { hidden: settings_open(),
             match &current.phase {
                 Phase::Starting => rsx! {
                     p { class: "muted", "Opening your wallet and publishing your cheer link…" }
@@ -535,6 +558,90 @@ fn App() -> Element {
                                 p { "{cheer.message}" }
                             }
                         }
+                    }
+                }
+            }
+            }
+        }
+    }
+}
+
+/// The settings the streamer can change while the service runs
+/// (`settings.rs`), applied live.
+#[component]
+fn SettingsView(settings: Option<Form>, saving: Option<Saving>, running: bool) -> Element {
+    let channels = use_context::<Channels>();
+    // What the streamer is editing, from the settings in use when opened.
+    let mut draft = use_signal(|| settings.clone().unwrap_or_default());
+    let Some(saved) = settings else {
+        return rsx! { p { class: "muted", "The settings appear once the service has started." } };
+    };
+    let requests = channels.requests.clone();
+    let save = move |event: FormEvent| {
+        event.prevent_default();
+        let _ = requests.send(Request::ApplySettings(draft()));
+    };
+    let in_progress = saving == Some(Saving::InProgress);
+    let changed = draft() != saved;
+    let code = draft.read().currency.clone();
+    rsx! {
+        form { class: "card settings", onsubmit: save,
+            h2 { "Settings" }
+            label { r#for: "name", "Your name" }
+            input {
+                id: "name",
+                r#type: "text",
+                maxlength: "{MAX_NAME}",
+                placeholder: "Empty: a name made up for you",
+                value: "{draft.read().name}",
+                oninput: move |event| draft.write().name = event.value(),
+            }
+            p { class: "hint", "Your cheer page says \"Cheer for\" this name." }
+            label { r#for: "currency", "Currency" }
+            select {
+                id: "currency",
+                value: "{code}",
+                onchange: move |event| draft.write().currency = event.value(),
+                for choice in currency_choices() {
+                    option {
+                        value: "{choice}",
+                        selected: choice == code,
+                        if choice == BTC { "BTC (bitcoin only)" } else { "{choice}" }
+                    }
+                }
+            }
+            p { class: "hint", "Cheer amounts are shown and asked for in this currency, as well as in bitcoin." }
+            label { r#for: "min", "Smallest cheer ({code})" }
+            input {
+                id: "min",
+                inputmode: "decimal",
+                placeholder: "No minimum",
+                value: "{draft.read().min}",
+                oninput: move |event| draft.write().min = event.value(),
+            }
+            label { r#for: "max", "Largest cheer ({code})" }
+            input {
+                id: "max",
+                inputmode: "decimal",
+                placeholder: "No maximum",
+                value: "{draft.read().max}",
+                oninput: move |event| draft.write().max = event.value(),
+            }
+            div { class: "controls",
+                button { class: "primary", r#type: "submit", disabled: !running || in_progress || !changed, "Save" }
+                button {
+                    r#type: "button",
+                    disabled: in_progress || !changed,
+                    onclick: { let saved = saved.clone(); move |_| draft.set(saved.clone()) },
+                    "Undo changes"
+                }
+                output { role: "status",
+                    match &saving {
+                        Some(Saving::InProgress) => rsx! { "Saving…" },
+                        Some(Saving::Saved { unreached }) if unreached.is_empty() => rsx! { "Saved. Your cheer page shows the new settings." },
+                        Some(Saving::Saved { unreached }) => rsx! { "Saved, but {unreached.join(\", \")} didn't take the update." },
+                        Some(Saving::Failed(why)) => rsx! { span { class: "error", "Not saved: {why}" } },
+                        None => rsx! {},
                     }
                 }
             }

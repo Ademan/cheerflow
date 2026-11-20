@@ -5,6 +5,8 @@ use cheerflow_service::overlay::server::Event as OverlayEvent;
 use cheerflow_service::run::Report;
 use serde_json::Value;
 
+use crate::settings::Form;
+
 /// How many notices the window keeps.
 pub const NOTICES: usize = 5;
 /// How many recent cheers it shows.
@@ -91,6 +93,18 @@ pub struct Overlay {
     pub drag_url: String,
 }
 
+/// How saving the settings went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Saving {
+    InProgress,
+    /// Published and in use; these relays didn't take the new version.
+    Saved {
+        unreached: Vec<String>,
+    },
+    /// Nothing changed, for this reason.
+    Failed(String),
+}
+
 /// Where the service is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -122,6 +136,10 @@ pub struct State {
     /// The recovery words, while shown.
     pub words: Option<Vec<String>>,
     pub overlays: Vec<Overlay>,
+    /// The settings in use, as the form shows them.
+    pub settings: Option<Form>,
+    /// The last attempt to save the settings.
+    pub saving: Option<Saving>,
 }
 
 /// A change to what the window shows.
@@ -139,6 +157,8 @@ pub enum Update {
     /// Show the recovery words, or hide them (`None`).
     Words(Option<Vec<String>>),
     Overlays(Vec<Overlay>),
+    Settings(Form),
+    Saving(Saving),
     Stopped(Option<String>),
 }
 
@@ -168,6 +188,8 @@ impl State {
             }
             Update::Words(words) => self.words = words,
             Update::Overlays(overlays) => self.overlays = overlays,
+            Update::Settings(form) => self.settings = Some(form),
+            Update::Saving(saving) => self.saving = Some(saving),
             Update::Stopped(error) => {
                 self.phase = Phase::Stopped(error);
                 self.accepting = None;

@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 cheerflow-rates = { workspace = true }
+cheerflow-proto = { workspace = true }
 cheerflow-service = { workspace = true }
 cheerflow-theme = { workspace = true }
 anyhow = { workspace = true }
