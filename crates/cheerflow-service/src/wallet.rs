@@ -59,7 +59,10 @@ pub fn profile(network: Network) -> anyhow::Result<Profile> {
             // Second's; others are listed at ark.observer. To become a
             // setting.
             ark_server: Some("https://ark.second.tech"),
-            esplora: Some("https://mempool.space/api"),
+            // Second's, like the Ark server. mempool.space
+            // (https://mempool.space/api) is the option to revisit, e.g. for
+            // independent checks of the round transactions funds depend on.
+            esplora: Some("https://mempool.second.tech/api"),
             spa_url: "https://tip.cheerflow.org/",
         },
         Network::Signet => Profile {
