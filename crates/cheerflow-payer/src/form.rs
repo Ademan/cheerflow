@@ -14,6 +14,10 @@ use cheerflow_proto::method::Method;
 /// rate is sent anyway, for the service to decide.
 pub const LENIENCY_PERCENT: u64 = 3;
 
+/// About this much, in USD, or its worth at the page's own rate, is a
+/// large cheer, which the page asks about again (`cheerflow-spa.md` §3.3).
+pub const LARGE_USD: &str = "50.00";
+
 /// Decimal places when ISO 4217 doesn't say.
 const DEFAULT_PLACES: u8 = 2;
 
@@ -135,6 +139,54 @@ pub fn check_text(
         (!name.is_empty()).then(|| name.to_owned()),
         message.to_owned(),
     ))
+}
+
+/// The currencies whose rates [`precheck`] and [`is_large`] could use for
+/// an amount in `denomination`: its own, if fiat, the fiat limits' and USD.
+pub fn rates_wanted(endpoint: &Endpoint, denomination: Denomination) -> Vec<Currency> {
+    let limits = endpoint
+        .limits
+        .iter()
+        .map(|limit| limit.amount.denomination());
+    let mut wanted = Vec::new();
+    for denomination in std::iter::once(denomination).chain(limits) {
+        if let Denomination::Fiat(currency) = denomination
+            && !wanted.contains(&currency)
+        {
+            wanted.push(currency);
+        }
+    }
+    let usd = usd();
+    if !wanted.contains(&usd) {
+        wanted.push(usd);
+    }
+    wanted
+}
+
+/// Whether `requested` is above [`LARGE_USD`]: exactly for a USD amount,
+/// otherwise at the page's own rates (`rate_for`, per BTC). Without the
+/// rates it needs, it isn't.
+pub fn is_large(requested: &Amount, rate_for: impl Fn(Currency) -> Option<Rate>) -> bool {
+    let large = large_usd();
+    let worth = match requested {
+        Amount::Fiat(amount) if amount.currency() == large.currency() => {
+            return amount.value() > large.value();
+        }
+        Amount::Fiat(amount) => {
+            rate_for(amount.currency()).and_then(|rate| sats_from_fiat(amount, rate))
+        }
+        Amount::Btc(sats) => Some(*sats),
+    };
+    let bound = rate_for(large.currency()).and_then(|rate| sats_from_fiat(&large, rate));
+    matches!((worth, bound), (Some(worth), Some(bound)) if worth > bound)
+}
+
+fn usd() -> Currency {
+    Currency::from_code("USD").expect("USD is a currency code")
+}
+
+fn large_usd() -> FiatAmount {
+    FiatAmount::parse(LARGE_USD, usd()).expect("LARGE_USD is a USD amount")
 }
 
 /// What the pre-check says.
@@ -391,6 +443,47 @@ mod tests {
             check_text(&e, "", "hello"),
             Err(FormError::MessageTooLong { max: 4 })
         );
+    }
+
+    #[test]
+    fn wants_the_rates_it_could_use() {
+        let code = |codes: Vec<Currency>| {
+            codes
+                .iter()
+                .map(|c| c.code().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let e = endpoint(&[
+            &["method", "lightning"],
+            &["min", "1.00", "EUR"],
+            &["max", "0.00100000", "BTC"],
+        ]);
+        assert_eq!(code(rates_wanted(&e, Denomination::Btc)), ["EUR", "USD"]);
+        let gbp = Denomination::parse("GBP").unwrap();
+        assert_eq!(code(rates_wanted(&e, gbp)), ["GBP", "EUR", "USD"]);
+        let e = endpoint(&[&["method", "lightning"]]);
+        assert_eq!(code(rates_wanted(&e, usd())), ["USD"]);
+    }
+
+    #[test]
+    fn asks_again_above_fifty_dollars() {
+        let sats = |n| Amount::Btc(Sats::new(n).unwrap());
+        let usd_amount = |v| read_amount(v, usd()).unwrap();
+        let no_rate = |_| None;
+        // USD exactly, rate or not.
+        assert!(!is_large(&usd_amount("50"), no_rate));
+        assert!(is_large(&usd_amount("50.01"), no_rate));
+        // Sats at 1 USD = 1,000 sats: 50 USD is 50,000 sats.
+        assert!(!is_large(&sats(50_000), usd_rate));
+        assert!(is_large(&sats(50_001), usd_rate));
+        // Without a rate, it can't tell, so doesn't ask.
+        assert!(!is_large(&sats(10_000_000), no_rate));
+        // Another currency needs its rate and USD's.
+        let eur =
+            Amount::Fiat(FiatAmount::parse("60.00", Currency::from_code("EUR").unwrap()).unwrap());
+        assert!(!is_large(&eur, |c: Currency| (c.code() == "USD")
+            .then(|| Rate::parse("100000").unwrap())));
+        assert!(is_large(&eur, |_| Some(Rate::parse("100000").unwrap())));
     }
 
     fn usd_rate(_: Currency) -> Option<Rate> {
