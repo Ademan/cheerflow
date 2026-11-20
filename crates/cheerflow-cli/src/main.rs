@@ -10,8 +10,8 @@ use bark::Wallet;
 use bark::payment_request::PaymentInitOutput;
 use bark::subsystem::RoundMovement;
 use bark::vtxo::VtxoState;
-use bitcoin::Amount;
-use cheerflow_service::wallet::{self, SERVER};
+use bitcoin::{Amount, Network};
+use cheerflow_service::wallet::{self, Setup};
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use nostr_sdk::prelude::*;
@@ -22,13 +22,19 @@ mod serve;
 
 const DEFAULT_RELAY: &str = "wss://nos.lol";
 
-/// A Bark wallet on Second's signet Ark server, with a Nostr client.
+/// A Bark wallet on Second's Ark server, with a Nostr client: Cheerflow's
+/// testing and prototyping tool.
 #[derive(Parser)]
 struct Cli {
     /// Wallet directory [default: the platform's data directory, then
-    /// cheerflow/signet]
+    /// cheerflow/<network>]
     #[arg(long, global = true)]
     datadir: Option<PathBuf>,
+    /// The network: signet or bitcoin (mainnet). Everything network-specific
+    /// (Ark server, chain source, data directory, cheer page) follows from
+    /// it. `serve --regtest` runs on the local stack instead
+    #[arg(long, global = true, default_value_t = wallet::DEFAULT_NETWORK)]
+    network: Network,
 
     #[command(subcommand)]
     command: Command,
@@ -132,40 +138,38 @@ async fn main() -> anyhow::Result<()> {
     };
     let datadir = match (cli.datadir, regtest_datadir) {
         (Some(datadir), _) | (None, Some(datadir)) => datadir,
-        (None, None) => wallet::default_datadir()?,
+        (None, None) => wallet::default_datadir(cli.network)?,
     };
 
+    let network = cli.network;
+    let open = |daemon| open(&datadir, network, daemon);
     match cli.command {
-        Command::Create => create(&datadir).await,
-        Command::Info => info(&open(&datadir, false).await?).await,
-        Command::OnchainAddress => onchain_address(&open(&datadir, false).await?).await,
-        Command::Board { amount } => board(&open(&datadir, false).await?, amount).await,
-        Command::ArkAddress { index } => ark_address(&open(&datadir, false).await?, index).await,
-        Command::Invoice { amount, keep } => {
-            invoice(&open(&datadir, false).await?, amount, keep).await
-        }
+        Command::Create => create(&datadir, network).await,
+        Command::Info => info(&open(false).await?).await,
+        Command::OnchainAddress => onchain_address(&open(false).await?).await,
+        Command::Board { amount } => board(&open(false).await?, amount).await,
+        Command::ArkAddress { index } => ark_address(&open(false).await?, index).await,
+        Command::Invoice { amount, keep } => invoice(&open(false).await?, amount, keep).await,
         Command::Send { destination, amount } => {
-            send(&open(&datadir, false).await?, &destination, amount).await
+            send(&open(false).await?, &destination, amount).await
         }
-        Command::Refresh { all, no_wait } => {
-            refresh(&open(&datadir, false).await?, all, no_wait).await
-        }
-        Command::Watch { relay } => watch(&datadir, &relay).await,
-        Command::Serve(args) => serve::serve(&datadir, args).await,
+        Command::Refresh { all, no_wait } => refresh(&open(false).await?, all, no_wait).await,
+        Command::Watch { relay } => watch(&datadir, network, &relay).await,
+        Command::Serve(args) => serve::serve(&datadir, network, args).await,
         Command::StreamlabsConnect(args) => serve::connect(&datadir, args).await,
         Command::Overlay(command) => overlay::run(&datadir, command),
     }
 }
 
-async fn create(datadir: &Path) -> anyhow::Result<()> {
-    let wallet = wallet::create(datadir).await?;
-    println!("Created a signet wallet in {}", datadir.display());
+async fn create(datadir: &Path, network: Network) -> anyhow::Result<()> {
+    let wallet = wallet::create_with(datadir, &Setup::new(network)?).await?;
+    println!("Created a {network} wallet in {}", datadir.display());
     println!("Fingerprint: {}", wallet.properties().await?.fingerprint);
     Ok(())
 }
 
-async fn open(datadir: &Path, run_daemon: bool) -> anyhow::Result<Wallet> {
-    wallet::open(datadir, run_daemon).await
+async fn open(datadir: &Path, network: Network, run_daemon: bool) -> anyhow::Result<Wallet> {
+    wallet::open_with(datadir, &Setup::new(network)?, run_daemon).await
 }
 
 async fn sync(wallet: &Wallet) -> anyhow::Result<()> {
@@ -178,8 +182,11 @@ async fn info(wallet: &Wallet) -> anyhow::Result<()> {
     sync(wallet).await?;
     if let Some(ark) = wallet.ark_info().await? {
         println!(
-            "Server: {SERVER}, {} network, VTXO lifetime {} blocks, minimum board {}",
-            ark.network, ark.vtxo_lifetime, ark.min_board_amount,
+            "Server: {}, {} network, VTXO lifetime {} blocks, minimum board {}",
+            wallet.config().server_address,
+            ark.network,
+            ark.vtxo_lifetime,
+            ark.min_board_amount,
         );
     }
     let onchain = wallet.onchain().context("no on-chain wallet")?;
@@ -370,9 +377,9 @@ async fn send(wallet: &Wallet, destination: &str, amount: Option<Amount>) -> any
     Ok(())
 }
 
-async fn watch(datadir: &Path, relay: &str) -> anyhow::Result<()> {
+async fn watch(datadir: &Path, network: Network, relay: &str) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
-    let wallet = open(datadir, true).await?;
+    let wallet = open(datadir, network, true).await?;
     println!("[{:.1?}] Wallet open, daemon running", started.elapsed());
 
     // Nostr: subscribe to kind 21059 events for a throwaway key, then publish

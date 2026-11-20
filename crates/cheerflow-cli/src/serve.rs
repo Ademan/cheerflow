@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use bitcoin::Network;
 use cheerflow_proto::amount::{Amount, Denomination, Limit, LimitKind};
 use cheerflow_proto::currency::Currency;
 use cheerflow_rates::{Http, Oracle, Source, Timing};
@@ -23,7 +24,7 @@ use cheerflow_service::run::{Command, Report};
 use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::Service;
 use cheerflow_service::streamlabs::{self, Account, Credentials, Streamlabs};
-use cheerflow_service::wallet::{RegtestStack, Setup};
+use cheerflow_service::wallet::{self, RegtestStack, Setup};
 use nostr::key::Keys;
 use nostr::nips::nip19::ToBech32;
 use nostr::types::{RelayUrl, Timestamp};
@@ -94,9 +95,10 @@ pub struct Args {
     #[arg(long, default_value_t = DEFAULT_PORT)]
     overlay_port: u16,
     /// Where the cheer page is hosted, for the cheer link: any static host,
-    /// or the streamer's own. The default is `dx serve`'s, for development
-    #[arg(long, default_value = "http://localhost:8080/")]
-    spa_url: String,
+    /// or the streamer's own, with a page built for the same network
+    /// [default: the network's (wallet::profile); `dx serve`'s on regtest]
+    #[arg(long)]
+    spa_url: Option<String>,
 }
 
 impl Args {
@@ -187,10 +189,19 @@ pub async fn connect(datadir: &Path, args: ConnectArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
+pub async fn serve(datadir: &Path, network: Network, args: Args) -> anyhow::Result<()> {
+    let network = if args.regtest {
+        Network::Regtest
+    } else {
+        network
+    };
+    let spa_url = match &args.spa_url {
+        Some(url) => url.clone(),
+        None => wallet::profile(network)?.spa_url.to_owned(),
+    };
     // Before starting anything.
     anyhow::ensure!(
-        args.spa_url.starts_with("https://") || args.spa_url.starts_with("http://"),
+        spa_url.starts_with("https://") || spa_url.starts_with("http://"),
         "--spa-url must be an http(s) URL"
     );
     let account = if args.streamlabs {
@@ -206,7 +217,7 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
         println!("Regtest: Ark server {}, relay {}", stack.ark, stack.relay);
         (stack.setup(), Some(RelayUrl::parse(&stack.relay)?))
     } else {
-        (Setup::signet(), None)
+        (Setup::new(network)?, None)
     };
 
     // Only a regtest wallet is created here; on signet, `create` first.
@@ -252,7 +263,7 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
     println!("Endpoint: {}", published.naddr);
     println!(
         "Cheer link: {}",
-        host::cheer_link(&args.spa_url, &published.naddr)
+        host::cheer_link(&spa_url, &published.naddr)
     );
 
     // The profile names the streamer on the cheer page; without a name of
