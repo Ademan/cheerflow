@@ -1192,7 +1192,7 @@ async fn the_service_runs() {
 
     commands.send(run::Command::Shutdown).await.unwrap();
     wait_for(&mut notifications, status(false)).await;
-    let service = running.await.unwrap().unwrap();
+    let service = running.await.unwrap().unwrap().service;
     service.wallet.stop_daemon_wait().await.unwrap();
     client.shutdown().await;
 
@@ -1499,7 +1499,7 @@ async fn a_payer_cheers_from_a_link() {
     watch.close().await;
 
     commands.send(run::Command::Shutdown).await.unwrap();
-    let service = running.await.unwrap().unwrap();
+    let service = running.await.unwrap().unwrap().service;
     service.wallet.stop_daemon_wait().await.unwrap();
 }
 

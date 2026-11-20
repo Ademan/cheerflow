@@ -250,9 +250,10 @@ pub async fn publish_endpoint(
     keys: &Derived,
     settings: &EndpointSettings,
     streamlabs: bool,
+    after: Option<Timestamp>,
 ) -> anyhow::Result<Published> {
     let sign = signer(keys, settings, streamlabs);
-    let event = sign(Timestamp::now())?;
+    let event = sign(next_created_at(after, Timestamp::now()))?;
     let endpoint = Endpoint::from_event(&event)?;
     let to = service.ledger.endpoint_publish_to(endpoints::DEFAULT)?;
     let (accepted, rejected) = publish(&keys.service, &event, &to).await?;
@@ -266,6 +267,17 @@ pub async fn publish_endpoint(
         naddr,
         rejected,
     })
+}
+
+/// When a new version of an endpoint is created: now, but always after
+/// `after`, the version it replaces (if known). Relays keep only the newest
+/// version of a replaceable event, and refuse one no newer than theirs, so
+/// two versions in the same second would lose the second.
+pub fn next_created_at(after: Option<Timestamp>, now: Timestamp) -> Timestamp {
+    match after {
+        Some(after) if now <= after => Timestamp::from_secs(after.as_secs() + 1),
+        _ => now,
+    }
 }
 
 /// Publishes an endpoint to its relays before the service starts listening
@@ -354,7 +366,7 @@ pub struct Running {
     pub commands: mpsc::Sender<Command>,
     pub reports: mpsc::Receiver<Report>,
     /// Ends with the service once the loop stops.
-    pub task: JoinHandle<anyhow::Result<Service>>,
+    pub task: JoinHandle<anyhow::Result<run::Stopped>>,
 }
 
 /// Spawns the loop ([`run::run`]) on the current runtime.
@@ -397,6 +409,15 @@ mod tests {
     fn defaults_parse() {
         assert_eq!(default_relays().len(), DEFAULT_RELAYS.len());
         assert_eq!(default_settings(Vec::new()).currency.unwrap().code(), "USD");
+    }
+
+    #[test]
+    fn versions_are_always_newer() {
+        let (then, now) = (Timestamp::from_secs(100), Timestamp::from_secs(150));
+        assert_eq!(next_created_at(None, now), now);
+        assert_eq!(next_created_at(Some(then), now), now);
+        assert_eq!(next_created_at(Some(now), now).as_secs(), 151);
+        assert_eq!(next_created_at(Some(now), then).as_secs(), 151);
     }
 
     #[test]

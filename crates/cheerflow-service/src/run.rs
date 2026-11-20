@@ -75,6 +75,14 @@ pub enum Command {
     ),
 }
 
+/// What the loop gives back once it stops: the service, and the overlay's
+/// feeder it was given, so the overlay can go on serving while the loop
+/// starts again (to change relays, for one).
+pub struct Stopped {
+    pub service: Service,
+    pub overlay: Option<Feeder>,
+}
+
 /// What [`Command::ApplySettings`] applies.
 #[derive(Debug)]
 pub struct NewSettings {
@@ -184,7 +192,7 @@ pub async fn run(
     pool_size: PoolSize,
     mut commands: mpsc::Receiver<Command>,
     reports: mpsc::Sender<Report>,
-) -> anyhow::Result<Service> {
+) -> anyhow::Result<Stopped> {
     let relays = Relays::connect(&keys, &pipeline.relays(), Timestamp::now()).await?;
     let mut notifications = service.wallet.subscribe_notifications();
     let mut runner = Runner {
@@ -281,7 +289,10 @@ pub async fn run(
         }
     }
     runner.relays.shutdown().await;
-    Ok(runner.service)
+    Ok(Stopped {
+        service: runner.service,
+        overlay: runner.overlay,
+    })
 }
 
 struct Runner<R, S> {
