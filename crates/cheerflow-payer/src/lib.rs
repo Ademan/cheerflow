@@ -2,7 +2,8 @@
 //! (`cheerflow-spa`) needs it, without any UI: reading a cheer link,
 //! resolving the endpoint and status, checking the form, and sending a
 //! request and waiting for its reply, checking the invoice, the pay screen,
-//! what the acknowledgements add up to, and the local payment history.
+//! what the acknowledgements add up to, the local payment history, and
+//! keeping the resolved link current.
 //! Builds natively, so it is tested natively, and for the browser.
 
 pub mod clock;
@@ -15,6 +16,7 @@ pub mod pow;
 pub mod resolve;
 pub mod send;
 pub mod verify;
+pub mod watch;
 
 /// Keys with secret key `n`, for tests.
 #[cfg(test)]

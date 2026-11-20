@@ -1237,7 +1237,8 @@ async fn the_service_runs() {
 }
 
 /// The payer side, as the cheer page runs it (`cheerflow-payer`): the link
-/// resolved from the relay, a USD request with the endpoint's proof of
+/// resolved from the relay and watched (the service starting to accept, a
+/// newer endpoint, pausing), a USD request with the endpoint's proof of
 /// work, its invoice, then the payment's acknowledgement and receipt.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the regtest stack"]
@@ -1248,6 +1249,7 @@ async fn a_payer_cheers_from_a_link() {
     use cheerflow_payer::pow::BlockingMiner;
     use cheerflow_payer::resolve;
     use cheerflow_payer::send::{self, Draft, GIVE_UP, Received};
+    use cheerflow_payer::watch::Watch;
     use nostr::nips::nip19::{Nip19Coordinate, ToBech32};
 
     let dir = TempDir::new("payer");
@@ -1311,22 +1313,21 @@ async fn a_payer_cheers_from_a_link() {
         command_receiver,
         report_sender,
     ));
-    commands.send(run::Command::Accept).await.unwrap();
 
-    // The link, as `serve` prints it, resolved from the relay.
+    // The link, as `serve` prints it, resolved from the relay before the
+    // service accepts; the page, watching, sees it start.
     let naddr = Nip19Coordinate::new(endpoint.coordinate(), [relay_url()])
         .to_bech32()
         .unwrap();
     let link = Link::parse(&format!("?e={naddr}")).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(25);
-    let resolved = loop {
-        let resolved = resolve::resolve(&link, Timestamp::now()).await.unwrap();
-        if resolved.accepting {
-            break resolved;
-        }
-        assert!(Instant::now() < deadline, "never accepting");
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    };
+    let resolved = resolve::resolve(&link, Timestamp::now()).await.unwrap();
+    assert!(!resolved.accepting(Timestamp::now()));
+    let mut watch = Watch::start(&link, resolved).await;
+    commands.send(run::Command::Accept).await.unwrap();
+    let resolved = watch_until(&mut watch, "accepting", |resolved| {
+        resolved.accepting(Timestamp::now())
+    })
+    .await;
     assert_eq!(resolved.endpoint, endpoint);
     assert_eq!(resolved.live, None);
 
@@ -1459,7 +1460,50 @@ async fn a_payer_cheers_from_a_link() {
     assert!(entry.outcome().unwrap().accepted());
     assert_eq!(entry.state(Timestamp::now()), "accepted");
 
+    // Still watching: a newer endpoint, then the streamer pausing.
+    let newer = Endpoint {
+        created_at: Timestamp::from_secs(endpoint.created_at.as_secs() + 1).max(Timestamp::now()),
+        description: "Updated".to_owned(),
+        ..endpoint.clone()
+    };
+    let publisher = viewer(&Keys::generate()).await;
+    publisher
+        .send_event(&identity.sign_event(newer.to_unsigned()).unwrap())
+        .to([relay_url()])
+        .await
+        .unwrap();
+    publisher.shutdown().await;
+    let updated = watch_until(&mut watch, "updated", |resolved| {
+        resolved.endpoint.description == "Updated"
+    })
+    .await;
+    assert_eq!(updated.endpoint, newer);
+    assert!(updated.accepting(Timestamp::now()));
+    commands.send(run::Command::Pause).await.unwrap();
+    watch_until(&mut watch, "paused", |resolved| {
+        !resolved.accepting(Timestamp::now())
+    })
+    .await;
+    watch.close().await;
+
     commands.send(run::Command::Shutdown).await.unwrap();
     let service = running.await.unwrap().unwrap();
     service.wallet.stop_daemon_wait().await.unwrap();
+}
+
+/// What `watch` shows once `done` holds, waiting at most 25 s for it.
+async fn watch_until(
+    watch: &mut cheerflow_payer::watch::Watch,
+    what: &str,
+    done: impl Fn(&cheerflow_payer::resolve::Resolved) -> bool,
+) -> cheerflow_payer::resolve::Resolved {
+    let wait = async {
+        while !done(watch.current()) {
+            watch.changed(cheerflow_payer::clock::Clock::default()).await;
+        }
+        watch.current().clone()
+    };
+    tokio::time::timeout(Duration::from_secs(25), wait)
+        .await
+        .unwrap_or_else(|_| panic!("never {what}"))
 }

@@ -1,6 +1,7 @@
 //! Resolving a cheer link (`cheerflow-spa.md` §3.1, §3.2): the newest
 //! endpoint its relays have, whether the streamer seems to be accepting
-//! cheers, and whether the linked stream has ended.
+//! cheers, and whether the linked stream has ended; and folding in newer
+//! versions of them as they arrive (§3.2.1, `crate::watch`).
 
 use std::time::Duration;
 
@@ -28,12 +29,111 @@ pub struct Resolved {
     pub endpoint: Endpoint,
     /// The endpoint's signed event, kept with the payment history.
     pub event: Event,
-    /// An unexpired `accepting` status was found. Anything else means
-    /// "probably not accepting"; the viewer may still try.
-    pub accepting: bool,
-    /// The linked live event's state, if the link names one and it was
-    /// found.
-    pub live: Option<LiveState>,
+    /// The service's newest status, if one was found.
+    pub status: Option<Status>,
+    /// The linked live event, if the link names one and it was found.
+    pub live: Option<LiveEvent>,
+}
+
+/// What an event did to a [`Resolved`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Nothing: not newer, not valid, or not about this link.
+    None,
+    /// Something shown changed.
+    Changed,
+    /// The endpoint now names another service key or other relays, so
+    /// what is watched, and where, must follow.
+    Moved,
+}
+
+impl Resolved {
+    /// Whether the service's newest status is an unexpired `accepting`.
+    /// Anything else means "probably not accepting"; the viewer may still
+    /// try.
+    pub fn accepting(&self, now: Timestamp) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|status| status.is_accepting(now))
+    }
+
+    /// The linked live event's state, if it was found.
+    pub fn live_state(&self) -> Option<LiveState> {
+        self.live.as_ref().map(|live| live.state.clone())
+    }
+
+    /// When [`Resolved::accepting`] or the endpoint's expiry next changes
+    /// with no new event: the `accepting` status's or the endpoint's
+    /// expiration, whichever is next.
+    pub fn next_deadline(&self, now: Timestamp) -> Option<Timestamp> {
+        let status = self
+            .status
+            .as_ref()
+            .filter(|status| status.is_accepting(now))
+            .and_then(|status| status.expiration);
+        let endpoint = self
+            .endpoint
+            .expiration
+            .filter(|_| !self.endpoint.is_expired(now));
+        status.into_iter().chain(endpoint).min()
+    }
+
+    /// Folds in `event` if it is a newer valid version of the endpoint,
+    /// of its service's status, or of the live event at `live`
+    /// (`cheerflow-spa.md` §3.2.1). A new service key drops the old key's
+    /// status.
+    pub fn apply(&mut self, event: &Event, live: Option<&Coordinate>) -> Change {
+        let events = std::slice::from_ref(event);
+        if event.kind == kind::ENDPOINT {
+            let Some((endpoint, event)) = newest_endpoint(events, &self.endpoint.coordinate())
+            else {
+                return Change::None;
+            };
+            if endpoint.created_at <= self.endpoint.created_at {
+                return Change::None;
+            }
+            let new_service = endpoint.service != self.endpoint.service;
+            let moved = new_service || endpoint.relays != self.endpoint.relays;
+            if new_service {
+                self.status = None;
+            }
+            self.endpoint = endpoint;
+            self.event = event;
+            if moved {
+                Change::Moved
+            } else {
+                Change::Changed
+            }
+        } else if event.kind == kind::STATUS {
+            let Some(status) = newest_status(events, self.endpoint.service) else {
+                return Change::None;
+            };
+            if self
+                .status
+                .as_ref()
+                .is_some_and(|current| current.created_at >= status.created_at)
+            {
+                return Change::None;
+            }
+            self.status = Some(status);
+            Change::Changed
+        } else if event.kind == kind::LIVE_EVENT {
+            let Some(found) = live.and_then(|live| newest_live_event(events, live)) else {
+                return Change::None;
+            };
+            if self
+                .live
+                .as_ref()
+                .is_some_and(|current| current.created_at >= found.created_at)
+            {
+                return Change::None;
+            }
+            self.live = Some(found);
+            Change::Changed
+        } else {
+            Change::None
+        }
+    }
 }
 
 /// A NIP-53 live event's `status`.
@@ -92,20 +192,19 @@ pub fn newest_endpoint(events: &[Event], coordinate: &Coordinate) -> Option<(End
         .map(|(endpoint, event)| (endpoint, event.clone()))
 }
 
-/// Whether the newest valid status by `service` among `events` is an
-/// unexpired `accepting`.
-pub fn is_accepting(events: &[Event], service: PublicKey, now: Timestamp) -> bool {
+/// The newest valid status by `service` among `events`.
+pub fn newest_status(events: &[Event], service: PublicKey) -> Option<Status> {
     events
         .iter()
         .filter_map(|event| Status::from_event(event).ok())
         .filter(|status| status.service == service)
         .max_by_key(|status| status.created_at)
-        .is_some_and(|status| status.is_accepting(now))
 }
 
 /// A live event, as far as cheering needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveEvent {
+    pub created_at: Timestamp,
     pub state: LiveState,
     /// Its `p` tags with the role `Host`.
     pub hosts: Vec<PublicKey>,
@@ -126,6 +225,7 @@ pub fn newest_live_event(events: &[Event], coordinate: &Coordinate) -> Option<Li
         })
         .max_by_key(|event| event.created_at)?;
     let mut live = LiveEvent {
+        created_at: event.created_at,
         state: LiveState::Unknown,
         hosts: Vec::new(),
         cheer: None,
@@ -245,15 +345,18 @@ pub async fn resolve(link: &Link, now: Timestamp) -> Result<Resolved, ResolveErr
 
     let status_filter = Filter::new().kind(kind::STATUS).author(endpoint.service);
     let statuses = fetch(&client, &endpoint.relays, vec![status_filter]).await;
-    let accepting = is_accepting(&statuses, endpoint.service, now);
+    let status = newest_status(&statuses, endpoint.service);
 
     let live = match (live_event, link.live_event()) {
-        (Some(event), _) => Some(event.state),
+        (Some(event), _) => Some(event),
         (None, Some(live)) => {
-            let mut relays = live_hints.clone();
-            relays.extend(endpoint.relays.iter().cloned());
-            let events = fetch(&client, &relays, live_filter(live)).await;
-            newest_live_event(&events, live).map(|event| event.state)
+            let events = fetch(
+                &client,
+                &live_relays(&live_hints, &endpoint),
+                live_filter(live),
+            )
+            .await;
+            newest_live_event(&events, live)
         }
         (None, None) => None,
     };
@@ -261,12 +364,24 @@ pub async fn resolve(link: &Link, now: Timestamp) -> Result<Resolved, ResolveErr
     Ok(Resolved {
         endpoint,
         event,
-        accepting,
+        status,
         live,
     })
 }
 
-fn live_filter(live: &Coordinate) -> Vec<Filter> {
+/// Where the live event is looked for: the link's hints for it, then the
+/// endpoint's relays.
+pub(crate) fn live_relays(hints: &[RelayUrl], endpoint: &Endpoint) -> Vec<RelayUrl> {
+    let mut relays = hints.to_vec();
+    for relay in &endpoint.relays {
+        if !relays.contains(relay) {
+            relays.push(relay.clone());
+        }
+    }
+    relays
+}
+
+pub(crate) fn live_filter(live: &Coordinate) -> Vec<Filter> {
     vec![
         Filter::new()
             .kind(kind::LIVE_EVENT)
@@ -343,34 +458,179 @@ mod tests {
     #[test]
     fn only_a_current_accepting_status_counts() {
         let service = test_keys(2);
-        let status = |state: &str, at: u64, expiration: Option<u64>| {
-            let expiration = expiration.map(|e| e.to_string());
-            let mut tags: Vec<&[&str]> = Vec::new();
-            let state_tag = ["state", state];
-            tags.push(&state_tag);
-            let expiration_tag;
-            if let Some(expiration) = &expiration {
-                expiration_tag = ["expiration", expiration.as_str()];
-                tags.push(&expiration_tag);
-            }
-            signed(&service, kind::STATUS, at, &tags)
-        };
+        let status =
+            |state: &str, at: u64, expiration| status_event(&service, state, at, expiration);
         let key = service.public_key();
         let now = Timestamp::from_secs(1_000);
+        let is_accepting = |events: &[Event], key| {
+            newest_status(events, key).is_some_and(|status| status.is_accepting(now))
+        };
         let accepting = status("accepting", 900, Some(1_800));
-        assert!(is_accepting(std::slice::from_ref(&accepting), key, now));
-        assert!(!is_accepting(&[], key, now));
-        assert!(!is_accepting(
-            &[status("accepting", 100, Some(999))],
-            key,
-            now
-        ));
+        assert!(is_accepting(std::slice::from_ref(&accepting), key));
+        assert!(!is_accepting(&[], key));
+        assert!(!is_accepting(&[status("accepting", 100, Some(999))], key));
         assert!(!is_accepting(
             &[accepting.clone(), status("paused", 950, None)],
-            key,
-            now
+            key
         ));
-        assert!(!is_accepting(&[accepting], test_keys(3).public_key(), now));
+        assert!(!is_accepting(&[accepting], test_keys(3).public_key()));
+    }
+
+    fn status_event(service: &Keys, state: &str, at: u64, expiration: Option<u64>) -> Event {
+        let expiration = expiration.map(|e| e.to_string());
+        let mut tags: Vec<&[&str]> = Vec::new();
+        let state_tag = ["state", state];
+        tags.push(&state_tag);
+        let expiration_tag;
+        if let Some(expiration) = &expiration {
+            expiration_tag = ["expiration", expiration.as_str()];
+            tags.push(&expiration_tag);
+        }
+        signed(service, kind::STATUS, at, &tags)
+    }
+
+    fn resolved(identity: &Keys, service: &Keys, at: u64) -> Resolved {
+        let event = endpoint_event(identity, service, "main", at);
+        Resolved {
+            endpoint: Endpoint::from_event(&event).unwrap(),
+            event,
+            status: None,
+            live: None,
+        }
+    }
+
+    #[test]
+    fn follows_the_status_as_it_changes() {
+        let (identity, service) = (test_keys(1), test_keys(2));
+        let mut current = resolved(&identity, &service, 100);
+        let now = Timestamp::from_secs(1_000);
+        assert!(!current.accepting(now));
+        let accepting = status_event(&service, "accepting", 900, Some(1_800));
+        assert_eq!(current.apply(&accepting, None), Change::Changed);
+        assert!(current.accepting(now));
+        assert_eq!(
+            current.next_deadline(now),
+            Some(Timestamp::from_secs(1_800))
+        );
+        // It lapses after its expiration with nothing new.
+        assert!(current.accepting(Timestamp::from_secs(1_800)));
+        assert!(!current.accepting(Timestamp::from_secs(1_801)));
+        // Again, older, or another key's: nothing.
+        assert_eq!(current.apply(&accepting, None), Change::None);
+        let older = status_event(&service, "paused", 800, None);
+        assert_eq!(current.apply(&older, None), Change::None);
+        let other = status_event(&test_keys(3), "paused", 950, None);
+        assert_eq!(current.apply(&other, None), Change::None);
+        assert!(current.accepting(now));
+        // Paused.
+        let paused = status_event(&service, "paused", 950, None);
+        assert_eq!(current.apply(&paused, None), Change::Changed);
+        assert!(!current.accepting(now));
+        assert_eq!(current.next_deadline(now), None);
+    }
+
+    #[test]
+    fn follows_the_endpoint_as_it_changes() {
+        let (identity, service, rotated) = (test_keys(1), test_keys(2), test_keys(3));
+        let mut current = resolved(&identity, &service, 100);
+        let now = Timestamp::from_secs(1_000);
+        current.apply(&status_event(&service, "accepting", 900, Some(1_800)), None);
+        // Same service and relays: changed, not moved.
+        let mut newer = endpoint_event(&identity, &service, "main", 200);
+        assert_eq!(current.apply(&newer, None), Change::Changed);
+        assert_eq!(current.event, newer);
+        assert!(current.accepting(now));
+        // Older, another endpoint, another author, tampered: nothing.
+        assert_eq!(
+            current.apply(&endpoint_event(&identity, &rotated, "main", 150), None),
+            Change::None
+        );
+        assert_eq!(
+            current.apply(&endpoint_event(&identity, &rotated, "other", 300), None),
+            Change::None
+        );
+        assert_eq!(
+            current.apply(&endpoint_event(&test_keys(9), &rotated, "main", 300), None),
+            Change::None
+        );
+        newer = endpoint_event(&identity, &rotated, "main", 300);
+        newer.content = "changed".to_owned();
+        assert_eq!(current.apply(&newer, None), Change::None);
+        // A new service key moves the watch, and the old key's status goes.
+        let rotation = endpoint_event(&identity, &rotated, "main", 300);
+        assert_eq!(current.apply(&rotation, None), Change::Moved);
+        assert_eq!(current.endpoint.service, rotated.public_key());
+        assert!(!current.accepting(now));
+        let old_key = status_event(&service, "accepting", 950, Some(1_800));
+        assert_eq!(current.apply(&old_key, None), Change::None);
+        let new_key = status_event(&rotated, "accepting", 950, Some(1_800));
+        assert_eq!(current.apply(&new_key, None), Change::Changed);
+        assert!(current.accepting(now));
+    }
+
+    #[test]
+    fn an_endpoint_expiration_is_a_deadline() {
+        let (identity, service) = (test_keys(1), test_keys(2));
+        let mut current = resolved(&identity, &service, 100);
+        let service_hex = service.public_key().to_hex();
+        let expiring = signed(
+            &identity,
+            kind::ENDPOINT,
+            200,
+            &[
+                &["d", "main"],
+                &["p", &service_hex, "", "service"],
+                &["relay", "wss://relay.example"],
+                &["method", "lightning"],
+                &["expiration", "1500"],
+            ],
+        );
+        assert_eq!(current.apply(&expiring, None), Change::Changed);
+        current.apply(&status_event(&service, "accepting", 900, Some(1_800)), None);
+        let now = Timestamp::from_secs(1_000);
+        assert_eq!(
+            current.next_deadline(now),
+            Some(Timestamp::from_secs(1_500))
+        );
+        assert!(!current.endpoint.is_expired(Timestamp::from_secs(1_500)));
+        assert!(current.endpoint.is_expired(Timestamp::from_secs(1_501)));
+    }
+
+    #[test]
+    fn follows_the_live_event() {
+        let (identity, service, platform) = (test_keys(1), test_keys(2), test_keys(5));
+        let coordinate = Coordinate::new(kind::LIVE_EVENT, platform.public_key()).identifier("s");
+        let event = |at, status: &str| {
+            signed(
+                &platform,
+                kind::LIVE_EVENT,
+                at,
+                &[&["d", "s"], &["status", status]],
+            )
+        };
+        let mut current = resolved(&identity, &service, 100);
+        // Not linked: ignored.
+        assert_eq!(current.apply(&event(100, "live"), None), Change::None);
+        assert_eq!(
+            current.apply(&event(100, "live"), Some(&coordinate)),
+            Change::Changed
+        );
+        assert_eq!(current.live_state(), Some(LiveState::Live));
+        assert_eq!(
+            current.apply(&event(200, "ended"), Some(&coordinate)),
+            Change::Changed
+        );
+        assert_eq!(current.live_state(), Some(LiveState::Ended));
+        assert_eq!(
+            current.apply(&event(150, "live"), Some(&coordinate)),
+            Change::None
+        );
+        let elsewhere = Coordinate::new(kind::LIVE_EVENT, platform.public_key()).identifier("t");
+        assert_eq!(
+            current.apply(&event(300, "live"), Some(&elsewhere)),
+            Change::None
+        );
+        assert_eq!(current.live_state(), Some(LiveState::Ended));
     }
 
     #[test]
