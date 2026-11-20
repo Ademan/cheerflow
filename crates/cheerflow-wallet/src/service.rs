@@ -25,6 +25,7 @@ use cheerflow_service::overlay::widgets::{self, Registry};
 use cheerflow_service::pipeline::{self, Pipeline};
 use cheerflow_service::pool::PoolSize;
 use cheerflow_service::profile;
+use cheerflow_service::review::{Action, Answer};
 use cheerflow_service::run::{self, Command, NewSettings, Report};
 use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::{LEDGER_FILE, Service};
@@ -66,6 +67,8 @@ pub enum Request {
     OverlaySettings(String),
     /// Send this overlay a test alert.
     TestAlert(String),
+    /// Act on the review queue (§3.17).
+    Review(Action),
     /// Send the recovery words, to show.
     ShowWords,
     /// The streamer says they saved the recovery words.
@@ -424,6 +427,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
     let (store, overlay) = (parts.store, parts.overlay);
     let datadir = parts.datadir;
     send_cheers(store, updates);
+    send_review(&commands, updates).await;
     let mut accepting = false;
     let mut balance = tokio::time::interval(BALANCE_INTERVAL);
 
@@ -444,6 +448,9 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                 if cheers {
                     send_cheers(store, updates);
                 }
+                if matches!(report, Report::Review(_)) {
+                    send_review(&commands, updates).await;
+                }
             }
             Some(event) = events.recv() => {
                 if let Some(notice) = state::from_overlay(&event, accepting) {
@@ -452,8 +459,10 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
             }
             _ = balance.tick() => {
                 send_balance(&commands, updates).await;
-                // Whether OBS has each overlay open changes too.
+                // Whether OBS has each overlay open changes too, and credits
+                // join the queue after an hour waiting for a rate.
                 send_overlays(&datadir, overlay, updates).await;
+                send_review(&commands, updates).await;
             }
             request = requests.recv() => match request {
                 Some(Request::Accept) => commands.send(Command::Accept).await?,
@@ -522,6 +531,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                     };
                     let _ = updates.send(Update::OverlayNote { id, note });
                 }
+                Some(Request::Review(action)) => review(action, &commands, updates).await,
                 Some(Request::ShowWords) => match wallet::mnemonic(&datadir) {
                     Ok(mnemonic) => {
                         let words = mnemonic.to_string().split(' ').map(str::to_owned).collect();
@@ -780,6 +790,52 @@ async fn has_rate(currency: Currency) -> bool {
         .is_some()
 }
 
+/// The whole review queue.
+async fn send_review(commands: &mpsc::Sender<Command>, updates: &mpsc::UnboundedSender<Update>) {
+    match ask_review(commands, Action::List).await {
+        Ok(Answer::Items(items)) => {
+            let _ = updates.send(Update::Review(items));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            let _ = updates.send(Update::Notice(format!(
+                "Couldn't read the review queue: {error:#}"
+            )));
+        }
+    }
+}
+
+/// [`Request::Review`]: carries `action` out, says what it did, and sends
+/// the queue as it now is.
+async fn review(
+    action: Action,
+    commands: &mpsc::Sender<Command>,
+    updates: &mpsc::UnboundedSender<Update>,
+) {
+    let update = match ask_review(commands, action.clone()).await {
+        Ok(Answer::Items(items)) => Update::Review(items),
+        Ok(Answer::Candidates(candidates)) => Update::Candidates(candidates),
+        Ok(answer) => Update::ReviewNote(crate::review::done(&action, &answer)),
+        Err(error) => Update::ReviewNote(format!("That didn't work: {error:#}")),
+    };
+    let changed = matches!(update, Update::ReviewNote(_));
+    let _ = updates.send(update);
+    if changed {
+        send_review(commands, updates).await;
+    }
+}
+
+async fn ask_review(commands: &mpsc::Sender<Command>, action: Action) -> anyhow::Result<Answer> {
+    let (reply, answer) = oneshot::channel();
+    commands
+        .send(Command::Review(action, reply))
+        .await
+        .map_err(|_| anyhow::anyhow!("the service has stopped"))?;
+    answer
+        .await
+        .map_err(|_| anyhow::anyhow!("the service has stopped"))?
+}
+
 async fn send_balance(commands: &mpsc::Sender<Command>, updates: &mpsc::UnboundedSender<Update>) {
     let (reply, answer) = oneshot::channel();
     if commands.send(Command::Balance(reply)).await.is_err() {
@@ -901,6 +957,10 @@ mod tests {
         // status.
         wait_for(&mut updates, "the cheers", |u| {
             *u == Update::Cheers(Vec::new())
+        });
+        // Then the review queue, empty in a new wallet.
+        wait_for(&mut updates, "the review queue", |u| {
+            *u == Update::Review(Vec::new())
         });
         wait_for(&mut updates, "paused", |u| *u == Update::Accepting(false));
         requests.send(Request::Accept).unwrap();

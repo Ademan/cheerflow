@@ -2,6 +2,7 @@
 //! from the Dioxus code so it's tested natively.
 
 use cheerflow_service::overlay::server::Event as OverlayEvent;
+use cheerflow_service::review::{Candidate, Item};
 use cheerflow_service::run::Report;
 use serde_json::Value;
 
@@ -159,6 +160,12 @@ pub struct State {
     pub widgets: Vec<Widget>,
     /// What the last overlay action did: (the overlay's id, what to say).
     pub overlay_note: Option<(String, String)>,
+    /// The review queue (`cheerflow-wallet.md` §3.17), oldest first.
+    pub review: Vec<Item>,
+    /// Requests an unmatched payment could be attached to, once asked for.
+    pub candidates: Option<Vec<Candidate>>,
+    /// What the last review action did.
+    pub review_note: Option<String>,
 }
 
 /// A change to what the window shows.
@@ -184,6 +191,9 @@ pub enum Update {
     },
     /// Open this in the system browser.
     Open(String),
+    Review(Vec<Item>),
+    Candidates(Vec<Candidate>),
+    ReviewNote(String),
     Settings(Form),
     Saving(Saving),
     Relays(Vec<String>),
@@ -228,6 +238,9 @@ impl State {
             Update::OverlayNote { id, note } => self.overlay_note = Some((id, note)),
             // The window acts on it; nothing to keep.
             Update::Open(_) => {}
+            Update::Review(items) => self.review = items,
+            Update::Candidates(candidates) => self.candidates = Some(candidates),
+            Update::ReviewNote(note) => self.review_note = Some(note),
             Update::Settings(form) => self.settings = Some(form),
             Update::Saving(saving) => self.saving = Some(saving),
             Update::Relays(relays) => self.relays = relays,
@@ -289,6 +302,15 @@ pub fn from_report(report: &Report) -> Vec<Update> {
         Report::Delivered(delivered) if delivered.reconnect => vec![Update::Notice(
             "Streamlabs refused its token: reconnect it.".to_owned(),
         )],
+        Report::Review(new) if !new.is_empty() => vec![Update::Notice(format!(
+            "{} new to review: open Review to decide what happens to {}.",
+            if new.len() == 1 {
+                "Something".to_owned()
+            } else {
+                format!("{} things", new.len())
+            },
+            if new.len() == 1 { "it" } else { "them" }
+        ))],
         Report::Endpoint { rejected } if !rejected.is_empty() => {
             let relays: Vec<&str> = rejected.iter().map(|r| r.relay.as_str()).collect();
             vec![Update::Notice(format!(

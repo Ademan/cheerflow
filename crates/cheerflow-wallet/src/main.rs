@@ -12,6 +12,7 @@
 //!
 //! Usage: `cheerflow-wallet [--datadir DIR] [--regtest] [--spa-url URL]`.
 
+mod review;
 mod service;
 mod settings;
 mod state;
@@ -82,7 +83,14 @@ button.primary:hover { filter: brightness(1.08); }
 textarea { font: inherit; font-size: .9rem; color: var(--cf-text); background: var(--cf-bg); border: 1px solid var(--cf-border-strong); border-radius: .375rem; padding: .375rem .5rem; resize: vertical; }
 select { font: inherit; color: var(--cf-text); background: var(--cf-bg); border: 1px solid var(--cf-border-strong); border-radius: .375rem; padding: .375rem .5rem; }
 .hint { font-size: .8rem; color: var(--cf-muted); margin: .25rem 0 0; }
-.header-action { margin-left: auto; }
+.header-action { margin-left: auto; margin-top: 0; }
+button.attention { border-color: var(--cf-warning); color: var(--cf-warning); }
+.review { list-style: none; margin: 0; padding: 0; }
+.review > li { border-top: 1px solid var(--cf-border); padding: .75rem 0; }
+.review > li:first-child { border-top: 0; }
+.review p { margin: .25rem 0; }
+.candidates { margin: .5rem 0; padding-left: 1.25rem; }
+.candidates li { margin: .25rem 0; }
 .card.attention { border-left: .25rem solid var(--cf-warning); }
 .card h2 { margin-top: 0; }
 .warnings { margin: .5rem 0; padding-left: 1.25rem; }
@@ -226,6 +234,14 @@ fn quit(requests: &mpsc::UnboundedSender<Request>) -> ! {
     std::process::exit(0);
 }
 
+/// What the window shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum View {
+    Main,
+    Settings,
+    Review,
+}
+
 #[component]
 fn App() -> Element {
     let channels = use_context::<Channels>();
@@ -236,7 +252,7 @@ fn App() -> Element {
     // The warnings before Accept are shown once per run (§3.1.1).
     let mut confirming = use_signal(|| false);
     let mut warned = use_signal(|| false);
-    let mut settings_open = use_signal(|| false);
+    let mut view = use_signal(|| View::Main);
 
     let tray = use_hook(|| match build_tray() {
         Ok(tray) => {
@@ -376,14 +392,30 @@ fn App() -> Element {
             header {
                 h1 { "Cheerflow" }
                 span { class: pill_class, "{pill}" }
-                button {
-                    class: "header-action",
-                    aria_pressed: "{settings_open()}",
-                    onclick: move |_| settings_open.toggle(),
-                    if settings_open() { "Back" } else { "Settings" }
+                div { class: "header-action controls",
+                    if view() != View::Main {
+                        button { onclick: move |_| view.set(View::Main), "Back" }
+                    } else {
+                        if !current.review.is_empty() {
+                            button {
+                                class: "attention",
+                                onclick: move |_| view.set(View::Review),
+                                "Review ({current.review.len()})"
+                            }
+                        }
+                        button { onclick: move |_| view.set(View::Settings), "Settings" }
+                    }
                 }
             }
-            if settings_open() {
+            if view() == View::Review {
+                ReviewView {
+                    items: current.review.clone(),
+                    candidates: current.candidates.clone(),
+                    note: current.review_note.clone(),
+                    running,
+                }
+            }
+            if view() == View::Settings {
                 SettingsView {
                     settings: current.settings.clone(),
                     saving: current.saving.clone(),
@@ -396,7 +428,7 @@ fn App() -> Element {
                     accepting: current.accepting == Some(true),
                 }
             }
-            div { hidden: settings_open(),
+            div { hidden: view() != View::Main,
             match &current.phase {
                 Phase::Starting => rsx! {
                     p { class: "muted", "Opening your wallet and publishing your cheer link…" }
@@ -815,6 +847,154 @@ fn OverlaysCard(
                         disabled: !running,
                         onclick: move |_| send(Request::AddOverlay(widget())),
                         "Add overlay"
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The review queue (§3.17): what Cheerflow couldn't settle on its own,
+/// and the streamer's choices for each.
+#[component]
+fn ReviewView(
+    items: Vec<cheerflow_service::review::Item>,
+    candidates: Option<Vec<cheerflow_service::review::Candidate>>,
+    note: Option<String>,
+    running: bool,
+) -> Element {
+    use cheerflow_service::review::{Action, Field, Item};
+
+    let channels = use_context::<Channels>();
+    // The payment being attached, whose candidates are shown.
+    let mut attaching = use_signal(|| None::<i64>);
+    // A refused cheer's field being edited, and its new text.
+    let mut editing = use_signal(|| None::<(i64, Field, String)>);
+    let send = {
+        let requests = channels.requests.clone();
+        move |action: Action| {
+            let _ = requests.send(Request::Review(action));
+        }
+    };
+    let now = nostr::types::Timestamp::now();
+    rsx! {
+        section { class: "card",
+            h2 { "Review" }
+            if items.is_empty() {
+                p { class: "muted", "Nothing to review." }
+            }
+            if let Some(note) = &note {
+                output { role: "status", p { "{note}" } }
+            }
+            ul { class: "review",
+                for item in items.iter() {
+                    li { key: "{item.label()}",
+                        strong { "{review::title(item)}" }
+                        for line in review::details(item, now) {
+                            p { class: "muted", "{line}" }
+                        }
+                        match item.clone() {
+                            Item::Unmatched { id, .. } => rsx! {
+                                div { class: "controls",
+                                    button {
+                                        disabled: !running,
+                                        onclick: { let send = send.clone(); move |_| { attaching.set(Some(id)); send(Action::Candidates); } },
+                                        "Attach to a cheer…"
+                                    }
+                                    button {
+                                        disabled: !running,
+                                        onclick: { let send = send.clone(); move |_| send(Action::Keep { payment: id }) },
+                                        "Keep without a cheer"
+                                    }
+                                }
+                                if attaching() == Some(id) {
+                                    match &candidates {
+                                        None => rsx! { p { class: "muted", "Finding recent requests…" } },
+                                        Some(list) if list.is_empty() => rsx! { p { class: "muted", "No recent requests to attach it to." } },
+                                        Some(list) => rsx! {
+                                            p { "Which cheer was it for? Requests that expired unpaid or paid too little are listed, newest first." }
+                                            ol { class: "candidates",
+                                                for candidate in list.iter() {
+                                                    li { key: "{candidate.request_id}",
+                                                        "{review::candidate(candidate, now)} "
+                                                        button {
+                                                            disabled: !running,
+                                                            onclick: {
+                                                                let (send, request) = (send.clone(), candidate.request_id.clone());
+                                                                move |_| {
+                                                                    attaching.set(None);
+                                                                    send(Action::Attach { payment: id, request: request.clone() });
+                                                                }
+                                                            },
+                                                            "Attach"
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    }
+                                }
+                            },
+                            Item::Delivery { id, sink, name, message, .. } => rsx! {
+                                if let Some((editing_id, field, text)) = editing() && editing_id == id {
+                                    div { class: "controls",
+                                        input {
+                                            aria_label: if field == Field::Name { "Name" } else { "Message" },
+                                            value: "{text}",
+                                            oninput: move |event| editing.set(Some((id, field, event.value()))),
+                                        }
+                                        button {
+                                            class: "primary",
+                                            onclick: { let send = send.clone(); move |_| {
+                                                if let Some((_, field, text)) = editing() {
+                                                    send(Action::Edit { delivery: id, field, text });
+                                                }
+                                                editing.set(None);
+                                            } },
+                                            "Save"
+                                        }
+                                        button { onclick: move |_| editing.set(None), "Cancel" }
+                                    }
+                                }
+                                div { class: "controls",
+                                    button {
+                                        class: "primary",
+                                        disabled: !running,
+                                        onclick: { let send = send.clone(); move |_| send(Action::Retry { delivery: id }) },
+                                        "Post again"
+                                    }
+                                    button {
+                                        disabled: !running,
+                                        onclick: { let name = name.clone(); move |_| editing.set(Some((id, Field::Name, name.clone()))) },
+                                        "Edit name"
+                                    }
+                                    button {
+                                        disabled: !running,
+                                        onclick: { let message = message.clone(); move |_| editing.set(Some((id, Field::Message, message.clone()))) },
+                                        "Edit message"
+                                    }
+                                    button {
+                                        disabled: !running,
+                                        onclick: { let send = send.clone(); move |_| send(Action::Settle { delivery: id, posted: true }) },
+                                        "It's already on {sink}"
+                                    }
+                                    button {
+                                        disabled: !running,
+                                        onclick: { let send = send.clone(); move |_| send(Action::Settle { delivery: id, posted: false }) },
+                                        "Don't post it"
+                                    }
+                                }
+                            },
+                            Item::Waiting { id, .. } => rsx! {
+                                div { class: "controls",
+                                    button {
+                                        disabled: !running,
+                                        onclick: { let send = send.clone(); move |_| send(Action::DropWaiting { credit: id }) },
+                                        "Don't post it"
+                                    }
+                                }
+                            },
+                        }
                     }
                 }
             }
