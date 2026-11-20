@@ -449,6 +449,7 @@ fn App() -> Element {
                             li { "{reason}" }
                         }
                     }
+                    p { "If you quit now, these stay as they are until you open Cheerflow again, and until then the payments aren't final." }
                     p { class: "muted", "\"Quit when done\" pauses cheers and quits by itself once nothing's pending." }
                     div { class: "controls",
                         button {
