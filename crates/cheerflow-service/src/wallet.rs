@@ -39,8 +39,8 @@ pub const GAP_LIMIT: u32 = 10_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Profile {
     pub network: Network,
-    /// The Ark server; `None` where none is chosen yet. Regtest's comes
-    /// from the stack ([`RegtestStack`]).
+    /// The Ark server; `None` for regtest, whose comes from the stack
+    /// ([`RegtestStack`]).
     pub ark_server: Option<&'static str>,
     /// The chain source (Esplora); regtest uses the stack's bitcoind. To
     /// become a setting.
@@ -56,7 +56,9 @@ pub fn profile(network: Network) -> anyhow::Result<Profile> {
     Ok(match network {
         Network::Bitcoin => Profile {
             network,
-            ark_server: None,
+            // Second's; others are listed at ark.observer. To become a
+            // setting.
+            ark_server: Some("https://ark.second.tech"),
             esplora: Some("https://mempool.space/api"),
             spa_url: "https://tip.cheerflow.org/",
         },
@@ -287,6 +289,7 @@ mod tests {
         assert_eq!(signet.network, Network::Signet);
         assert_eq!(signet.config.server_address, "https://ark.signet.2nd.dev");
         assert!(Setup::new(Network::Regtest).is_err(), "the stack's");
-        assert!(Setup::new(Network::Bitcoin).is_err(), "no Ark server yet");
+        let mainnet = Setup::new(Network::Bitcoin).unwrap();
+        assert_eq!(mainnet.config.server_address, "https://ark.second.tech");
     }
 }
