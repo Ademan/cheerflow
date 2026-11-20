@@ -55,6 +55,33 @@ const UI_TICK: Duration = Duration::from_millis(50);
 
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
+/// The window's styles, after the theme (`cheerflow-theme`), whose
+/// variables they use.
+const STYLE: &str = "
+body { margin: 0; font-family: var(--cf-font); background: var(--cf-bg); color: var(--cf-text); line-height: 1.5; }
+main { padding: 1.25rem; max-width: 40rem; }
+h1 { font-size: 1.4rem; letter-spacing: -.03em; margin: 0; }
+h2 { font-size: 1rem; margin: 1.5rem 0 .5rem; }
+:focus-visible { outline: 2px solid var(--cf-primary); outline-offset: 2px; }
+.muted { color: var(--cf-muted); }
+.meter { font-size: .8rem; color: var(--cf-muted); }
+.card { background: var(--cf-surface); border: 1px solid var(--cf-border); border-radius: .75rem; padding: 1rem; margin: 1rem 0; }
+.label { font-size: .8rem; color: var(--cf-muted); }
+.balance { font-size: 1.2rem; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.controls { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .75rem; }
+input { font: inherit; color: var(--cf-text); background: var(--cf-bg); border: 1px solid var(--cf-border-strong); border-radius: .375rem; padding: .375rem .5rem; width: 9rem; }
+button { font: inherit; font-weight: 600; color: var(--cf-text); background: var(--cf-surface); border: 1px solid var(--cf-border-strong); border-radius: .375rem; padding: .375rem .75rem; cursor: pointer; }
+button:hover { background: var(--cf-raised); }
+button.primary { background: var(--cf-primary); color: var(--cf-on-primary); border-color: transparent; }
+button.primary:hover { filter: brightness(1.08); }
+.wrap { word-break: break-all; }
+/* QR codes stay dark on white, whatever the theme, for scanners. */
+.qr { background: #fff; width: 15rem; border-radius: .5rem; overflow: hidden; }
+.qr svg { display: block; width: 100%; height: auto; }
+.movements { list-style: none; margin: 0; padding: 0; }
+.movements li { border-top: 1px solid var(--cf-border); padding: .375rem 0; font-variant-numeric: tabular-nums; }
+";
+
 /// Prints a line prefixed with the time since launch.
 fn log(line: impl std::fmt::Display) {
     println!("[{:7.2?}] {line}", STARTED.get().map(Instant::elapsed).unwrap_or_default());
@@ -100,6 +127,11 @@ fn main() -> anyhow::Result<()> {
     // there is no tray icon to bring the window back.
     let config = Config::new()
         .with_window(WindowBuilder::new().with_title("Cheerflow wallet"))
+        // The theme's background, so the window isn't white before the page draws.
+        .with_background_color({
+            let (r, g, b) = cheerflow_theme::BACKGROUND;
+            (r, g, b, 255)
+        })
         .with_close_behaviour(WindowCloseBehaviour::WindowHides);
     dioxus::LaunchBuilder::desktop()
         .with_cfg(config)
@@ -280,14 +312,20 @@ fn App() -> Element {
     });
 
     rsx! {
-        div { style: "font-family: sans-serif; padding: 1rem;",
+        style { {cheerflow_theme::CSS} }
+        style { {STYLE} }
+        main {
             h1 { "Cheerflow wallet" }
-            p { "{status}" }
-            p { "Balance: {balance}" }
-            p { style: "color: gray;", "Meter: {meter}" }
-            div {
-                input { value: "{amount}", oninput: move |event| amount.set(event.value()) }
+            p { class: "muted", "{status}" }
+            p { class: "meter", "Meter: {meter}" }
+            section { class: "card",
+                div { class: "label", "Balance" }
+                div { class: "balance", "{balance}" }
+            }
+            div { class: "controls",
+                input { aria_label: "Amount", value: "{amount}", oninput: move |event| amount.set(event.value()) }
                 button {
+                    class: "primary",
                     onclick: {
                         let send = send.clone();
                         move |_| match amount.read().parse::<Amount>() {
@@ -309,16 +347,16 @@ fn App() -> Element {
                 }
             }
             if let Some(text) = address() {
-                p { style: "word-break: break-all;", "Address: {text}" }
+                p { class: "wrap", "Address: {text}" }
             }
             if let Some(text) = invoice() {
-                p { style: "word-break: break-all;", "Invoice: {text}" }
+                p { class: "wrap", "Invoice: {text}" }
             }
             if let Some(svg) = qr {
-                div { dangerous_inner_html: svg }
+                div { class: "qr", dangerous_inner_html: svg }
             }
             h2 { "Movements" }
-            ul {
+            ul { class: "movements",
                 for line in movements.read().iter() {
                     li { "{line}" }
                 }

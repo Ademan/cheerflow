@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 cheerflow-service = { workspace = true }
+cheerflow-theme = { workspace = true }
 anyhow = { workspace = true }
 bark-wallet = { workspace = true }
 bitcoin = { workspace = true }
