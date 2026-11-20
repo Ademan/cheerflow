@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use anyhow::Context;
 use nostr::event::Event;
 use nostr::key::Keys;
 use nostr::types::Timestamp;
@@ -14,7 +15,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use cheerflow_proto::endpoint::Endpoint;
 
-use crate::endpoints::PublishTo;
+use crate::endpoints::{self, PublishTo};
 use crate::host;
 use crate::ledger::Credit;
 use crate::outbox::{self, Flushed};
@@ -51,6 +52,9 @@ pub enum Command {
         Box<Event>,
         oneshot::Sender<anyhow::Result<Vec<host::Rejected>>>,
     ),
+    /// Save the streamer's name in the default endpoint's settings and use
+    /// it in invoice memos from now on, answering whether it was saved.
+    SetName(String, oneshot::Sender<anyhow::Result<()>>),
     /// Answer with the wallet's balance.
     Balance(oneshot::Sender<anyhow::Result<bark::Balance>>),
     /// Act on the review queue (`cheerflow-wallet.md` §3.17), answering on
@@ -177,6 +181,13 @@ pub async fn run(
                     }
                     let _ = reply.send(published);
                 }
+                Some(Command::SetName(name, reply)) => {
+                    let saved = runner.save_name(&name);
+                    if saved.is_ok() {
+                        runner.pipeline.set_streamer(name);
+                    }
+                    let _ = reply.send(saved);
+                }
                 Some(Command::Balance(reply)) => {
                     let _ = reply.send(runner.service.wallet.balance().await);
                 }
@@ -258,6 +269,16 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             self.fail("error reply", error);
         }
         Ok(())
+    }
+
+    /// [`Command::SetName`]'s saving.
+    fn save_name(&mut self, name: &str) -> anyhow::Result<()> {
+        let ledger = &mut self.service.ledger;
+        let mut settings = ledger
+            .endpoint_settings(endpoints::DEFAULT)?
+            .context("no endpoint settings to save a name in")?;
+        settings.name = name.to_owned();
+        ledger.save_endpoint_settings(endpoints::DEFAULT, &settings, Timestamp::now())
     }
 
     /// [`Command::Publish`].

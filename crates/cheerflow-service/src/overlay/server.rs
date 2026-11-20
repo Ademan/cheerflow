@@ -200,6 +200,14 @@ impl Overlay {
         )
     }
 
+    /// The OBS URL of `instance` as a link to drag onto OBS
+    /// (`browser-source.md` §7.3): OBS makes a browser source named after
+    /// the instance, at the widget's `size` if it has one, and drops these
+    /// parameters from the URL it saves.
+    pub fn drag_url(&self, instance: &Instance, size: Option<(u32, u32)>) -> String {
+        drag_url(&self.overlay_url(instance), &instance.name, size)
+    }
+
     /// A new settings URL for `instance`, working for [`SETTINGS_LIFETIME`].
     pub fn settings_url(&self, id: &str) -> anyhow::Result<String> {
         let instance = self.instance(id)?;
@@ -956,6 +964,31 @@ fn assets_dir(shared: &Shared) -> PathBuf {
 
 /// The type of an asset, by its content (`browser-source.md` §4.5); `None`
 /// for anything not allowed, SVG included (it can carry script).
+/// `url` with OBS's drop parameters: `layer-name` and, with `size`,
+/// `layer-width` and `layer-height`. Never `layer-css`.
+pub fn drag_url(url: &str, name: &str, size: Option<(u32, u32)>) -> String {
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let mut dragged = format!("{url}{separator}layer-name={}", query_encode(name));
+    if let Some((width, height)) = size {
+        dragged.push_str(&format!("&layer-width={width}&layer-height={height}"));
+    }
+    dragged
+}
+
+/// `text` percent-encoded for a query value: everything but RFC 3986's
+/// unreserved characters.
+fn query_encode(text: &str) -> String {
+    let mut encoded = String::new();
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
 pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
     let starts = |prefix: &[u8]| bytes.starts_with(prefix);
     let at = |offset: usize, tag: &[u8]| bytes.get(offset..offset + tag.len()) == Some(tag);
@@ -1310,6 +1343,22 @@ mod tests {
 
     use super::*;
     use crate::ledger::{Identity, Ledger};
+
+    #[test]
+    fn drag_urls_carry_obs_layer_parameters() {
+        assert_eq!(
+            drag_url(
+                "http://127.0.0.1:28420/i/a/b/",
+                "Alert box (2)",
+                Some((800, 600))
+            ),
+            "http://127.0.0.1:28420/i/a/b/?layer-name=Alert%20box%20%282%29&layer-width=800&layer-height=600"
+        );
+        assert_eq!(
+            drag_url("http://x/?v=1", "Café", None),
+            "http://x/?v=1&layer-name=Caf%C3%A9"
+        );
+    }
 
     struct Fixture {
         dir: PathBuf,

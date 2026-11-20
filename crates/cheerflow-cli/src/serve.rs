@@ -18,6 +18,7 @@ use cheerflow_service::host::{self, Overlays, Running};
 use cheerflow_service::overlay::server::{DEFAULT_PORT, Event};
 use cheerflow_service::pipeline::{self, Outcome, Pipeline};
 use cheerflow_service::pool::PoolSize;
+use cheerflow_service::profile;
 use cheerflow_service::run::{Command, Report};
 use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::Service;
@@ -248,8 +249,27 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
         host::cheer_link(&args.spa_url, &published.naddr)
     );
 
+    // The profile names the streamer on the cheer page; without a name of
+    // their own, the one derived from the identity key.
+    let name = profile::effective_name(&endpoint_settings.name, &derived.identity.public_key());
+    if endpoint_settings.name.trim().is_empty() {
+        println!("Name: {name} (derived; set one with --name)");
+    }
+    let identity = derived.identity.clone();
+    let (profile_name, profile_relays) = (name.clone(), endpoint_settings.relays.clone());
+    tokio::spawn(async move {
+        match profile::publish(&identity, &profile_name, &profile_relays).await {
+            Ok(profile::Outcome::Current) => println!("Profile: already current."),
+            Ok(profile::Outcome::Published(published)) => println!(
+                "Profile published to {} relay(s).",
+                published.accepted.len()
+            ),
+            Err(error) => println!("Profile not published: {error:#}"),
+        }
+    });
+
     let settings = pipeline::Settings {
-        streamer: endpoint_settings.name.clone(),
+        streamer: name,
         ..pipeline::Settings::default()
     };
     let mut pipeline = Pipeline::new(derived.service.clone(), settings, now);

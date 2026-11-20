@@ -220,6 +220,11 @@ impl Pipeline {
         self.paused = paused;
     }
 
+    /// The streamer's name for invoice memos, from now on.
+    pub fn set_streamer(&mut self, name: String) {
+        self.settings.streamer = name;
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused
     }
