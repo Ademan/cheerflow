@@ -18,7 +18,7 @@ use cheerflow_service::host::{self, Overlays, Running};
 use cheerflow_service::keys::Derived;
 use cheerflow_service::ledger::Ledger;
 use cheerflow_service::overlay::Feeder;
-use cheerflow_service::overlay::instances::Instances;
+use cheerflow_service::overlay::instances::{Instance, Instances};
 use cheerflow_service::overlay::server::{DEFAULT_PORT, Event as OverlayEvent, Overlay};
 use cheerflow_service::overlay::store::Store;
 use cheerflow_service::overlay::widgets::{self, Registry};
@@ -58,6 +58,14 @@ pub enum Request {
     /// Change the relays, one URL per line: restarts the service, so only
     /// while paused.
     SetRelays(String),
+    /// Add an overlay of this widget type.
+    AddOverlay(String),
+    /// Remove this overlay.
+    RemoveOverlay(String),
+    /// Open this overlay's settings page in the browser.
+    OverlaySettings(String),
+    /// Send this overlay a test alert.
+    TestAlert(String),
     /// Send the recovery words, to show.
     ShowWords,
     /// The streamer says they saved the recovery words.
@@ -158,7 +166,8 @@ async fn run(
         overlay,
         mut events,
     } = host::start_overlay(datadir, DEFAULT_PORT, delivery_settings).await?;
-    send_overlays(datadir, &overlay, &updates);
+    send_overlays(datadir, &overlay, &updates).await;
+    send_widgets(datadir, &updates);
 
     let pool_size = opened.pool_size;
     let mut session = Session {
@@ -169,8 +178,14 @@ async fn run(
         after: None,
     };
     loop {
-        let ended =
-            run_session(session, (&options, &store), &mut events, requests, &updates).await?;
+        let ended = run_session(
+            session,
+            (&options, &store, &overlay),
+            &mut events,
+            requests,
+            &updates,
+        )
+        .await?;
         let Ended::Restart(restart) = ended else {
             return Ok(());
         };
@@ -235,7 +250,7 @@ struct Restart {
 /// it until it ends.
 async fn run_session(
     session: Session,
-    (options, store): (&Options, &Store),
+    (options, store, overlay): (&Options, &Store, &Overlay),
     events: &mut mpsc::Receiver<OverlayEvent>,
     requests: &mut mpsc::UnboundedReceiver<Request>,
     updates: &mpsc::UnboundedSender<Update>,
@@ -310,6 +325,7 @@ async fn run_session(
         pool_size,
         feeder,
         store,
+        overlay,
         datadir: datadir.clone(),
     };
     match account {
@@ -350,6 +366,7 @@ struct Parts<'a> {
     pool_size: PoolSize,
     feeder: Option<Feeder>,
     store: &'a Store,
+    overlay: &'a Overlay,
     datadir: PathBuf,
 }
 
@@ -404,7 +421,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
         streamlabs: parts.streamlabs,
         created_at: parts.created_at,
     };
-    let store = parts.store;
+    let (store, overlay) = (parts.store, parts.overlay);
     let datadir = parts.datadir;
     send_cheers(store, updates);
     let mut accepting = false;
@@ -433,7 +450,11 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                     let _ = updates.send(Update::Notice(notice));
                 }
             }
-            _ = balance.tick() => send_balance(&commands, updates).await,
+            _ = balance.tick() => {
+                send_balance(&commands, updates).await;
+                // Whether OBS has each overlay open changes too.
+                send_overlays(&datadir, overlay, updates).await;
+            }
             request = requests.recv() => match request {
                 Some(Request::Accept) => commands.send(Command::Accept).await?,
                 Some(Request::Pause) => commands.send(Command::Pause).await?,
@@ -466,6 +487,40 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                             break Exit::Restart(relays);
                         }
                     }
+                }
+                Some(Request::AddOverlay(widget)) => {
+                    match add_overlay(&datadir, store, &widget) {
+                        Ok(_) => send_overlays(&datadir, overlay, updates).await,
+                        Err(error) => {
+                            let _ = updates.send(Update::Notice(format!(
+                                "Couldn't add the overlay: {error:#}"
+                            )));
+                        }
+                    }
+                }
+                Some(Request::RemoveOverlay(id)) => {
+                    if let Err(error) = Instances::new(&datadir).remove(&id) {
+                        let _ = updates.send(Update::Notice(format!(
+                            "Couldn't remove the overlay: {error:#}"
+                        )));
+                    }
+                    send_overlays(&datadir, overlay, updates).await;
+                }
+                Some(Request::OverlaySettings(id)) => {
+                    let _ = updates.send(match overlay.settings_url(&id) {
+                        Ok(url) => Update::Open(url),
+                        Err(error) => Update::OverlayNote {
+                            id,
+                            note: format!("Couldn't open its settings: {error:#}"),
+                        },
+                    });
+                }
+                Some(Request::TestAlert(id)) => {
+                    let note = match overlay.test_alert(&id, serde_json::json!({})).await {
+                        Ok(()) => "Test alert sent.".to_owned(),
+                        Err(error) => format!("Couldn't send a test alert: {error:#}"),
+                    };
+                    let _ = updates.send(Update::OverlayNote { id, note });
                 }
                 Some(Request::ShowWords) => match wallet::mnemonic(&datadir) {
                     Ok(mnemonic) => {
@@ -565,28 +620,62 @@ fn create_alert(datadir: &Path, ledger: &mut Ledger, store: &Store) -> anyhow::R
     ledger.set_user_value(AlertCreatedAt, Some(Timestamp::now()))
 }
 
-/// The overlay instances, with their links for OBS.
-fn send_overlays(datadir: &Path, overlay: &Overlay, updates: &mpsc::UnboundedSender<Update>) {
+/// The overlay instances, with their links for OBS and whether OBS has
+/// them open.
+async fn send_overlays(datadir: &Path, overlay: &Overlay, updates: &mpsc::UnboundedSender<Update>) {
     let registry = Registry::new(datadir);
-    let listed = Instances::new(datadir).list().and_then(|instances| {
-        instances
+    let listed = match overlay.summary().await {
+        Ok(summaries) => summaries
             .into_iter()
-            .map(|instance| {
-                let size = registry.manifest(&instance.widget)?.and_then(|m| m.size);
+            .map(|summary| {
+                let manifest = registry.manifest(&summary.instance.widget)?;
+                let size = manifest.as_ref().and_then(|m| m.size);
+                let instance = summary.instance;
                 Ok(state::Overlay {
-                    url: overlay.overlay_url(&instance),
                     drag_url: overlay.drag_url(&instance, size),
+                    url: summary.url,
+                    widget: manifest.map_or(instance.widget.clone(), |m| m.name),
+                    pages: summary.pages,
                     id: instance.id,
                     name: instance.name,
                     size,
                 })
             })
-            .collect()
-    });
+            .collect::<anyhow::Result<Vec<_>>>(),
+        Err(error) => Err(error),
+    };
     let _ = updates.send(match listed {
         Ok(overlays) => Update::Overlays(overlays),
         Err(error) => Update::Notice(format!("Couldn't list the overlays: {error:#}")),
     });
+}
+
+/// The widget types overlays can be made from.
+fn send_widgets(datadir: &Path, updates: &mpsc::UnboundedSender<Update>) {
+    let _ = updates.send(match Registry::new(datadir).list() {
+        Ok(manifests) => Update::Widgets(
+            manifests
+                .into_iter()
+                .map(|m| state::Widget {
+                    id: m.id,
+                    name: m.name,
+                })
+                .collect(),
+        ),
+        Err(error) => Update::Notice(format!("Couldn't list the widget types: {error:#}")),
+    });
+}
+
+/// Adds an overlay of `widget` with its default settings, named after it.
+/// Its alert queue starts now, so cheers before OBS opens it still alert.
+fn add_overlay(datadir: &Path, store: &Store, widget: &str) -> anyhow::Result<Instance> {
+    let manifest = Registry::new(datadir)
+        .manifest(widget)?
+        .with_context(|| format!("no widget type {widget}"))?;
+    let instance =
+        Instances::new(datadir).create(&manifest.id, &manifest.name, manifest.defaults.clone())?;
+    store.register(&instance.id)?;
+    Ok(instance)
 }
 
 /// Publishes the profile named `name` in the background, telling the
@@ -859,6 +948,46 @@ mod tests {
         wait_for(&mut updates, "refused", |u| {
             matches!(u, Update::Saving(Saving::Failed(_)))
         });
+
+        // Overlays: add one, open its settings, test the alert box,
+        // remove the new one.
+        let alert = overlays[0].id.clone();
+        requests
+            .send(Request::AddOverlay("cheerflow.recent".to_owned()))
+            .unwrap();
+        let added = wait_for(
+            &mut updates,
+            "two overlays",
+            |u| matches!(u, Update::Overlays(list) if list.len() == 2),
+        );
+        let Update::Overlays(added) = added else {
+            unreachable!()
+        };
+        let recent = added.iter().find(|o| o.id != alert).unwrap().clone();
+        assert_eq!(recent.widget, "Recent cheers", "{recent:?}");
+        assert_eq!(recent.pages, 0);
+        requests
+            .send(Request::OverlaySettings(recent.id.clone()))
+            .unwrap();
+        wait_for(
+            &mut updates,
+            "its settings page",
+            |u| matches!(u, Update::Open(url) if url.starts_with("http://127.0.0.1:28420/s/")),
+        );
+        requests.send(Request::TestAlert(alert.clone())).unwrap();
+        wait_for(
+            &mut updates,
+            "the test alert's note",
+            |u| matches!(u, Update::OverlayNote { id, .. } if *id == alert),
+        );
+        requests
+            .send(Request::RemoveOverlay(recent.id.clone()))
+            .unwrap();
+        wait_for(
+            &mut updates,
+            "one overlay again",
+            |u| matches!(u, Update::Overlays(list) if list.len() == 1 && list[0].id == alert),
+        );
 
         // Relays: refused while accepting; paused, the service restarts on
         // them, with a new link. The second relay is never up: the

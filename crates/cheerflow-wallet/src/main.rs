@@ -91,6 +91,9 @@ input { font: inherit; color: var(--cf-text); background: var(--cf-bg); border: 
 .overlays { list-style: none; margin: 0; padding: 0; }
 .overlays li { border-top: 1px solid var(--cf-border); padding: .5rem 0; }
 .overlays li:first-child { border-top: 0; }
+.obs { color: var(--cf-muted); }
+.obs.on { color: var(--cf-secondary); }
+button.danger { color: var(--cf-danger); border-color: var(--cf-danger); }
 a.drag { display: inline-block; font-weight: 600; color: var(--cf-on-primary); background: var(--cf-secondary); border-radius: .375rem; padding: .375rem .75rem; text-decoration: none; cursor: grab; }
 ";
 
@@ -228,9 +231,8 @@ fn App() -> Element {
     let channels = use_context::<Channels>();
     let mut state = use_signal(State::default);
     let mut copied = use_signal(|| None::<bool>);
-    // What the name field holds, and the overlay whose URL was copied last.
+    // What the name field holds.
     let mut name_input = use_signal(String::new);
-    let mut copied_overlay = use_signal(|| None::<(String, bool)>);
     // The warnings before Accept are shown once per run (§3.1.1).
     let mut confirming = use_signal(|| false);
     let mut warned = use_signal(|| false);
@@ -305,6 +307,12 @@ fn App() -> Element {
                     Update::Words(Some(_)) => log("Showing the recovery words"),
                     _ => log(format!("{update:?}")),
                 }
+                if let Update::Open(url) = &update {
+                    // Dioxus opens any http(s) page the window navigates to
+                    // in the system browser, and stays where it is.
+                    let quoted = serde_json::to_string(url).unwrap_or_default();
+                    let _ = document::eval(&format!("window.location.assign({quoted})"));
+                }
                 state.write().apply(update);
             }
         }
@@ -361,16 +369,6 @@ fn App() -> Element {
             }
         }
     };
-    let copy_overlay = move |id: String, url: String| {
-        spawn(async move {
-            let quoted = serde_json::to_string(&url).unwrap_or_default();
-            let mut eval = document::eval(&format!(
-                "navigator.clipboard.writeText({quoted}).then(() => dioxus.send(true), () => dioxus.send(false))"
-            ));
-            copied_overlay.set(Some((id, eval.recv::<bool>().await.unwrap_or(false))));
-        });
-    };
-
     rsx! {
         style { {cheerflow_theme::CSS} }
         style { {STYLE} }
@@ -511,46 +509,11 @@ fn App() -> Element {
                     }
                 }
             }
-            if !current.overlays.is_empty() {
-                section { class: "card",
-                    div { class: "label", "Overlays for OBS" }
-                    p { class: "muted", "Drag a button onto OBS to add it to the current scene, or copy its URL into a new Browser source." }
-                    ul { class: "overlays",
-                        for overlay in current.overlays.iter() {
-                            li { key: "{overlay.id}",
-                                strong { "{overlay.name}" }
-                                if let Some((width, height)) = overlay.size {
-                                    span { class: "muted", " · {width}×{height}" }
-                                }
-                                div { class: "controls",
-                                    a {
-                                        class: "drag",
-                                        href: "{overlay.drag_url}",
-                                        draggable: "true",
-                                        title: "Drag onto OBS",
-                                        // A click would open the overlay in this window.
-                                        onclick: move |event| event.prevent_default(),
-                                        "Drag into OBS"
-                                    }
-                                    button {
-                                        onclick: {
-                                            let (id, url) = (overlay.id.clone(), overlay.url.clone());
-                                            move |_| copy_overlay(id.clone(), url.clone())
-                                        },
-                                        "Copy URL"
-                                    }
-                                    output {
-                                        match copied_overlay() {
-                                            Some((id, true)) if id == overlay.id => "Copied.",
-                                            Some((id, false)) if id == overlay.id => "Couldn't copy.",
-                                            _ => "",
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+            OverlaysCard {
+                overlays: current.overlays.clone(),
+                widgets: current.widgets.clone(),
+                note: current.overlay_note.clone(),
+                running,
             }
             h2 { "Recent cheers" }
             if current.cheers.is_empty() {
@@ -709,6 +672,150 @@ fn RelaysView(relays: Vec<String>, saving: Option<Saving>, running: bool, accept
                 }
                 output { role: "status",
                     {saving_status(&saving, "Saved. Your cheer link changed: copy it again.")}
+                }
+            }
+        }
+    }
+}
+
+/// The overlays for OBS: their links, whether OBS shows them, and adding,
+/// removing, setting up and testing them.
+#[component]
+fn OverlaysCard(
+    overlays: Vec<state::Overlay>,
+    widgets: Vec<state::Widget>,
+    note: Option<(String, String)>,
+    running: bool,
+) -> Element {
+    let channels = use_context::<Channels>();
+    let mut copied = use_signal(|| None::<(String, bool)>);
+    // The overlay whose removal is being confirmed.
+    let mut removing = use_signal(|| None::<String>);
+    let mut widget = use_signal(|| "cheerflow.alert".to_owned());
+    let copy = move |id: String, url: String| {
+        spawn(async move {
+            let quoted = serde_json::to_string(&url).unwrap_or_default();
+            let mut eval = document::eval(&format!(
+                "navigator.clipboard.writeText({quoted}).then(() => dioxus.send(true), () => dioxus.send(false))"
+            ));
+            copied.set(Some((id, eval.recv::<bool>().await.unwrap_or(false))));
+        });
+    };
+    let send = {
+        let requests = channels.requests.clone();
+        move |request: Request| {
+            let _ = requests.send(request);
+        }
+    };
+    rsx! {
+        section { class: "card",
+            div { class: "label", "Overlays for OBS" }
+            if overlays.is_empty() {
+                p { class: "muted", "No overlays yet: add one below." }
+            } else {
+                p { class: "muted", "Drag a button onto OBS to add it to the current scene, or copy its URL into a new Browser source." }
+            }
+            ul { class: "overlays",
+                for overlay in overlays.iter() {
+                    li { key: "{overlay.id}",
+                        strong { "{overlay.name}" }
+                        if overlay.name != overlay.widget {
+                            span { class: "muted", " ({overlay.widget})" }
+                        }
+                        if let Some((width, height)) = overlay.size {
+                            span { class: "muted", " · {width}×{height}" }
+                        }
+                        span { class: if overlay.pages > 0 { "obs on" } else { "obs" },
+                            match overlay.pages {
+                                0 => " · not open in OBS".to_owned(),
+                                1 => " · open in OBS".to_owned(),
+                                n => format!(" · open in {n} places"),
+                            }
+                        }
+                        div { class: "controls",
+                            a {
+                                class: "drag",
+                                href: "{overlay.drag_url}",
+                                draggable: "true",
+                                title: "Drag onto OBS",
+                                // A click would leave this window for the overlay.
+                                onclick: move |event| event.prevent_default(),
+                                "Drag into OBS"
+                            }
+                            button {
+                                onclick: {
+                                    let (id, url) = (overlay.id.clone(), overlay.url.clone());
+                                    move |_| copy(id.clone(), url.clone())
+                                },
+                                "Copy URL"
+                            }
+                            button {
+                                disabled: !running,
+                                onclick: {
+                                    let (send, id) = (send.clone(), overlay.id.clone());
+                                    move |_| send(Request::OverlaySettings(id.clone()))
+                                },
+                                "Settings…"
+                            }
+                            button {
+                                disabled: !running,
+                                onclick: {
+                                    let (send, id) = (send.clone(), overlay.id.clone());
+                                    move |_| send(Request::TestAlert(id.clone()))
+                                },
+                                "Test"
+                            }
+                            if removing() == Some(overlay.id.clone()) {
+                                span { "Remove it? OBS stops showing it. " }
+                                button {
+                                    class: "danger",
+                                    onclick: {
+                                        let (send, id) = (send.clone(), overlay.id.clone());
+                                        move |_| {
+                                            removing.set(None);
+                                            send(Request::RemoveOverlay(id.clone()));
+                                        }
+                                    },
+                                    "Remove"
+                                }
+                                button { onclick: move |_| removing.set(None), "Keep" }
+                            } else {
+                                button {
+                                    disabled: !running,
+                                    onclick: {
+                                        let id = overlay.id.clone();
+                                        move |_| removing.set(Some(id.clone()))
+                                    },
+                                    "Remove…"
+                                }
+                            }
+                            output {
+                                match (copied(), &note) {
+                                    (Some((id, true)), _) if id == overlay.id => "Copied.".to_owned(),
+                                    (Some((id, false)), _) if id == overlay.id => "Couldn't copy.".to_owned(),
+                                    (_, Some((id, note))) if *id == overlay.id => note.clone(),
+                                    _ => String::new(),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !widgets.is_empty() {
+                div { class: "controls",
+                    label { r#for: "widget", "Add" }
+                    select {
+                        id: "widget",
+                        onchange: move |event| widget.set(event.value()),
+                        for choice in widgets.iter() {
+                            option { value: "{choice.id}", selected: choice.id == widget(), "{choice.name}" }
+                        }
+                    }
+                    button {
+                        disabled: !running,
+                        onclick: move |_| send(Request::AddOverlay(widget())),
+                        "Add overlay"
+                    }
                 }
             }
         }

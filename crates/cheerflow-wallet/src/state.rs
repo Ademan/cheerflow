@@ -91,6 +91,17 @@ pub struct Overlay {
     pub url: String,
     /// The OBS URL with OBS's `layer-*` parameters, to drag onto OBS.
     pub drag_url: String,
+    /// The widget type's name, e.g. "Alert box".
+    pub widget: String,
+    /// OBS pages showing it now.
+    pub pages: usize,
+}
+
+/// A widget type an overlay can be made from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Widget {
+    pub id: String,
+    pub name: String,
 }
 
 /// How saving the settings went.
@@ -144,6 +155,10 @@ pub struct State {
     pub relays: Vec<String>,
     /// The last attempt to change the relays.
     pub relays_saving: Option<Saving>,
+    /// The widget types installed.
+    pub widgets: Vec<Widget>,
+    /// What the last overlay action did: (the overlay's id, what to say).
+    pub overlay_note: Option<(String, String)>,
 }
 
 /// A change to what the window shows.
@@ -161,6 +176,14 @@ pub enum Update {
     /// Show the recovery words, or hide them (`None`).
     Words(Option<Vec<String>>),
     Overlays(Vec<Overlay>),
+    Widgets(Vec<Widget>),
+    /// What an overlay action did, for that overlay.
+    OverlayNote {
+        id: String,
+        note: String,
+    },
+    /// Open this in the system browser.
+    Open(String),
     Settings(Form),
     Saving(Saving),
     Relays(Vec<String>),
@@ -201,6 +224,10 @@ impl State {
             }
             Update::Words(words) => self.words = words,
             Update::Overlays(overlays) => self.overlays = overlays,
+            Update::Widgets(widgets) => self.widgets = widgets,
+            Update::OverlayNote { id, note } => self.overlay_note = Some((id, note)),
+            // The window acts on it; nothing to keep.
+            Update::Open(_) => {}
             Update::Settings(form) => self.settings = Some(form),
             Update::Saving(saving) => self.saving = Some(saving),
             Update::Relays(relays) => self.relays = relays,
