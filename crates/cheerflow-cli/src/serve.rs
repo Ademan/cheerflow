@@ -11,51 +11,24 @@ use std::time::Duration;
 use anyhow::Context;
 use cheerflow_proto::amount::{Amount, Denomination, Limit, LimitKind};
 use cheerflow_proto::currency::Currency;
-use cheerflow_proto::endpoint::Endpoint;
-use cheerflow_proto::method::Method;
 use cheerflow_rates::{Http, Oracle, Source, Timing};
-use cheerflow_service::credit::VTXO_LIMITS;
 use cheerflow_service::delivery::{self, ALERT_AGE};
-use cheerflow_service::endpoints::{self, EndpointSettings, PublishTo};
-use cheerflow_service::keys;
-use cheerflow_service::overlay::Feeder;
-use cheerflow_service::overlay::server::{self as overlay_server, DEFAULT_PORT, Event, Overlay};
-use cheerflow_service::overlay::store::Store;
+use cheerflow_service::endpoints::{self, EndpointSettings};
+use cheerflow_service::host::{self, Overlays, Running};
+use cheerflow_service::overlay::server::{DEFAULT_PORT, Event};
 use cheerflow_service::pipeline::{self, Outcome, Pipeline};
 use cheerflow_service::pool::PoolSize;
-use cheerflow_service::relay::Relays;
-use cheerflow_service::run::{self, Command, Report};
+use cheerflow_service::run::{Command, Report};
 use cheerflow_service::sink::{Delivery, MockSink, Sink};
-use cheerflow_service::startup::{self, Service};
+use cheerflow_service::startup::Service;
 use cheerflow_service::streamlabs::{self, Account, Credentials, Streamlabs};
-use cheerflow_service::wallet::{self, RegtestStack, Setup};
+use cheerflow_service::wallet::{RegtestStack, Setup};
 use nostr::key::Keys;
-use nostr::nips::nip19::{Nip19Coordinate, ToBech32};
-use nostr::prelude::SignEvent;
+use nostr::nips::nip19::ToBech32;
 use nostr::types::{RelayUrl, Timestamp};
 use tokio::io::AsyncBufReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-
-/// The installation's account and its service key's rotation: always the
-/// first until restores look for theirs (`cheerflow-wallet.md` §3.1).
-const ACCOUNT: u32 = 0;
-const ROTATION: u32 = 0;
-
-/// How long a published endpoint is valid (§3.16).
-const ENDPOINT_LIFETIME: u64 = 30 * 24 * 60 * 60;
-
-/// The message and name limits (`browser-source.md` §6.5): Streamlabs' own
-/// while it is connected, longer otherwise (proposed values).
-const STREAMLABS_MAX_LEN_MESSAGE: u32 = 255;
-const STREAMLABS_MAX_LEN_NAME: u32 = 25;
-const MAX_LEN_MESSAGE: u32 = 500;
-const MAX_LEN_NAME: u32 = 50;
-
-/// The most addresses the pool keeps free (§3.16), within half the gap
-/// limit, and how many it derives at a time.
-const POOL_TARGET: u32 = 1_000;
-const POOL_BATCH: u32 = 10;
 
 /// Where `contrib/regtest/regtest up` describes the stack.
 const DEFAULT_REGTEST_ENV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/regtest/env");
@@ -229,28 +202,20 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
     };
     let (setup, default_relay) = if args.regtest {
         let stack = RegtestStack::read(&args.regtest_env)?;
-        let setup = stack.setup();
-        if wallet::mnemonic(datadir).is_err() {
-            drop(wallet::create_with(datadir, &setup).await?);
-            println!("Created a regtest wallet in {}", datadir.display());
-        }
         println!("Regtest: Ark server {}, relay {}", stack.ark, stack.relay);
-        (setup, Some(RelayUrl::parse(&stack.relay)?))
+        (stack.setup(), Some(RelayUrl::parse(&stack.relay)?))
     } else {
         (Setup::signet(), None)
     };
 
-    let derived = keys::derive(
-        &cheerflow_service::wallet::mnemonic(datadir)?,
-        setup.network,
-        ACCOUNT,
-        ROTATION,
-    )?;
-    let gap_limit = setup.config.vtxo_key_gap_limit;
-    let pool_size = PoolSize::new(POOL_TARGET.min(gap_limit / 2), POOL_BATCH, gap_limit)?;
-    let (mut service, repairs) =
-        startup::start(datadir, &setup, derived.service.public_key(), pool_size).await?;
-    println!("Started: {repairs:?}");
+    // Only a regtest wallet is created here; on signet, `create` first.
+    let opened = host::open(datadir, &setup, args.regtest).await?;
+    if opened.created {
+        println!("Created a regtest wallet in {}", datadir.display());
+    }
+    let mut service = opened.service;
+    let derived = opened.keys;
+    println!("Started: {:?}", opened.repairs);
     println!("Service key: {}", derived.service.public_key());
     println!("Identity: {}", derived.identity.public_key().to_bech32()?);
 
@@ -264,82 +229,50 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
         println!("Saved the endpoint settings.");
     }
     print_settings(&endpoint_settings);
-    let EndpointSettings {
-        currency,
-        name,
-        limits,
-        relays,
-    } = endpoint_settings;
-    let endpoint = Endpoint {
-        identity: derived.identity.public_key(),
-        created_at: now,
-        identifier: String::new(),
-        service: derived.service.public_key(),
-        relays: relays.clone(),
-        methods: vec![Method::Lightning, Method::Ark],
-        limits,
-        min_vtxo: Some(VTXO_LIMITS.min),
-        max_vtxos: VTXO_LIMITS.max,
-        currency: currency.map(Denomination::Fiat),
-        max_len_message: Some(if args.streamlabs {
-            STREAMLABS_MAX_LEN_MESSAGE
+    let published =
+        host::publish_endpoint(&mut service, &derived, &endpoint_settings, args.streamlabs).await?;
+    for rejected in &published.rejected {
+        let unlisted = if rejected.listed {
+            ""
         } else {
-            MAX_LEN_MESSAGE
-        }),
-        max_len_name: Some(if args.streamlabs {
-            STREAMLABS_MAX_LEN_NAME
-        } else {
-            MAX_LEN_NAME
-        }),
-        pow: None,
-        expiration: Some(Timestamp::from_secs(now.as_secs() + ENDPOINT_LIFETIME)),
-        description: String::new(),
-    };
-    let event = derived.identity.sign_event(endpoint.to_unsigned())?;
-    let publish_to = service.ledger.endpoint_publish_to(endpoints::DEFAULT)?;
-    let took = publish_endpoint(&derived.service, &event, &publish_to).await?;
-    service
-        .ledger
-        .endpoint_published(endpoints::DEFAULT, &took, Timestamp::now())?;
-    let naddr = Nip19Coordinate::new(endpoint.coordinate(), relays.clone()).to_bech32()?;
-    println!("Endpoint: {naddr}");
-    println!("Cheer link: {}", cheer_link(&args.spa_url, &naddr));
+            " (no longer listed)"
+        };
+        println!(
+            "Endpoint not published to {}{unlisted}: {}",
+            rejected.relay, rejected.reason
+        );
+    }
+    println!("Endpoint: {}", published.naddr);
+    println!(
+        "Cheer link: {}",
+        host::cheer_link(&args.spa_url, &published.naddr)
+    );
 
     let settings = pipeline::Settings {
-        streamer: name,
+        streamer: endpoint_settings.name.clone(),
         ..pipeline::Settings::default()
     };
     let mut pipeline = Pipeline::new(derived.service.clone(), settings, now);
-    pipeline.add_endpoint(&event)?;
+    pipeline.add_endpoint(&published.event)?;
     let rates = Oracle::new(Http::new()?, Source::native_defaults(), Timing::default());
     let settings = delivery::Settings {
-        currency,
+        currency: endpoint_settings.currency,
         alert_age: ALERT_AGE,
         salt: derived.salt,
     };
     let overlay = if args.no_overlay {
         None
     } else {
-        let ledger = datadir.join(cheerflow_service::startup::LEDGER_FILE);
-        let last = Store::open(&ledger)?.last_seq()?;
-        let (feeder, feed, status) = Feeder::new(settings.clone(), last);
-        let (events, event_receiver) = mpsc::channel(32);
-        let config = overlay_server::Config {
-            datadir: datadir.to_owned(),
-            ledger,
-            port: args.overlay_port,
-            alert_age: ALERT_AGE,
-        };
-        let overlay = Overlay::start(config, feed, status, events).await?;
-        println!("Overlay on http://{}", overlay.addr);
-        crate::overlay::command(&overlay, datadir, "overlay").await;
-        Some((feeder, overlay, event_receiver))
+        let overlays = host::start_overlay(datadir, args.overlay_port, settings.clone()).await?;
+        println!("Overlay on http://{}", overlays.overlay.addr);
+        crate::overlay::command(&overlays.overlay, datadir, "overlay").await;
+        Some(overlays)
     };
     let parts = Parts {
         service,
         keys: derived.service,
         pipeline,
-        pool_size,
+        pool_size: opened.pool_size,
         accept: args.accept,
         datadir: datadir.to_owned(),
         overlay,
@@ -382,7 +315,7 @@ struct Parts {
     pool_size: PoolSize,
     accept: bool,
     datadir: std::path::PathBuf,
-    overlay: Option<(Feeder, Overlay, mpsc::Receiver<Event>)>,
+    overlay: Option<Overlays>,
 }
 
 /// Runs the service, taking commands from stdin, until it stops.
@@ -393,13 +326,19 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
     delivery: Delivery<S>,
     mut after_report: impl FnMut(&Report),
 ) -> anyhow::Result<()> {
-    let (commands, command_receiver) = mpsc::channel(8);
-    let (report_sender, mut reports) = mpsc::channel(256);
     let (feeder, overlay, mut events) = match parts.overlay {
-        Some((feeder, overlay, events)) => (Some(feeder), Some(overlay), Some(events)),
+        Some(overlays) => (
+            Some(overlays.feeder),
+            Some(overlays.overlay),
+            Some(overlays.events),
+        ),
         None => (None, None, None),
     };
-    let mut running = tokio::spawn(run::run(
+    let Running {
+        commands,
+        mut reports,
+        task: mut running,
+    } = host::spawn(
         parts.service,
         parts.keys,
         parts.pipeline,
@@ -407,9 +346,7 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
         delivery,
         feeder,
         parts.pool_size,
-        command_receiver,
-        report_sender,
-    ));
+    );
     if parts.accept {
         commands.send(Command::Accept).await?;
     }
@@ -615,38 +552,6 @@ fn print_settings(settings: &EndpointSettings) {
     );
 }
 
-/// Publishes the endpoint to its relays before the service starts listening
-/// there, so viewers can find it, and to relays it no longer lists, so old
-/// links find it too. At least one listed relay must take it. Returns the
-/// relays that did.
-async fn publish_endpoint(
-    service: &Keys,
-    event: &nostr::event::Event,
-    to: &PublishTo,
-) -> anyhow::Result<Vec<RelayUrl>> {
-    let all: Vec<RelayUrl> = to.listed.iter().chain(&to.removed).cloned().collect();
-    let client = Relays::connect(service, &all, Timestamp::now()).await?;
-    let published = client.publish(event, &all).await;
-    client.shutdown().await;
-    let published = published?;
-    for (relay, reason) in &published.rejected {
-        let unlisted = if to.removed.contains(relay) {
-            " (no longer listed)"
-        } else {
-            ""
-        };
-        println!("Endpoint not published to {relay}{unlisted}: {reason}");
-    }
-    if !published
-        .accepted
-        .iter()
-        .any(|relay| to.listed.contains(relay))
-    {
-        anyhow::bail!("none of the endpoint's relays took it");
-    }
-    Ok(published.accepted.into_iter().collect())
-}
-
 fn print_report(report: &Report) {
     let now = Timestamp::now();
     match report {
@@ -699,10 +604,4 @@ fn print_report(report: &Report) {
         }
         Report::Failed { task, error } => println!("[{now}] {task} failed: {error}"),
     }
-}
-
-/// The link viewers open: the page at `base` with the endpoint's naddr.
-fn cheer_link(base: &str, naddr: &str) -> String {
-    let separator = if base.contains('?') { '&' } else { '?' };
-    format!("{base}{separator}e={naddr}")
 }
