@@ -27,8 +27,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use clap::Parser;
-use cheerflow_service::host;
-use cheerflow_service::wallet::{RegtestStack, Setup};
+use cheerflow_service::wallet::{self, Network, RegtestStack, Setup};
 use dioxus::desktop::tao::event::{Event, WindowEvent};
 use dioxus::desktop::trayicon::menu::{Menu, MenuId, MenuItem};
 use dioxus::desktop::trayicon::{TrayIcon, TrayIconBuilder};
@@ -117,19 +116,23 @@ fn log(line: impl std::fmt::Display) {
 #[derive(Parser)]
 struct Cli {
     /// Wallet directory [default: the platform's data directory, then
-    /// cheerflow/signet; with --regtest, one in the stack's data directory]
+    /// cheerflow/<network>; with --regtest, one in the stack's data directory]
     #[arg(long)]
     datadir: Option<PathBuf>,
-    /// Run on the local regtest stack (`contrib/regtest`) rather than
-    /// signet, with its relay
+    /// The network: signet or bitcoin (mainnet). Everything network-specific
+    /// (Ark server, chain source, data directory, cheer page) follows from it
+    #[arg(long, default_value_t = wallet::DEFAULT_NETWORK, conflicts_with = "regtest")]
+    network: Network,
+    /// Run on the local regtest stack (`contrib/regtest`), with its relay
     #[arg(long)]
     regtest: bool,
     /// The regtest stack's env file, written by `regtest up`
     #[arg(long, default_value = DEFAULT_REGTEST_ENV, value_name = "FILE")]
     regtest_env: PathBuf,
-    /// Where the cheer page is hosted, for the cheer link
-    #[arg(long, default_value = host::DEV_SPA_URL)]
-    spa_url: String,
+    /// Where the cheer page is hosted, for the cheer link, built for the same
+    /// network [default: the network's; `dx serve`'s with --regtest]
+    #[arg(long)]
+    spa_url: Option<String>,
 }
 
 /// Shared with the UI through Dioxus's context. The update receiver is taken
@@ -187,13 +190,17 @@ fn options(cli: Cli) -> anyhow::Result<Options> {
         let datadir = env.parent().unwrap_or(Path::new(".")).join("data").join("cheerflow-app");
         (stack.setup(), Some(vec![RelayUrl::parse(&stack.relay)?]), datadir)
     } else {
-        (Setup::signet(), None, cheerflow_service::wallet::default_datadir()?)
+        (Setup::new(cli.network)?, None, wallet::default_datadir(cli.network)?)
+    };
+    let spa_url = match cli.spa_url {
+        Some(url) => url,
+        None => wallet::profile(setup.network)?.spa_url.to_owned(),
     };
     Ok(Options {
         datadir: cli.datadir.unwrap_or(default_datadir),
         setup,
         relays,
-        spa_url: cli.spa_url,
+        spa_url,
         risk: Arc::default(),
     })
 }
