@@ -6,6 +6,7 @@
 use cheerflow_proto::amount::{Amount, Limit, LimitKind};
 use cheerflow_proto::currency::Currency;
 use cheerflow_service::endpoints::EndpointSettings;
+use cheerflow_service::refresh::Thresholds;
 use nostr::types::RelayUrl;
 
 /// The longest name the streamer can set, in characters.
@@ -143,6 +144,26 @@ pub fn parse_relays(text: &str) -> Result<Vec<RelayUrl>, String> {
     Ok(relays)
 }
 
+/// The refresh thresholds from the form's two fields, in sats, or what's
+/// wrong with them, for the streamer.
+pub fn parse_thresholds(on_pause: &str, while_accepting: &str) -> Result<Thresholds, String> {
+    let read = |text: &str, which: &str| {
+        let digits: String = text
+            .chars()
+            .filter(|c| !matches!(c, ',' | ' ' | '_'))
+            .collect();
+        digits
+            .parse::<u64>()
+            .map_err(|_| format!("The threshold {which} is a whole number of sats."))
+    };
+    let thresholds = Thresholds {
+        on_pause: read(on_pause, "when paused")?,
+        while_accepting: read(while_accepting, "while accepting")?,
+    };
+    thresholds.check()?;
+    Ok(thresholds)
+}
+
 /// The currency choices: [`BTC`], then every ISO 4217 currency by code.
 pub fn currency_choices() -> Vec<String> {
     std::iter::once(BTC.to_owned())
@@ -232,6 +253,18 @@ mod tests {
             .map(|n| format!("wss://r{n}.example\n"))
             .collect();
         assert!(parse_relays(&many).is_err(), "too many");
+    }
+
+    #[test]
+    fn reads_thresholds() {
+        let thresholds = parse_thresholds("10,000", " 250000 ").unwrap();
+        assert_eq!(
+            (thresholds.on_pause, thresholds.while_accepting),
+            (10_000, 250_000)
+        );
+        assert!(parse_thresholds("ten", "250000").is_err());
+        assert!(parse_thresholds("300000", "250000").is_err(), "backwards");
+        assert!(parse_thresholds("10", "250000").is_err(), "too low");
     }
 
     #[test]

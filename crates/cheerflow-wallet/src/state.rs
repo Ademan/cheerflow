@@ -2,6 +2,7 @@
 //! from the Dioxus code so it's tested natively.
 
 use cheerflow_service::overlay::server::Event as OverlayEvent;
+use cheerflow_service::refresh::Thresholds;
 use cheerflow_service::review::{Candidate, Item};
 use cheerflow_service::run::Report;
 use serde_json::Value;
@@ -166,6 +167,16 @@ pub struct State {
     pub candidates: Option<Vec<Candidate>>,
     /// What the last review action did.
     pub review_note: Option<String>,
+    /// Sats received out of round: (waiting for a refresh, refreshing).
+    pub out_of_round: Option<(u64, u64)>,
+    /// When they're refreshed (`cheerflow-wallet.md` §3.12).
+    pub thresholds: Option<Thresholds>,
+    /// The last attempt to change the thresholds.
+    pub refresh_saving: Option<Saving>,
+    /// Quit was asked for while something's pending: why to wait.
+    pub quitting: Option<Vec<String>>,
+    /// Quitting once nothing's pending.
+    pub quit_when_done: bool,
 }
 
 /// A change to what the window shows.
@@ -192,6 +203,12 @@ pub enum Update {
     /// Open this in the system browser.
     Open(String),
     Review(Vec<Item>),
+    OutOfRound {
+        waiting: u64,
+        refreshing: u64,
+    },
+    Thresholds(Thresholds),
+    RefreshSaving(Saving),
     Candidates(Vec<Candidate>),
     ReviewNote(String),
     Settings(Form),
@@ -239,6 +256,12 @@ impl State {
             // The window acts on it; nothing to keep.
             Update::Open(_) => {}
             Update::Review(items) => self.review = items,
+            Update::OutOfRound {
+                waiting,
+                refreshing,
+            } => self.out_of_round = Some((waiting, refreshing)),
+            Update::Thresholds(thresholds) => self.thresholds = Some(thresholds),
+            Update::RefreshSaving(saving) => self.refresh_saving = Some(saving),
             Update::Candidates(candidates) => self.candidates = Some(candidates),
             Update::ReviewNote(note) => self.review_note = Some(note),
             Update::Settings(form) => self.settings = Some(form),
@@ -311,6 +334,13 @@ pub fn from_report(report: &Report) -> Vec<Update> {
             },
             if new.len() == 1 { "it" } else { "them" }
         ))],
+        Report::OutOfRound {
+            waiting,
+            refreshing,
+        } => vec![Update::OutOfRound {
+            waiting: *waiting,
+            refreshing: *refreshing,
+        }],
         Report::Endpoint { rejected } if !rejected.is_empty() => {
             let relays: Vec<&str> = rejected.iter().map(|r| r.relay.as_str()).collect();
             vec![Update::Notice(format!(

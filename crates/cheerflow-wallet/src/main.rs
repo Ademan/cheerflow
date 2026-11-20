@@ -12,6 +12,7 @@
 //!
 //! Usage: `cheerflow-wallet [--datadir DIR] [--regtest] [--spa-url URL]`.
 
+mod quit;
 mod review;
 mod service;
 mod settings;
@@ -39,6 +40,7 @@ use dioxus::prelude::*;
 use nostr::types::RelayUrl;
 use tokio::sync::mpsc;
 
+use crate::quit::Risk;
 use crate::service::{Options, Request, STOP_TIMEOUT};
 use crate::settings::{BTC, Form, MAX_NAME, currency_choices};
 use crate::state::{Phase, Saving, State, Update, group};
@@ -82,6 +84,7 @@ button.primary:hover { filter: brightness(1.08); }
 .settings input, .settings select, .settings textarea { display: block; width: 100%; box-sizing: border-box; margin-top: .25rem; }
 textarea { font: inherit; font-size: .9rem; color: var(--cf-text); background: var(--cf-bg); border: 1px solid var(--cf-border-strong); border-radius: .375rem; padding: .375rem .5rem; resize: vertical; }
 select { font: inherit; color: var(--cf-text); background: var(--cf-bg); border: 1px solid var(--cf-border-strong); border-radius: .375rem; padding: .375rem .5rem; }
+.warning-text { color: var(--cf-warning); }
 .hint { font-size: .8rem; color: var(--cf-muted); margin: .25rem 0 0; }
 .header-action { margin-left: auto; margin-top: 0; }
 button.attention { border-color: var(--cf-warning); color: var(--cf-warning); }
@@ -135,6 +138,9 @@ struct Cli {
 struct Channels {
     requests: mpsc::UnboundedSender<Request>,
     updates: Arc<Mutex<Option<mpsc::UnboundedReceiver<Update>>>>,
+    /// What quitting now would leave undone, kept current by the service
+    /// thread.
+    risk: Arc<Mutex<Risk>>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -148,10 +154,12 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let options = options(cli)?;
     log(format!("Opening the wallet in {}", options.datadir.display()));
+    let risk = options.risk.clone();
     let (requests, updates) = service::start(options);
     let channels = Channels {
         requests,
         updates: Arc::new(Mutex::new(Some(updates))),
+        risk,
     };
 
     // Always hide on close; the close handler in `App` quits instead when
@@ -186,6 +194,7 @@ fn options(cli: Cli) -> anyhow::Result<Options> {
         setup,
         relays,
         spa_url: cli.spa_url,
+        risk: Arc::default(),
     })
 }
 
@@ -232,6 +241,11 @@ fn quit(requests: &mpsc::UnboundedSender<Request>) -> ! {
         Err(std_mpsc::RecvTimeoutError::Timeout) => log("The service didn't stop in time; exiting anyway"),
     }
     std::process::exit(0);
+}
+
+/// [`quit`] for an event handler, which must return `()`, not `!`.
+fn quit_now(requests: &mpsc::UnboundedSender<Request>) {
+    quit(requests)
 }
 
 /// What the window shows.
@@ -282,8 +296,28 @@ fn App() -> Element {
             }
         });
     }
+    // Quit, unless something's pending: then the window shows why, and
+    // the streamer chooses (§2.4). Read from the service thread's copy,
+    // current even while the window is hidden and Dioxus runs no tasks.
+    let ask_to_quit = {
+        let (risk, requests, desktop) = (channels.risk.clone(), channels.requests.clone(), window());
+        let focus_pending = focus_pending.clone();
+        Rc::new(move || {
+            let reasons = risk.lock().unwrap().reasons();
+            if reasons.is_empty() {
+                quit(&requests);
+            }
+            log("Quit asked while something's pending; asking first");
+            desktop.window.set_visible(true);
+            focus_pending.set(true);
+            // A copy: signals are handles, and this keeps the closure `Fn`.
+            let mut state = state;
+            state.write().quitting = Some(reasons);
+        })
+    };
     {
-        let (tray, requests, desktop) = (tray.clone(), channels.requests.clone(), window());
+        let (tray, desktop) = (tray.clone(), window());
+        let ask_to_quit = ask_to_quit.clone();
         // Not use_tray_menu_event_handler: muda keeps only the first event
         // handler set, and Dioxus sets its menu bar's first, so tray menu
         // clicks arrive as muda menu events (Dioxus 0.7.10).
@@ -293,19 +327,19 @@ fn App() -> Element {
                 desktop.window.set_visible(true);
                 focus_pending.set(true);
             } else if event.id == tray.quit {
-                quit(&requests);
+                ask_to_quit();
             }
         });
         use_tray_icon_event_handler(|_| {});
     }
     {
-        let (has_tray, requests) = (tray.is_some(), channels.requests.clone());
+        let has_tray = tray.is_some();
         use_wry_event_handler(move |event, _| {
             if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
                 if has_tray {
                     log("Window hidden; the service keeps running");
                 } else {
-                    quit(&requests);
+                    ask_to_quit();
                 }
             }
         });
@@ -407,6 +441,46 @@ fn App() -> Element {
                     }
                 }
             }
+            if let Some(reasons) = &current.quitting {
+                section { class: "card attention", role: "alertdialog", aria_label: "Quit Cheerflow?",
+                    h2 { "Quit Cheerflow?" }
+                    ul { class: "warnings",
+                        for reason in reasons.iter() {
+                            li { "{reason}" }
+                        }
+                    }
+                    p { class: "muted", "\"Quit when done\" pauses cheers and quits by itself once nothing's pending." }
+                    div { class: "controls",
+                        button {
+                            class: "primary",
+                            onclick: { let requests = requests.clone(); move |_| {
+                                let _ = requests.send(Request::QuitWhenDone);
+                                let mut current = state.write();
+                                current.quitting = None;
+                                current.quit_when_done = true;
+                            } },
+                            "Quit when done"
+                        }
+                        button {
+                            class: "danger",
+                            onclick: { let requests = requests.clone(); move |_| quit_now(&requests) },
+                            "Quit now"
+                        }
+                        button { onclick: move |_| state.write().quitting = None, "Keep running" }
+                    }
+                }
+            }
+            if current.quit_when_done {
+                section { class: "card attention", role: "status",
+                    p { "Cheers are paused, and Cheerflow quits once nothing's pending." }
+                    div { class: "controls",
+                        button {
+                            onclick: { let requests = requests.clone(); move |_| quit_now(&requests) },
+                            "Quit now"
+                        }
+                    }
+                }
+            }
             if view() == View::Review {
                 ReviewView {
                     items: current.review.clone(),
@@ -419,6 +493,11 @@ fn App() -> Element {
                 SettingsView {
                     settings: current.settings.clone(),
                     saving: current.saving.clone(),
+                    running,
+                }
+                RefreshView {
+                    thresholds: current.thresholds,
+                    saving: current.refresh_saving.clone(),
                     running,
                 }
                 RelaysView {
@@ -538,6 +617,22 @@ fn App() -> Element {
                     div { class: "balance", "{group(balance.spendable)} sats" }
                     if balance.incoming > 0 {
                         div { class: "muted", "{group(balance.incoming)} sats arriving" }
+                    }
+                    match (current.out_of_round, current.thresholds) {
+                        (Some((_, refreshing)), _) if refreshing > 0 => rsx! {
+                            div { class: "muted", "Refreshing {group(refreshing)} sats in the next Ark round" }
+                        },
+                        (Some((waiting, _)), Some(thresholds)) if waiting > thresholds.on_pause => rsx! {
+                            div { class: "warning-text",
+                                "{group(waiting)} sats wait for a refresh: Cheerflow refreshes them when you pause"
+                                if waiting <= thresholds.while_accepting { ", or above {group(thresholds.while_accepting)} sats" }
+                                "."
+                            }
+                        },
+                        (Some((waiting, _)), _) if waiting > 0 => rsx! {
+                            div { class: "muted", "{group(waiting)} sats wait for a refresh" }
+                        },
+                        _ => rsx! {},
                     }
                 }
             }
@@ -997,6 +1092,56 @@ fn ReviewView(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/// When funds received out of round are refreshed (§3.12).
+#[component]
+fn RefreshView(
+    thresholds: Option<cheerflow_service::refresh::Thresholds>,
+    saving: Option<Saving>,
+    running: bool,
+) -> Element {
+    let channels = use_context::<Channels>();
+    let Some(thresholds) = thresholds else {
+        return rsx! {};
+    };
+    let mut on_pause = use_signal(|| thresholds.on_pause.to_string());
+    let mut while_accepting = use_signal(|| thresholds.while_accepting.to_string());
+    let requests = channels.requests.clone();
+    let save = move |event: FormEvent| {
+        event.prevent_default();
+        let _ = requests.send(Request::SetRefresh(on_pause(), while_accepting()));
+    };
+    let changed = on_pause() != thresholds.on_pause.to_string()
+        || while_accepting() != thresholds.while_accepting.to_string();
+    let in_progress = saving == Some(Saving::InProgress);
+    rsx! {
+        form { class: "card settings", onsubmit: save,
+            h2 { "Refreshing" }
+            p { class: "hint",
+                "Payments from other Ark users and Lightning payments are fully yours once an Ark round refreshes them, which costs a fee. "
+                "Cheerflow refreshes them when you pause above the first amount, and while you accept cheers above the second."
+            }
+            label { r#for: "on-pause", "When paused, above (sats)" }
+            input {
+                id: "on-pause",
+                inputmode: "numeric",
+                value: "{on_pause}",
+                oninput: move |event| on_pause.set(event.value()),
+            }
+            label { r#for: "while-accepting", "While accepting, above (sats)" }
+            input {
+                id: "while-accepting",
+                inputmode: "numeric",
+                value: "{while_accepting}",
+                oninput: move |event| while_accepting.set(event.value()),
+            }
+            div { class: "controls",
+                button { class: "primary", r#type: "submit", disabled: !running || in_progress || !changed, "Save" }
+                output { role: "status", {saving_status(&saving, "Saved.")} }
             }
         }
     }

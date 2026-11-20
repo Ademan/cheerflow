@@ -5,8 +5,8 @@
 //! two channels: requests in, [`Update`]s out.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -25,17 +25,21 @@ use cheerflow_service::overlay::widgets::{self, Registry};
 use cheerflow_service::pipeline::{self, Pipeline};
 use cheerflow_service::pool::PoolSize;
 use cheerflow_service::profile;
+use cheerflow_service::refresh::Thresholds;
 use cheerflow_service::review::{Action, Answer};
 use cheerflow_service::run::{self, Command, NewSettings, Report};
 use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::{LEDGER_FILE, Service};
 use cheerflow_service::streamlabs::{self, Account, Streamlabs};
-use cheerflow_service::user_value::{AlertCreatedAt, WordsSavedAt};
+use cheerflow_service::user_value::{
+    AlertCreatedAt, RefreshOnPause, RefreshWhileAccepting, WordsSavedAt,
+};
 use cheerflow_service::wallet::{self, Setup};
 use nostr::key::Keys;
 use nostr::types::{RelayUrl, Timestamp};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::quit::Risk;
 use crate::settings::{self, Form};
 use crate::state::{self, Balance, Cheer, Name, Saving, Update};
 
@@ -69,6 +73,11 @@ pub enum Request {
     TestAlert(String),
     /// Act on the review queue (§3.17).
     Review(Action),
+    /// Set the refresh thresholds, in sats as typed: when paused, while
+    /// accepting.
+    SetRefresh(String, String),
+    /// Pause, then quit once nothing's pending (refreshes, claims).
+    QuitWhenDone,
     /// Send the recovery words, to show.
     ShowWords,
     /// The streamer says they saved the recovery words.
@@ -88,6 +97,9 @@ pub struct Options {
     pub relays: Option<Vec<RelayUrl>>,
     /// Where the cheer page is, for the cheer link.
     pub spa_url: String,
+    /// What quitting now would leave undone, kept current here for the
+    /// tray's Quit.
+    pub risk: Arc<Mutex<Risk>>,
 }
 
 /// Starts the service thread. The thread isn't joined: quitting waits for
@@ -277,6 +289,9 @@ async fn run_session(
     };
     let _ = updates.send(Update::Name(name.clone()));
     let _ = updates.send(Update::Settings(Form::from_settings(&settings)));
+    let thresholds = Thresholds::read(&service.ledger)?;
+    let _ = updates.send(Update::Thresholds(thresholds));
+    options.risk.lock().unwrap().lower = thresholds.on_pause;
     let _ = updates.send(Update::Relays(
         settings
             .relays
@@ -329,6 +344,7 @@ async fn run_session(
         feeder,
         store,
         overlay,
+        risk: options.risk.clone(),
         datadir: datadir.clone(),
     };
     match account {
@@ -370,6 +386,7 @@ struct Parts<'a> {
     feeder: Option<Feeder>,
     store: &'a Store,
     overlay: &'a Overlay,
+    risk: Arc<Mutex<Risk>>,
     datadir: PathBuf,
 }
 
@@ -392,6 +409,8 @@ enum Exit {
     Quit(Option<std_mpsc::Sender<()>>),
     /// The streamer changed the relays.
     Restart(Vec<RelayUrl>),
+    /// Quit asked to wait until nothing was pending, and nothing is.
+    QuitDone,
 }
 
 /// Runs the loop, passing the window's requests on and its reports back,
@@ -426,6 +445,8 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
     };
     let (store, overlay) = (parts.store, parts.overlay);
     let datadir = parts.datadir;
+    let risk = parts.risk;
+    let mut quit_when_done = false;
     send_cheers(store, updates);
     send_review(&commands, updates).await;
     let mut accepting = false;
@@ -438,12 +459,17 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                 if let Report::Status { accepting: now, .. } = &report {
                     accepting = *now;
                 }
+                if let Report::OutOfRound { waiting, refreshing } = &report {
+                    let mut risk = risk.lock().unwrap();
+                    risk.waiting = *waiting;
+                    risk.refreshing = *refreshing;
+                }
                 for update in state::from_report(&report) {
                     let _ = updates.send(update);
                 }
                 let (balance, cheers) = state::refreshes(&report);
                 if balance {
-                    send_balance(&commands, updates).await;
+                    send_balance(&commands, updates, &risk).await;
                 }
                 if cheers {
                     send_cheers(store, updates);
@@ -458,7 +484,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                 }
             }
             _ = balance.tick() => {
-                send_balance(&commands, updates).await;
+                send_balance(&commands, updates, &risk).await;
                 // Whether OBS has each overlay open changes too, and credits
                 // join the queue after an hour waiting for a rate.
                 send_overlays(&datadir, overlay, updates).await;
@@ -532,6 +558,33 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                     let _ = updates.send(Update::OverlayNote { id, note });
                 }
                 Some(Request::Review(action)) => review(action, &commands, updates).await,
+                Some(Request::SetRefresh(on_pause, while_accepting)) => {
+                    let saved = match settings::parse_thresholds(&on_pause, &while_accepting) {
+                        Err(why) => Err(why),
+                        Ok(thresholds) => async {
+                            run::set_user_value(&commands, RefreshOnPause, thresholds.on_pause).await?;
+                            run::set_user_value(&commands, RefreshWhileAccepting, thresholds.while_accepting).await?;
+                            anyhow::Ok(thresholds)
+                        }
+                        .await
+                        .map_err(|error| format!("{error:#}")),
+                    };
+                    match saved {
+                        Ok(thresholds) => {
+                            risk.lock().unwrap().lower = thresholds.on_pause;
+                            let _ = updates.send(Update::Thresholds(thresholds));
+                            let _ = updates.send(Update::RefreshSaving(Saving::Saved { unreached: Vec::new() }));
+                        }
+                        Err(why) => {
+                            let _ = updates.send(Update::RefreshSaving(Saving::Failed(why)));
+                        }
+                    }
+                }
+                Some(Request::QuitWhenDone) => {
+                    // The end of a stream: pausing also starts a refresh.
+                    commands.send(Command::Pause).await?;
+                    quit_when_done = true;
+                }
                 Some(Request::ShowWords) => match wallet::mnemonic(&datadir) {
                     Ok(mnemonic) => {
                         let words = mnemonic.to_string().split(' ').map(str::to_owned).collect();
@@ -556,11 +609,17 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                 None => break Exit::Quit(None),
             },
         }
+        if quit_when_done && risk.lock().unwrap().clear() {
+            break Exit::QuitDone;
+        }
     };
     current.renewal.abort();
+    // Nobody waits on the window's side: once stopped, this thread exits
+    // the process.
+    let exit_process = matches!(exit, Exit::QuitDone);
     let finished = match &exit {
         Exit::Ended(_) => None,
-        Exit::Quit(_) | Exit::Restart(_) => {
+        Exit::Quit(_) | Exit::Restart(_) | Exit::QuitDone => {
             let _ = commands.send(Command::Shutdown).await;
             Some(tokio::time::timeout(STOP_TIMEOUT, &mut running).await)
         }
@@ -568,6 +627,8 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
     let finished = match (exit, finished) {
         (Exit::Ended(finished), _) => (finished, None, None),
         (Exit::Quit(done), Some(Ok(finished))) => (finished, done, None),
+        (Exit::QuitDone, Some(Ok(finished))) => (finished, None, None),
+        (Exit::QuitDone, _) => anyhow::bail!("the service didn't stop in time"),
         (Exit::Restart(relays), Some(Ok(finished))) => (finished, None, Some(relays)),
         (Exit::Quit(done), _) => {
             if let Some(done) = done {
@@ -608,6 +669,10 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
     }
     if let Some(done) = done {
         let _ = done.send(());
+    }
+    if exit_process {
+        crate::log("Nothing pending any more; quitting");
+        std::process::exit(0);
     }
     result.map(|()| Ended::Stopped)
 }
@@ -836,13 +901,18 @@ async fn ask_review(commands: &mpsc::Sender<Command>, action: Action) -> anyhow:
         .map_err(|_| anyhow::anyhow!("the service has stopped"))?
 }
 
-async fn send_balance(commands: &mpsc::Sender<Command>, updates: &mpsc::UnboundedSender<Update>) {
+async fn send_balance(
+    commands: &mpsc::Sender<Command>,
+    updates: &mpsc::UnboundedSender<Update>,
+    risk: &Mutex<Risk>,
+) {
     let (reply, answer) = oneshot::channel();
     if commands.send(Command::Balance(reply)).await.is_err() {
         return;
     }
     match answer.await {
         Ok(Ok(balance)) => {
+            risk.lock().unwrap().claiming = balance.claimable_lightning_receive.to_sat();
             let _ = updates.send(Update::Balance(Balance {
                 spendable: balance.spendable.to_sat(),
                 incoming: balance.claimable_lightning_receive.to_sat(),
@@ -876,6 +946,7 @@ mod tests {
     use std::path::Path;
     use std::time::Instant;
 
+    use cheerflow_service::refresh;
     use cheerflow_service::wallet::RegtestStack;
 
     use super::*;
@@ -918,7 +989,9 @@ mod tests {
             setup: stack.setup(),
             relays: Some(vec![RelayUrl::parse(&stack.relay).unwrap()]),
             spa_url: "http://localhost:8080/".to_owned(),
+            risk: Arc::default(),
         };
+        let risk = options.risk.clone();
         let (requests, mut updates) = start(options);
 
         wait_for(&mut updates, "not backed up", |u| {
@@ -1048,6 +1121,28 @@ mod tests {
             "one overlay again",
             |u| matches!(u, Update::Overlays(list) if list.len() == 1 && list[0].id == alert),
         );
+
+        // Refresh thresholds: the defaults, then set, then refused.
+        assert_eq!(risk.lock().unwrap().lower, refresh::ON_PAUSE);
+        requests
+            .send(Request::SetRefresh(
+                "20,000".to_owned(),
+                "300000".to_owned(),
+            ))
+            .unwrap();
+        wait_for(&mut updates, "the new thresholds", |u| {
+            *u == Update::Thresholds(Thresholds {
+                on_pause: 20_000,
+                while_accepting: 300_000,
+            })
+        });
+        assert_eq!(risk.lock().unwrap().lower, 20_000);
+        requests
+            .send(Request::SetRefresh("5".to_owned(), "300000".to_owned()))
+            .unwrap();
+        wait_for(&mut updates, "thresholds refused", |u| {
+            matches!(u, Update::RefreshSaving(Saving::Failed(_)))
+        });
 
         // Relays: refused while accepting; paused, the service restarts on
         // them, with a new link. The second relay is never up: the
