@@ -12,6 +12,10 @@ use nostr_sdk::prelude::StreamExt;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
+use cheerflow_proto::endpoint::Endpoint;
+
+use crate::endpoints::PublishTo;
+use crate::host;
 use crate::ledger::Credit;
 use crate::outbox::{self, Flushed};
 use crate::overlay::Feeder;
@@ -38,6 +42,15 @@ pub enum Command {
     Pause,
     /// Publish `paused` and return.
     Shutdown,
+    /// Publish a newer version of an endpoint (renewed, or with changed
+    /// settings), signed by the streamer, to the relays it lists and to
+    /// those it no longer lists that took it before, and answer with
+    /// those that didn't take it. Its relays must be ones the service
+    /// already listens on: changing them needs a restart.
+    Publish(
+        Box<Event>,
+        oneshot::Sender<anyhow::Result<Vec<host::Rejected>>>,
+    ),
     /// Act on the review queue (`cheerflow-wallet.md` §3.17), answering on
     /// the channel.
     Review(
@@ -62,6 +75,11 @@ pub enum Report {
     Status {
         accepting: bool,
         published: Published,
+    },
+    /// A newer endpoint was published ([`Command::Publish`]); these relays
+    /// didn't take it.
+    Endpoint {
+        rejected: Vec<host::Rejected>,
     },
     /// Items newly in the review queue (`cheerflow-wallet.md` §3.17). At
     /// start, everything already there.
@@ -144,6 +162,19 @@ pub async fn run(
                     runner.pipeline.set_paused(true);
                     runner.publish_status().await;
                 }
+                Some(Command::Publish(event, reply)) => {
+                    let published = runner.publish_endpoint(&event).await;
+                    match &published {
+                        Ok(rejected) => runner.report(Report::Endpoint {
+                            rejected: rejected.clone(),
+                        }),
+                        Err(error) => runner.report(Report::Failed {
+                            task: "endpoint",
+                            error: format!("{error:#}"),
+                        }),
+                    }
+                    let _ = reply.send(published);
+                }
                 Some(Command::Review(action, reply)) => {
                     let answer = runner.service.ledger.review(
                         &action,
@@ -222,6 +253,37 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             self.fail("error reply", error);
         }
         Ok(())
+    }
+
+    /// [`Command::Publish`].
+    async fn publish_endpoint(&mut self, event: &Event) -> anyhow::Result<Vec<host::Rejected>> {
+        let endpoint = Endpoint::from_event(event)?;
+        let listening = self.pipeline.relays();
+        anyhow::ensure!(
+            endpoint
+                .relays
+                .iter()
+                .all(|relay| listening.contains(relay)),
+            "the endpoint lists relays the service isn't listening on: restart to change relays"
+        );
+        self.pipeline.add_endpoint(event)?;
+        let to = PublishTo {
+            listed: endpoint.relays.clone(),
+            removed: self
+                .service
+                .ledger
+                .endpoint_publish_to(&endpoint.identifier)?
+                .removed,
+        };
+        let all: Vec<_> = to.listed.iter().chain(&to.removed).cloned().collect();
+        let published = self.relays.publish(event, &all).await?;
+        let (accepted, rejected) = host::sort_published(published, &to)?;
+        self.service.ledger.endpoint_published(
+            &endpoint.identifier,
+            &accepted,
+            Timestamp::now(),
+        )?;
+        Ok(rejected)
     }
 
     async fn publish_status(&mut self) {

@@ -4,18 +4,20 @@
 //! keep only their own settings and how they show what happens.
 
 use std::path::Path;
+use std::time::Duration;
 
 use cheerflow_proto::amount::Denomination;
 use cheerflow_proto::endpoint::Endpoint;
 use cheerflow_proto::method::Method;
 use cheerflow_rates::{Http, Oracle};
 use nostr::event::Event;
-use nostr::key::Keys;
+use nostr::key::{Keys, PublicKey};
 use nostr::nips::nip19::{Nip19Coordinate, ToBech32};
 use nostr::prelude::SignEvent;
 use nostr::types::{RelayUrl, Timestamp};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 
 use crate::credit::VTXO_LIMITS;
 use crate::delivery::{self, ALERT_AGE};
@@ -26,7 +28,7 @@ use crate::overlay::server::{self as overlay_server, Event as OverlayEvent, Over
 use crate::overlay::store::Store;
 use crate::pipeline::Pipeline;
 use crate::pool::PoolSize;
-use crate::relay::Relays;
+use crate::relay::{self, Relays};
 use crate::run::{self, Command, Report};
 use crate::sink::{Delivery, Sink};
 use crate::startup::{self, LEDGER_FILE, Repairs, Service};
@@ -93,7 +95,8 @@ pub async fn open(datadir: &Path, setup: &Setup, create: bool) -> anyhow::Result
 /// whether donations go to Streamlabs, whose limits on names and messages
 /// then apply.
 pub fn endpoint(
-    keys: &Derived,
+    identity: PublicKey,
+    service: PublicKey,
     settings: &EndpointSettings,
     streamlabs: bool,
     now: Timestamp,
@@ -104,10 +107,10 @@ pub fn endpoint(
         (MAX_LEN_MESSAGE, MAX_LEN_NAME)
     };
     Endpoint {
-        identity: keys.identity.public_key(),
+        identity,
         created_at: now,
         identifier: endpoints::DEFAULT.to_owned(),
-        service: keys.service.public_key(),
+        service,
         relays: settings.relays.clone(),
         methods: vec![Method::Lightning, Method::Ark],
         limits: settings.limits.clone(),
@@ -120,6 +123,69 @@ pub fn endpoint(
         expiration: Some(Timestamp::from_secs(now.as_secs() + ENDPOINT_LIFETIME)),
         description: String::new(),
     }
+}
+
+/// Builds and signs the default endpoint for `settings` as of a given time,
+/// with the identity key derived from the seed.
+pub fn signer(
+    keys: &Derived,
+    settings: &EndpointSettings,
+    streamlabs: bool,
+) -> impl Fn(Timestamp) -> anyhow::Result<Event> + Send + Sync + 'static {
+    let identity = keys.identity.clone();
+    let service = keys.service.public_key();
+    let settings = settings.clone();
+    move |now| {
+        let endpoint = endpoint(identity.public_key(), service, &settings, streamlabs, now);
+        Ok(identity.sign_event(endpoint.to_unsigned())?)
+    }
+}
+
+/// How often renewal checks whether the endpoint is due, so a machine that
+/// slept catches up within this.
+pub const RENEWAL_CHECK: Duration = Duration::from_secs(60 * 60);
+
+/// Whether an endpoint created at `created_at` is due for renewal at `now`:
+/// less than half its lifetime left (`cheerflow-wallet.md` §3.1 item 3).
+pub fn renewal_due(created_at: Timestamp, now: Timestamp) -> bool {
+    now.as_secs() >= created_at.as_secs().saturating_add(ENDPOINT_LIFETIME / 2)
+}
+
+/// Renews the endpoint created at `created_at` while the loop runs: once
+/// due, `sign` makes a new version, which goes to the loop as
+/// [`Command::Publish`]. The loop reports how that went; a failure is
+/// retried at the next check. Ends when the loop stops.
+pub fn spawn_renewal(
+    commands: mpsc::Sender<Command>,
+    created_at: Timestamp,
+    sign: impl Fn(Timestamp) -> anyhow::Result<Event> + Send + 'static,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut created_at = created_at;
+        let mut check = tokio::time::interval(RENEWAL_CHECK);
+        check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            check.tick().await;
+            let now = Timestamp::now();
+            if !renewal_due(created_at, now) {
+                continue;
+            }
+            // Signing with a local key doesn't fail; a remote signer will
+            // need its failures shown.
+            let Ok(event) = sign(now) else { continue };
+            let (reply, answer) = oneshot::channel();
+            if commands
+                .send(Command::Publish(Box::new(event), reply))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            if let Ok(Ok(_)) = answer.await {
+                created_at = now;
+            }
+        }
+    })
 }
 
 /// A relay that didn't take the endpoint.
@@ -150,8 +216,9 @@ pub async fn publish_endpoint(
     settings: &EndpointSettings,
     streamlabs: bool,
 ) -> anyhow::Result<Published> {
-    let endpoint = endpoint(keys, settings, streamlabs, Timestamp::now());
-    let event = keys.identity.sign_event(endpoint.to_unsigned())?;
+    let sign = signer(keys, settings, streamlabs);
+    let event = sign(Timestamp::now())?;
+    let endpoint = Endpoint::from_event(&event)?;
     let to = service.ledger.endpoint_publish_to(endpoints::DEFAULT)?;
     let (accepted, rejected) = publish(&keys.service, &event, &to).await?;
     service
@@ -179,7 +246,15 @@ pub async fn publish(
     let client = Relays::connect(service, &all, Timestamp::now()).await?;
     let published = client.publish(event, &all).await;
     client.shutdown().await;
-    let published = published?;
+    sort_published(published?, to)
+}
+
+/// Where an endpoint went, as [`publish`] returns it: fails unless a relay
+/// it lists took it.
+pub fn sort_published(
+    published: relay::Published,
+    to: &PublishTo,
+) -> anyhow::Result<(Vec<RelayUrl>, Vec<Rejected>)> {
     if !published
         .accepted
         .iter()
@@ -276,5 +351,18 @@ pub fn spawn<S: Sink + Send + Sync + 'static>(
         commands,
         reports,
         task,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renews_at_half_the_lifetime() {
+        let created = Timestamp::from_secs(1_000_000);
+        let half = 1_000_000 + ENDPOINT_LIFETIME / 2;
+        assert!(!renewal_due(created, Timestamp::from_secs(half - 1)));
+        assert!(renewal_due(created, Timestamp::from_secs(half)));
     }
 }

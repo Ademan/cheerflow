@@ -268,8 +268,13 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
         crate::overlay::command(&overlays.overlay, datadir, "overlay").await;
         Some(overlays)
     };
+    let renewal = Renewal {
+        created_at: published.endpoint.created_at,
+        sign: Box::new(host::signer(&derived, &endpoint_settings, args.streamlabs)),
+    };
     let parts = Parts {
         service,
+        renewal,
         keys: derived.service,
         pipeline,
         pool_size: opened.pool_size,
@@ -310,12 +315,19 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
 /// What the service runs with, besides its rates and sink.
 struct Parts {
     service: Service,
+    renewal: Renewal,
     keys: Keys,
     pipeline: Pipeline,
     pool_size: PoolSize,
     accept: bool,
     datadir: std::path::PathBuf,
     overlay: Option<Overlays>,
+}
+
+/// What renews the endpoint while the service runs.
+struct Renewal {
+    created_at: Timestamp,
+    sign: Box<dyn Fn(Timestamp) -> anyhow::Result<nostr::event::Event> + Send>,
 }
 
 /// Runs the service, taking commands from stdin, until it stops.
@@ -346,6 +358,11 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
         delivery,
         feeder,
         parts.pool_size,
+    );
+    let renewal = host::spawn_renewal(
+        commands.clone(),
+        parts.renewal.created_at,
+        parts.renewal.sign,
     );
     if parts.accept {
         commands.send(Command::Accept).await?;
@@ -419,6 +436,7 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
             },
         }
     };
+    renewal.abort();
     let service = result??;
     drop(service);
     println!("Stopped.");
@@ -596,6 +614,15 @@ fn print_report(report: &Report) {
             published.accepted.len(),
             published.rejected.len()
         ),
+        Report::Endpoint { rejected } => {
+            println!("[{now}] renewed the endpoint");
+            for rejected in rejected {
+                println!(
+                    "[{now}]   not published to {}: {}",
+                    rejected.relay, rejected.reason
+                );
+            }
+        }
         Report::Review(items) => {
             for item in items {
                 println!("[{now}] to review: {}", crate::review::summary(item));

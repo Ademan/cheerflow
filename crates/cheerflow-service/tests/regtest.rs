@@ -1466,13 +1466,15 @@ async fn a_payer_cheers_from_a_link() {
         description: "Updated".to_owned(),
         ..endpoint.clone()
     };
-    let publisher = viewer(&Keys::generate()).await;
-    publisher
-        .send_event(&identity.sign_event(newer.to_unsigned()).unwrap())
-        .to([relay_url()])
+    // Through the service, as renewal and changed settings send it.
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let event = identity.sign_event(newer.to_unsigned()).unwrap();
+    commands
+        .send(run::Command::Publish(Box::new(event), reply))
         .await
         .unwrap();
-    publisher.shutdown().await;
+    let rejected = answer.await.unwrap().unwrap();
+    assert!(rejected.is_empty(), "{rejected:?}");
     let updated = watch_until(&mut watch, "updated", |resolved| {
         resolved.endpoint.description == "Updated"
     })
