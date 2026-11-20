@@ -33,6 +33,7 @@ use crate::pay_view::{Pay, Received as ReceivedView};
 const STYLE: &str = "
 body { font-family: var(--cf-font); background: var(--cf-bg); color: var(--cf-text); line-height: 1.5; max-width: 32rem; margin: 2rem auto; padding: 0 1rem; }
 h1, h2 { line-height: 1.2; letter-spacing: -.02em; }
+h1 { overflow-wrap: anywhere; }
 a, summary, button.link { color: var(--cf-primary); }
 :focus-visible { outline: 2px solid var(--cf-primary); outline-offset: 2px; }
 label { display: block; margin-top: 1rem; }
@@ -90,9 +91,17 @@ pub fn App() -> Element {
             .map_err(|error| error.to_string())?;
         Ok::<_, String>((link, clock, resolved))
     });
+    // The heading names the streamer once their profile is known, so the
+    // resolved link's view draws it.
     let body = match &*resolved.read() {
-        None => rsx! { p { "Finding the streamer…" } },
-        Some(Err(error)) => rsx! { p { class: "error", role: "alert", "{error}" } },
+        None => rsx! {
+            h1 { "Cheer" }
+            p { "Finding the streamer…" }
+        },
+        Some(Err(error)) => rsx! {
+            h1 { "Cheer" }
+            p { class: "error", role: "alert", "{error}" }
+        },
         Some(Ok((link, clock, resolved))) => rsx! {
             Cheer { link: link.clone(), clock: *clock, resolved: resolved.clone() }
         },
@@ -105,7 +114,6 @@ pub fn App() -> Element {
             p { class: "test", "Test build: {network}. Payments here aren't real bitcoin." }
         }
         main {
-            h1 { "Cheer" }
             {body}
             HistoryView {}
         }
@@ -323,6 +331,11 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
     );
     let sent_endpoint = sent().map_or_else(|| endpoint.clone(), |(endpoint, _)| endpoint);
     rsx! {
+        // From the streamer's profile (§3.1 item 8): plain text, kept current.
+        match resolved.streamer_name() {
+            Some(name) => rsx! { h1 { "Cheer for {name}" } },
+            None => rsx! { h1 { "Cheer" } },
+        }
         if !endpoint.description.is_empty() {
             p { "{endpoint.description}" }
         }

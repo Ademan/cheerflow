@@ -1330,6 +1330,16 @@ async fn a_payer_cheers_from_a_link() {
     .await;
     assert_eq!(resolved.endpoint, endpoint);
     assert_eq!(resolved.live, None);
+    // No profile yet: the page says just "Cheer". The streamer's profile
+    // then arrives while it watches.
+    assert_eq!(resolved.streamer_name(), None);
+    cheerflow_service::profile::publish(&identity, "Ada", &[relay_url()])
+        .await
+        .unwrap();
+    watch_until(&mut watch, "the streamer's name", |resolved| {
+        resolved.streamer_name().as_deref() == Some("Ada")
+    })
+    .await;
 
     // The form, then the request.
     let amount = form::read_amount("2.1", usd).unwrap();

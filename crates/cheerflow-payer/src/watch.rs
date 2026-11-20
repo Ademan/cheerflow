@@ -1,8 +1,8 @@
 //! Keeping a resolved link current while the page is open
 //! (`cheerflow-spa.md` §3.2.1): one subscription on the endpoint's relays
-//! for the endpoint, its service's status and the live event, folded into
-//! the [`Resolved`] as newer versions arrive, and moved when the endpoint
-//! names another service key or other relays.
+//! for the endpoint, its service's status, the streamer's profile and the
+//! live event, folded into the [`Resolved`] as newer versions arrive, and
+//! moved when the endpoint names another service key or other relays.
 //!
 //! Relays that drop are reconnected by the client, which sends the
 //! subscription again, so a change missed meanwhile still arrives (each
@@ -126,6 +126,9 @@ async fn subscribe(
             .author(endpoint.identity)
             .identifier(endpoint.identifier.clone()),
         Filter::new().kind(kind::STATUS).author(endpoint.service),
+        Filter::new()
+            .kind(nostr::event::Kind::Metadata)
+            .author(endpoint.identity),
     ];
     let mut targets: Vec<(RelayUrl, Vec<Filter>)> = endpoint
         .relays

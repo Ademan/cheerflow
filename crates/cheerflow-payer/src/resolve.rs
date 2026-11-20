@@ -33,6 +33,21 @@ pub struct Resolved {
     pub status: Option<Status>,
     /// The linked live event, if the link names one and it was found.
     pub live: Option<LiveEvent>,
+    /// The streamer's newest profile on the endpoint's relays, if one was
+    /// found.
+    pub profile: Option<Profile>,
+}
+
+/// The longest streamer name the page shows whole, in characters.
+pub const NAME_SHOWN: usize = 60;
+
+/// The streamer's profile (`kind:0`), as far as the page shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub created_at: Timestamp,
+    /// `display_name`, else `name` (NIP-24), as plain text on one line;
+    /// `None` if neither is set.
+    pub name: Option<String>,
 }
 
 /// What an event did to a [`Resolved`].
@@ -57,6 +72,27 @@ impl Resolved {
             .is_some_and(|status| status.is_accepting(now))
     }
 
+    /// The streamer's name to show, if their profile has one: whitespace
+    /// runs (newlines included) become one space, control characters go,
+    /// and a name longer than [`NAME_SHOWN`] is cut with an ellipsis.
+    pub fn streamer_name(&self) -> Option<String> {
+        let name = self.profile.as_ref()?.name.as_deref()?;
+        let name = name
+            .split_whitespace()
+            .map(|word| word.chars().filter(|c| !c.is_control()).collect::<String>())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if name.is_empty() {
+            return None;
+        }
+        if name.chars().count() <= NAME_SHOWN {
+            return Some(name);
+        }
+        let cut: String = name.chars().take(NAME_SHOWN - 1).collect();
+        Some(format!("{}…", cut.trim_end()))
+    }
+
     /// The linked live event's state, if it was found.
     pub fn live_state(&self) -> Option<LiveState> {
         self.live.as_ref().map(|live| live.state.clone())
@@ -79,7 +115,8 @@ impl Resolved {
     }
 
     /// Folds in `event` if it is a newer valid version of the endpoint,
-    /// of its service's status, or of the live event at `live`
+    /// of its service's status, of the streamer's profile, or of the live
+    /// event at `live`
     /// (`cheerflow-spa.md` §3.2.1). A new service key drops the old key's
     /// status.
     pub fn apply(&mut self, event: &Event, live: Option<&Coordinate>) -> Change {
@@ -117,6 +154,24 @@ impl Resolved {
             }
             self.status = Some(status);
             Change::Changed
+        } else if event.kind == Kind::Metadata {
+            let Some(profile) = newest_profile(events, self.endpoint.identity) else {
+                return Change::None;
+            };
+            if self
+                .profile
+                .as_ref()
+                .is_some_and(|current| current.created_at >= profile.created_at)
+            {
+                return Change::None;
+            }
+            let changed = self.profile.as_ref().map(|current| &current.name) != Some(&profile.name);
+            self.profile = Some(profile);
+            if changed {
+                Change::Changed
+            } else {
+                Change::None
+            }
         } else if event.kind == kind::LIVE_EVENT {
             let Some(found) = live.and_then(|live| newest_live_event(events, live)) else {
                 return Change::None;
@@ -199,6 +254,29 @@ pub fn newest_status(events: &[Event], service: PublicKey) -> Option<Status> {
         .filter_map(|event| Status::from_event(event).ok())
         .filter(|status| status.service == service)
         .max_by_key(|status| status.created_at)
+}
+
+/// The newest valid profile by `identity` among `events`. A profile whose
+/// content isn't a JSON object counts, with no name.
+pub fn newest_profile(events: &[Event], identity: PublicKey) -> Option<Profile> {
+    let event = events
+        .iter()
+        .filter(|event| {
+            event.kind == Kind::Metadata && event.pubkey == identity && event.verify().is_ok()
+        })
+        .max_by_key(|event| event.created_at)?;
+    let content: serde_json::Value = serde_json::from_str(&event.content).unwrap_or_default();
+    let field = |name: &str| {
+        content[name]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    Some(Profile {
+        created_at: event.created_at,
+        name: field("display_name").or_else(|| field("name")),
+    })
 }
 
 /// A live event, as far as cheering needs it.
@@ -344,8 +422,15 @@ pub async fn resolve(link: &Link, now: Timestamp) -> Result<Resolved, ResolveErr
     }
 
     let status_filter = Filter::new().kind(kind::STATUS).author(endpoint.service);
-    let statuses = fetch(&client, &endpoint.relays, vec![status_filter]).await;
-    let status = newest_status(&statuses, endpoint.service);
+    let profile_filter = Filter::new().kind(Kind::Metadata).author(endpoint.identity);
+    let found = fetch(
+        &client,
+        &endpoint.relays,
+        vec![status_filter, profile_filter],
+    )
+    .await;
+    let status = newest_status(&found, endpoint.service);
+    let profile = newest_profile(&found, endpoint.identity);
 
     let live = match (live_event, link.live_event()) {
         (Some(event), _) => Some(event),
@@ -366,6 +451,7 @@ pub async fn resolve(link: &Link, now: Timestamp) -> Result<Resolved, ResolveErr
         event,
         status,
         live,
+        profile,
     })
 }
 
@@ -496,7 +582,54 @@ mod tests {
             event,
             status: None,
             live: None,
+            profile: None,
         }
+    }
+
+    fn profile_event(identity: &Keys, content: &str, at: u64) -> Event {
+        use nostr::event::{SignEvent, UnsignedEvent};
+        let unsigned = UnsignedEvent::new(
+            identity.public_key(),
+            Timestamp::from_secs(at),
+            Kind::Metadata,
+            Vec::new(),
+            content,
+        );
+        identity.sign_event(unsigned).unwrap()
+    }
+
+    #[test]
+    fn names_the_streamer_from_their_profile() {
+        let (identity, service) = (test_keys(1), test_keys(2));
+        let mut current = resolved(&identity, &service, 100);
+        assert_eq!(current.streamer_name(), None);
+
+        let named = profile_event(&identity, r#"{"name":"ada","display_name":"Ada L."}"#, 200);
+        assert_eq!(current.apply(&named, None), Change::Changed);
+        assert_eq!(current.streamer_name().as_deref(), Some("Ada L."));
+        // Older, someone else's, or the same name again: nothing to show.
+        let older = profile_event(&identity, r#"{"name":"old"}"#, 150);
+        assert_eq!(current.apply(&older, None), Change::None);
+        let other = profile_event(&service, r#"{"name":"Mallory"}"#, 300);
+        assert_eq!(current.apply(&other, None), Change::None);
+        let same = profile_event(
+            &identity,
+            r#"{"name":"ada","display_name":"Ada L.","about":"hi"}"#,
+            250,
+        );
+        assert_eq!(current.apply(&same, None), Change::None);
+
+        let plain = profile_event(&identity, "{\"name\":\"  Grace\\n\\tHopper \"}", 400);
+        assert_eq!(current.apply(&plain, None), Change::Changed);
+        assert_eq!(current.streamer_name().as_deref(), Some("Grace Hopper"));
+        let long = format!(r#"{{"name":"{}"}}"#, "x".repeat(100));
+        current.apply(&profile_event(&identity, &long, 500), None);
+        let shown = current.streamer_name().unwrap();
+        assert_eq!(shown.chars().count(), NAME_SHOWN);
+        assert!(shown.ends_with('…'));
+        let nameless = profile_event(&identity, "not json", 600);
+        assert_eq!(current.apply(&nameless, None), Change::Changed);
+        assert_eq!(current.streamer_name(), None);
     }
 
     #[test]
