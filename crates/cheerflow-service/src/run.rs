@@ -5,7 +5,6 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use anyhow::Context;
 use nostr::event::Event;
 use nostr::key::Keys;
 use nostr::types::Timestamp;
@@ -15,7 +14,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use cheerflow_proto::endpoint::Endpoint;
 
-use crate::endpoints::{self, PublishTo};
+use crate::endpoints::{self, EndpointSettings, PublishTo};
 use crate::host;
 use crate::ledger::{Credit, Ledger};
 use crate::outbox::{self, Flushed};
@@ -53,9 +52,16 @@ pub enum Command {
         Box<Event>,
         oneshot::Sender<anyhow::Result<Vec<host::Rejected>>>,
     ),
-    /// Save the streamer's name in the default endpoint's settings and use
-    /// it in invoice memos from now on, answering whether it was saved.
-    SetName(String, oneshot::Sender<anyhow::Result<()>>),
+    /// Apply the streamer's changed settings to the default endpoint:
+    /// publish its new version (as [`Command::Publish`]), then save the
+    /// settings and use them from now on: the currency for deliveries and
+    /// the overlay's local amounts, the name in invoice memos. Nothing
+    /// changes if publishing fails. Answers with the relays that didn't
+    /// take it. Changing relays needs a restart, as for `Publish`.
+    ApplySettings(
+        Box<NewSettings>,
+        oneshot::Sender<anyhow::Result<Vec<host::Rejected>>>,
+    ),
     /// Read or write a [`UserValue`]; made by [`user_value`] and
     /// [`set_user_value`].
     UserValue(UserValueRequest),
@@ -67,6 +73,16 @@ pub enum Command {
         review::Action,
         oneshot::Sender<anyhow::Result<review::Answer>>,
     ),
+}
+
+/// What [`Command::ApplySettings`] applies.
+#[derive(Debug)]
+pub struct NewSettings {
+    pub settings: EndpointSettings,
+    /// The default endpoint for `settings`, signed by the streamer.
+    pub endpoint: Event,
+    /// The name for invoice memos: `settings.name`, or the derived one.
+    pub streamer: String,
 }
 
 /// A typed read or write of a [`UserValue`], run on the loop's ledger. Only
@@ -234,12 +250,8 @@ pub async fn run(
                 Some(Command::UserValue(UserValueRequest(run))) => {
                     run(&mut runner.service.ledger);
                 }
-                Some(Command::SetName(name, reply)) => {
-                    let saved = runner.save_name(&name);
-                    if saved.is_ok() {
-                        runner.pipeline.set_streamer(name);
-                    }
-                    let _ = reply.send(saved);
+                Some(Command::ApplySettings(new, reply)) => {
+                    let _ = reply.send(runner.apply_settings(*new).await);
                 }
                 Some(Command::Balance(reply)) => {
                     let _ = reply.send(runner.service.wallet.balance().await);
@@ -324,14 +336,29 @@ impl<R: Rates, S: Sink> Runner<R, S> {
         Ok(())
     }
 
-    /// [`Command::SetName`]'s saving.
-    fn save_name(&mut self, name: &str) -> anyhow::Result<()> {
-        let ledger = &mut self.service.ledger;
-        let mut settings = ledger
-            .endpoint_settings(endpoints::DEFAULT)?
-            .context("no endpoint settings to save a name in")?;
-        settings.name = name.to_owned();
-        ledger.save_endpoint_settings(endpoints::DEFAULT, &settings, Timestamp::now())
+    /// [`Command::ApplySettings`].
+    async fn apply_settings(&mut self, new: NewSettings) -> anyhow::Result<Vec<host::Rejected>> {
+        let endpoint = Endpoint::from_event(&new.endpoint)?;
+        anyhow::ensure!(
+            endpoint.identifier == endpoints::DEFAULT,
+            "settings apply to the default endpoint"
+        );
+        anyhow::ensure!(
+            endpoint.relays == new.settings.relays,
+            "the endpoint doesn't list the settings' relays"
+        );
+        let rejected = self.publish_endpoint(&new.endpoint).await?;
+        self.service.ledger.save_endpoint_settings(
+            endpoints::DEFAULT,
+            &new.settings,
+            Timestamp::now(),
+        )?;
+        self.pipeline.set_streamer(new.streamer);
+        self.delivery.settings.currency = new.settings.currency;
+        if let Some(feeder) = &mut self.overlay {
+            feeder.settings.currency = new.settings.currency;
+        }
+        Ok(rejected)
     }
 
     /// [`Command::Publish`].

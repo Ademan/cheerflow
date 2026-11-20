@@ -21,6 +21,7 @@ const NIP06_PURPOSE: u32 = 44;
 const NIP06_COIN: u32 = 1237;
 
 /// The keys one installation takes from the seed.
+#[derive(Clone)]
 pub struct Derived {
     /// `m / P' / coin' / account' / 0' / rotation'`.
     pub service: Keys,
