@@ -18,6 +18,13 @@ impl Currency {
         std::str::from_utf8(&self.0).expect("ASCII")
     }
 
+    /// Every currency in the ISO 4217 table below, by code.
+    pub fn all() -> impl Iterator<Item = Currency> {
+        CURRENCIES
+            .iter()
+            .filter_map(|(code, _)| Currency::from_code(code))
+    }
+
     /// The number of decimal places ISO 4217 assigns to the currency, for
     /// display. `None` for a code not in the table. Amounts don't depend on
     /// it: a value may have any number of decimals.
@@ -208,6 +215,12 @@ static CURRENCIES: [(&str, u8); 165] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_every_currency_in_the_table() {
+        assert_eq!(Currency::all().count(), CURRENCIES.len());
+        assert!(Currency::all().any(|currency| currency.code() == "USD"));
+    }
 
     #[test]
     fn table_is_sorted_and_well_formed() {
