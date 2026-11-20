@@ -1,7 +1,8 @@
-//! The page (`cheerflow-spa.md` §2.3), Phase D steps 1 to 6: resolve the
-//! link, show the status and keep it current (§3.2.1), take the form, send the request and wait, check
-//! the invoice, show the pay screen and what has been received, and keep
-//! the payment history.
+//! The page (`cheerflow-spa.md` §2.3), Phase D steps 1 to 7: resolve the
+//! link, show the status and keep it current (§3.2.1), take the form and
+//! check it with the page's own rates (§3.10), send the request and wait,
+//! check the invoice, show the pay screen and what has been received, and
+//! keep the payment history.
 
 use cheerflow_payer::clock::Clock;
 use cheerflow_payer::form::{self, Precheck};
@@ -14,17 +15,18 @@ use cheerflow_payer::send::{self, Draft, GIVE_UP, Received, STILL_WAITING};
 use cheerflow_payer::verify::{self, Checked};
 use cheerflow_payer::watch::Watch;
 use cheerflow_proto::amount::Denomination;
+use cheerflow_proto::currency::Currency;
 use cheerflow_proto::endpoint::Endpoint;
 use cheerflow_proto::method::Method;
 use cheerflow_proto::receipt::Acknowledgement;
-use cheerflow_proto::reply::{ErrorCode, ErrorReply, ReplyBody};
+use cheerflow_proto::reply::{ErrorCode, ErrorReply, Quote, ReplyBody};
 use dioxus::core::Task;
 use dioxus::prelude::*;
 use nostr::event::Event;
 use nostr::types::Timestamp;
 use nostr_pow_worker::Progress;
 
-use crate::browser::{self, WorkerMiner};
+use crate::browser::{self, Rates, WorkerMiner};
 use crate::history_view::HistoryView;
 use crate::pay_view::{Pay, Received as ReceivedView};
 
@@ -79,6 +81,7 @@ pub fn App() -> Element {
         }
         Signal::new(history)
     });
+    use_context_provider(Rates::new);
     let resolved = use_resource(|| async {
         let link = Link::parse(&browser::query()).map_err(|error| error.to_string())?;
         let clock = browser::clock().await;
@@ -132,6 +135,8 @@ enum Phase {
         arrived: f64,
         /// The request id, hex.
         request: String,
+        /// The page's own rates for the invoice's quotes, where it got them.
+        own_rates: Vec<Quote>,
     },
 }
 
@@ -178,6 +183,9 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
     // paid just before its QR was withdrawn.
     let mut previous = use_signal(|| None::<Task>);
     let mut draft = use_signal(|| None::<Draft>);
+    let rates = use_context::<Rates>();
+    // Fetching rates for the checks before sending.
+    let mut checking = use_signal(|| false);
 
     let methods = describe_methods(&endpoint.methods);
     let max_message = endpoint.max_len_message;
@@ -186,14 +194,8 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
     let send_endpoint = endpoint.clone();
     let send_event = event.clone();
     let live_event = link.live_event().cloned();
+    let submit_rates = rates.clone();
     let submit = move |_| {
-        // A part-paid cheer is given up only knowingly.
-        if !part_paid(&acknowledgements.read()).is_empty() {
-            if !browser::confirm(ABANDON) {
-                return;
-            }
-            mark_abandoned(history, &acknowledgements.read());
-        }
         let endpoint = send_endpoint.clone();
         let event = send_event.clone();
         let amount = match form::read_amount(&amount.read(), denomination()) {
@@ -204,34 +206,73 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
             Ok(text) => text,
             Err(error) => return problem.set(Some(error.to_string())),
         };
-        if let Precheck::Outside(limit) = form::precheck(&endpoint, &amount, |_| None) {
-            let limit = form::describe_limit(&limit);
-            return problem.set(Some(format!("The streamer takes cheers of {limit}.")));
-        }
         problem.set(None);
-        // A new cheer replaces the last one, which may still be listening.
-        for running in [task.take(), previous.take()].into_iter().flatten() {
-            running.cancel();
-        }
-        acknowledgements.set(Vec::new());
-        let new = Draft {
-            amount,
-            name,
-            message,
-            live_event: live_event.clone(),
-        };
-        draft.set(Some(new.clone()));
-        sent.set(Some((endpoint.clone(), event.clone())));
-        let running = spawn(async move {
-            let signals = Signals {
-                phase,
-                acknowledgements,
-                progress,
-                history,
+        checking.set(true);
+        let rates = submit_rates.clone();
+        let live_event = live_event.clone();
+        spawn(async move {
+            // Usually already fetched, as the amount was typed.
+            let wanted = form::rates_wanted(&endpoint, amount.denomination());
+            let own = rates.get(&wanted, clock.current()).await;
+            checking.set(false);
+            let rate_for = |currency: Currency| own.get(&currency).map(|quote| quote.rate);
+            if let Precheck::Outside(limit) = form::precheck(&endpoint, &amount, rate_for) {
+                let limit = form::describe_limit(&limit);
+                return problem.set(Some(format!("The streamer takes cheers of {limit}.")));
+            }
+            if form::is_large(&amount, rate_for) {
+                let asked = form::describe_amount(&amount);
+                let large = format!(
+                    "That's more than about {} USD. Cheer {asked}?",
+                    form::LARGE_USD
+                );
+                if !browser::confirm(&large) {
+                    return;
+                }
+            }
+            // A part-paid cheer is given up only knowingly.
+            if !part_paid(&acknowledgements.read()).is_empty() {
+                if !browser::confirm(ABANDON) {
+                    return;
+                }
+                mark_abandoned(history, &acknowledgements.read());
+            }
+            // A new cheer replaces the last one, which may still be
+            // listening.
+            for running in [task.take(), previous.take()].into_iter().flatten() {
+                running.cancel();
+            }
+            acknowledgements.set(Vec::new());
+            let new = Draft {
+                amount,
+                name,
+                message,
+                live_event,
             };
-            run(endpoint, event, new, clock, signals).await;
+            draft.set(Some(new.clone()));
+            sent.set(Some((endpoint.clone(), event.clone())));
+            let running = spawn(async move {
+                let signals = Signals {
+                    phase,
+                    acknowledgements,
+                    progress,
+                    history,
+                };
+                run(endpoint, event, new, clock, rates, signals).await;
+            });
+            task.set(Some(running));
         });
-        task.set(Some(running));
+    };
+    // Fetches the rates the checks may need while the amount is typed, so
+    // sending needn't wait for them.
+    let prefetch_endpoint = endpoint.clone();
+    let prefetch_rates = rates.clone();
+    let prefetch = move |_| {
+        let wanted = form::rates_wanted(&prefetch_endpoint, denomination());
+        let rates = prefetch_rates.clone();
+        spawn(async move {
+            rates.get(&wanted, clock.current()).await;
+        });
     };
     let cancel = move |_| {
         for running in [task.take(), previous.take()].into_iter().flatten() {
@@ -254,6 +295,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
     };
     // The same cheer again, for a fresh invoice (§3.8), to the endpoint it
     // was first sent with.
+    let new_invoice_rates = rates.clone();
     let new_invoice = move |_| {
         let (Some(again), Some((endpoint, event))) = (draft(), sent()) else {
             return;
@@ -261,6 +303,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
         if let Some(older) = previous.take() {
             older.cancel();
         }
+        let rates = new_invoice_rates.clone();
         previous.set(task.take());
         let running = spawn(async move {
             let signals = Signals {
@@ -269,7 +312,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
                 progress,
                 history,
             };
-            run(endpoint, event, again, clock, signals).await;
+            run(endpoint, event, again, clock, rates, signals).await;
         });
         task.set(Some(running));
     };
@@ -330,6 +373,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
                 inputmode: "decimal",
                 value: "{amount}",
                 disabled: busy,
+                onfocus: prefetch,
                 oninput: move |e| amount.set(e.value()),
             }
             select {
@@ -361,7 +405,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
         if busy {
             button { onclick: cancel, "Cancel" }
         } else if !expired {
-            button { class: "primary", onclick: submit, "Cheer" }
+            button { class: "primary", disabled: checking(), onclick: submit, "Cheer" }
         }
 
         // Always there, so screen readers announce the changes in it.
@@ -372,11 +416,12 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
                 endpoint_limits: limits_text(&sent_endpoint),
             }
         }
-        if let Phase::Invoiced { checked, arrived, request } = phase() {
+        if let Phase::Invoiced { checked, arrived, request, own_rates } = phase() {
             Invoiced {
                 checked,
                 arrived,
                 request,
+                own_rates,
                 acknowledgements: acknowledgements(),
                 requested: draft().map(|draft| draft.amount),
                 ark_advice: pay::ark_advice(&sent_endpoint),
@@ -402,7 +447,14 @@ struct Signals {
 /// Sends the request, mining when the endpoint or the service asks, and
 /// waits for the reply, then for acknowledgements. An invoice and each
 /// acknowledgement go into the history as they come.
-async fn run(endpoint: Endpoint, event: Event, draft: Draft, clock: Clock, signals: Signals) {
+async fn run(
+    endpoint: Endpoint,
+    event: Event,
+    draft: Draft,
+    clock: Clock,
+    rates: Rates,
+    signals: Signals,
+) {
     let Signals {
         mut phase,
         mut acknowledgements,
@@ -447,14 +499,16 @@ async fn run(endpoint: Endpoint, event: Event, draft: Draft, clock: Clock, signa
                 return phase.set(Phase::Refused(error));
             }
             ReplyBody::Invoice(invoice) => {
-                // The page's own rates come with step 7.
+                let quoted: Vec<Currency> =
+                    invoice.quotes.iter().map(|quote| quote.currency).collect();
+                let own = rates.get(&quoted, clock.current()).await;
                 let checked = verify::check(
                     invoice,
                     reply.created_at,
                     &draft.amount,
                     &endpoint,
                     browser::network(),
-                    |_| None,
+                    |currency| own.get(&currency).map(|quote| quote.rate),
                 );
                 let request = pending.request.to_hex();
                 match checked {
@@ -462,6 +516,7 @@ async fn run(endpoint: Endpoint, event: Event, draft: Draft, clock: Clock, signa
                         checked,
                         arrived: browser::monotonic_secs(),
                         request: request.clone(),
+                        own_rates: own.into_values().collect(),
                     }),
                     Err(unusable) => {
                         pending.close().await;
@@ -549,6 +604,7 @@ fn Invoiced(
     checked: Checked,
     arrived: f64,
     request: String,
+    own_rates: Vec<Quote>,
     acknowledgements: Vec<Acknowledgement>,
     requested: Option<cheerflow_proto::amount::Amount>,
     ark_advice: Option<String>,
@@ -610,6 +666,7 @@ fn Invoiced(
                 payable,
                 arrived: Some(arrived),
                 requested,
+                own_rates,
                 ark_advice,
                 clock,
                 on_new_invoice: Some(on_new_invoice),

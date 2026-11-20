@@ -1,10 +1,17 @@
 //! What the page takes from the browser: its own address, the time from its
 //! host, and Web Workers to mine proof of work in.
 
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
 use cheerflow_payer::clock::Clock;
 use cheerflow_payer::history::History;
 use cheerflow_payer::pow::Miner;
+use cheerflow_proto::currency::Currency;
+use cheerflow_proto::reply::Quote;
+use cheerflow_rates::{Http, Oracle, Source, Timing};
 use dioxus::prelude::*;
+use nostr::types::Timestamp;
 use nostr_pow_worker::{PowPool, Progress, UnsignedEvent, WorkerUrls, default_worker_count};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
@@ -22,6 +29,44 @@ pub fn network() -> bitcoin::Network {
         Some(name) => name.parse().expect("CHEERFLOW_NETWORK names a network"),
         None => bitcoin::Network::Bitcoin,
     }
+}
+
+/// The page's own exchange rates (`cheerflow-spa.md` §3.10): fetched on
+/// demand from the sources that allow pages to ask, and kept for 60 s.
+#[derive(Clone)]
+pub struct Rates(Option<Rc<Oracle<Http>>>);
+
+impl Rates {
+    pub fn new() -> Rates {
+        let oracle = Http::new()
+            .ok()
+            .map(|http| Oracle::new(http, Source::browser_defaults(), Timing::default()));
+        Rates(oracle.map(Rc::new))
+    }
+
+    /// Rates for those of `wanted` that a source priced; none if every
+    /// source failed. A fetch takes at most a few seconds.
+    pub async fn get(&self, wanted: &[Currency], now: Timestamp) -> BTreeMap<Currency, Quote> {
+        match &self.0 {
+            Some(oracle) => oracle.quotes(wanted, now.as_secs()).await,
+            None => BTreeMap::new(),
+        }
+    }
+}
+
+/// The sites of the sources the page's rates come from: each one's host,
+/// as a link's text, and address.
+pub fn rate_sources() -> Vec<(String, String)> {
+    Source::browser_defaults()
+        .iter()
+        .map(|source| {
+            let url = source.homepage().to_owned();
+            let host = url
+                .trim_start_matches("https://")
+                .trim_start_matches("www.");
+            (host.to_owned(), url)
+        })
+        .collect()
 }
 
 /// The page's query string, e.g. `?e=naddr1…`.

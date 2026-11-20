@@ -8,6 +8,7 @@ use cheerflow_payer::pay::{self, Countdown, Tab};
 use cheerflow_proto::amount::{Amount, Sats};
 use cheerflow_proto::method::Method;
 use cheerflow_proto::receipt::ReceiptStatus;
+use cheerflow_proto::reply::Quote;
 use dioxus::prelude::*;
 
 use crate::browser;
@@ -25,6 +26,9 @@ pub fn Pay(
     payable: Payable,
     arrived: Option<f64>,
     requested: Option<Amount>,
+    /// The page's own rates, where it has them, to check the quote against.
+    #[props(default)]
+    own_rates: Vec<Quote>,
     ark_advice: Option<String>,
     clock: Clock,
     on_new_invoice: Option<EventHandler<()>>,
@@ -68,6 +72,13 @@ pub fn Pay(
             .map(|quote| pay::describe_quote(quote, clock.current())),
         _ => None,
     };
+    let own_quote = match requested {
+        Some(Amount::Fiat(fiat)) => own_rates
+            .iter()
+            .find(|quote| quote.currency == fiat.currency())
+            .map(|quote| pay::describe_quote(quote, clock.current())),
+        _ => None,
+    };
     let description = match tab {
         Some(Tab::Combined | Tab::Lightning) => {
             checked.lightning.as_ref().and_then(pay::bolt11_description)
@@ -105,6 +116,22 @@ pub fn Pay(
         }
         if let Some(quote) = quote {
             p { class: "small", "Streamer's rate: {quote}" }
+            // Closed by default: most viewers won't need it.
+            details { class: "small",
+                summary { "Check the rate" }
+                if let Some(own) = own_quote {
+                    p { "This page's rate: {own}" }
+                } else {
+                    p { "This page couldn't get a rate of its own." }
+                }
+                p {
+                    "This page's sources: "
+                    for (i, (host, url)) in browser::rate_sources().into_iter().enumerate() {
+                        if i > 0 { ", " }
+                        a { href: "{url}", target: "_blank", rel: "noopener noreferrer", "{host}" }
+                    }
+                }
+            }
         }
         for warning in checked.warnings.iter() {
             if warning.is_strong() {
