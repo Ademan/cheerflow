@@ -79,6 +79,19 @@ impl Source {
         }
     }
 
+    /// The source's site, where a viewer can see its prices for themselves.
+    pub fn homepage(&self) -> &str {
+        match self {
+            Source::Coinbase => "https://www.coinbase.com",
+            Source::Kraken => "https://www.kraken.com",
+            Source::Bitstamp => "https://www.bitstamp.net",
+            Source::Yadio => "https://yadio.io",
+            Source::Blockchain => "https://www.blockchain.com",
+            Source::CoinGecko => "https://www.coingecko.com",
+            Source::Mempool(base) => base,
+        }
+    }
+
     /// Whether it's worth asking this source about `currency`. Sources with
     /// broad coverage are asked about anything; their answer settles it.
     pub fn may_cover(&self, currency: Currency) -> bool {
