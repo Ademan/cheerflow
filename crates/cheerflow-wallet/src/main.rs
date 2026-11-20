@@ -12,6 +12,7 @@
 //!
 //! Usage: `cheerflow-wallet [--datadir DIR] [--regtest] [--spa-url URL]`.
 
+mod marks;
 mod service;
 mod state;
 
@@ -37,7 +38,7 @@ use dioxus::prelude::*;
 use nostr::types::RelayUrl;
 use tokio::sync::mpsc;
 
-use crate::service::{Options, Request, STOP_TIMEOUT};
+use crate::service::{MAX_NAME, Options, Request, STOP_TIMEOUT};
 use crate::state::{Phase, State, Update, group};
 
 static STARTED: OnceLock<Instant> = OnceLock::new();
@@ -74,6 +75,15 @@ button.primary:hover { filter: brightness(1.08); }
 .cheers li { border-top: 1px solid var(--cf-border); padding: .5rem 0; }
 .cheers .amount { float: right; color: var(--cf-primary); font-weight: 700; font-variant-numeric: tabular-nums; }
 .cheers p { margin: .125rem 0 0; color: var(--cf-muted); }
+.card.attention { border-left: .25rem solid var(--cf-warning); }
+.card h2 { margin-top: 0; }
+.warnings { margin: .5rem 0; padding-left: 1.25rem; }
+input { font: inherit; color: var(--cf-text); background: var(--cf-bg); border: 1px solid var(--cf-border-strong); border-radius: .375rem; padding: .375rem .5rem; min-width: 0; flex: 1 1 12rem; }
+.words { columns: 3 8rem; margin: .75rem 0; padding-left: 2rem; font-variant-numeric: tabular-nums; }
+.overlays { list-style: none; margin: 0; padding: 0; }
+.overlays li { border-top: 1px solid var(--cf-border); padding: .5rem 0; }
+.overlays li:first-child { border-top: 0; }
+a.drag { display: inline-block; font-weight: 600; color: var(--cf-on-primary); background: var(--cf-secondary); border-radius: .375rem; padding: .375rem .75rem; text-decoration: none; cursor: grab; }
 ";
 
 /// Prints a line prefixed with the time since launch.
@@ -210,6 +220,12 @@ fn App() -> Element {
     let channels = use_context::<Channels>();
     let mut state = use_signal(State::default);
     let mut copied = use_signal(|| None::<bool>);
+    // What the name field holds, and the overlay whose URL was copied last.
+    let mut name_input = use_signal(String::new);
+    let mut copied_overlay = use_signal(|| None::<(String, bool)>);
+    // The warnings before Accept are shown once per run (§3.1.1).
+    let mut confirming = use_signal(|| false);
+    let mut warned = use_signal(|| false);
 
     let tray = use_hook(|| match build_tray() {
         Ok(tray) => {
@@ -275,7 +291,11 @@ fn App() -> Element {
         async move {
             let mut updates = updates.lock().unwrap().take().expect("update receiver taken twice");
             while let Some(update) = updates.recv().await {
-                log(format!("{update:?}"));
+                match &update {
+                    // Never the words themselves.
+                    Update::Words(Some(_)) => log("Showing the recovery words"),
+                    _ => log(format!("{update:?}")),
+                }
                 state.write().apply(update);
             }
         }
@@ -299,6 +319,46 @@ fn App() -> Element {
                 "navigator.clipboard.writeText({quoted}).then(() => dioxus.send(true), () => dioxus.send(false))"
             ));
             copied.set(Some(eval.recv::<bool>().await.unwrap_or(false)));
+        });
+    };
+
+    let warnings = current.accept_warnings();
+    let accept = {
+        let (requests, has_warnings) = (requests.clone(), !warnings.is_empty());
+        move |_| {
+            if has_warnings && !warned() {
+                confirming.set(true);
+            } else {
+                let _ = requests.send(Request::Accept);
+            }
+        }
+    };
+    let accept_anyway = {
+        let requests = requests.clone();
+        move |_| {
+            warned.set(true);
+            confirming.set(false);
+            let _ = requests.send(Request::Accept);
+        }
+    };
+    let save_name = {
+        let requests = requests.clone();
+        move |event: FormEvent| {
+            event.prevent_default();
+            let name = name_input();
+            if !name.trim().is_empty() {
+                let _ = requests.send(Request::SetName(name));
+                name_input.set(String::new());
+            }
+        }
+    };
+    let copy_overlay = move |id: String, url: String| {
+        spawn(async move {
+            let quoted = serde_json::to_string(&url).unwrap_or_default();
+            let mut eval = document::eval(&format!(
+                "navigator.clipboard.writeText({quoted}).then(() => dioxus.send(true), () => dioxus.send(false))"
+            ));
+            copied_overlay.set(Some((id, eval.recv::<bool>().await.unwrap_or(false))));
         });
     };
 
@@ -329,9 +389,23 @@ fn App() -> Element {
                 } else {
                     button {
                         class: "primary",
-                        disabled: !running,
-                        onclick: { let requests = requests.clone(); move |_| { let _ = requests.send(Request::Accept); } },
+                        disabled: !running || confirming(),
+                        onclick: accept,
                         "Accept cheers"
+                    }
+                }
+            }
+            if confirming() {
+                section { class: "card attention", role: "alertdialog", aria_label: "Before you accept cheers",
+                    h2 { "Before you accept cheers" }
+                    ul { class: "warnings",
+                        for warning in warnings.iter() {
+                            li { "{warning}" }
+                        }
+                    }
+                    div { class: "controls",
+                        button { class: "primary", onclick: accept_anyway, "Accept anyway" }
+                        button { onclick: move |_| confirming.set(false), "Not yet" }
                     }
                 }
             }
@@ -339,6 +413,27 @@ fn App() -> Element {
                 ul { class: "notices", role: "status",
                     for notice in current.notices.iter() {
                         li { "{notice}" }
+                    }
+                }
+            }
+            if current.backed_up == Some(false) {
+                section { class: "card attention",
+                    h2 { "Save your recovery words" }
+                    p { "These words are the only way to get your money back if this computer breaks or is lost. Write them down on paper and keep them somewhere safe. Anyone who sees them can take your money." }
+                    if let Some(words) = &current.words {
+                        ol { class: "words",
+                            for word in words.iter() {
+                                li { "{word}" }
+                            }
+                        }
+                        div { class: "controls",
+                            button { class: "primary", onclick: { let requests = requests.clone(); move |_| { let _ = requests.send(Request::BackedUp); } }, "I've written them down" }
+                            button { onclick: move |_| state.write().apply(Update::Words(None)), "Hide" }
+                        }
+                    } else {
+                        div { class: "controls",
+                            button { onclick: { let requests = requests.clone(); move |_| { let _ = requests.send(Request::ShowWords); } }, "Show the words" }
+                        }
                     }
                 }
             }
@@ -358,12 +453,73 @@ fn App() -> Element {
                     }
                 }
             }
+            if let Some(name) = &current.name {
+                section { class: if name.derived { "card attention" } else { "card" },
+                    div { class: "label", "Your name" }
+                    p { "Your cheer page says \"Cheer for " strong { "{name.name}" } "\"." }
+                    if name.derived {
+                        p { class: "muted", "That name was made up for you. Set the name your viewers know you by." }
+                    }
+                    form { class: "controls", onsubmit: save_name,
+                        input {
+                            r#type: "text",
+                            aria_label: "Your name",
+                            placeholder: "{name.name}",
+                            maxlength: "{MAX_NAME}",
+                            value: "{name_input}",
+                            oninput: move |event| name_input.set(event.value()),
+                        }
+                        button { r#type: "submit", disabled: !running || name_input().trim().is_empty(), "Save" }
+                    }
+                }
+            }
             if let Some(balance) = current.balance {
                 section { class: "card",
                     div { class: "label", "Balance" }
                     div { class: "balance", "{group(balance.spendable)} sats" }
                     if balance.incoming > 0 {
                         div { class: "muted", "{group(balance.incoming)} sats arriving" }
+                    }
+                }
+            }
+            if !current.overlays.is_empty() {
+                section { class: "card",
+                    div { class: "label", "Overlays for OBS" }
+                    p { class: "muted", "Drag a button onto OBS to add it to the current scene, or copy its URL into a new Browser source." }
+                    ul { class: "overlays",
+                        for overlay in current.overlays.iter() {
+                            li { key: "{overlay.id}",
+                                strong { "{overlay.name}" }
+                                if let Some((width, height)) = overlay.size {
+                                    span { class: "muted", " · {width}×{height}" }
+                                }
+                                div { class: "controls",
+                                    a {
+                                        class: "drag",
+                                        href: "{overlay.drag_url}",
+                                        draggable: "true",
+                                        title: "Drag onto OBS",
+                                        // A click would open the overlay in this window.
+                                        onclick: move |event| event.prevent_default(),
+                                        "Drag into OBS"
+                                    }
+                                    button {
+                                        onclick: {
+                                            let (id, url) = (overlay.id.clone(), overlay.url.clone());
+                                            move |_| copy_overlay(id.clone(), url.clone())
+                                        },
+                                        "Copy URL"
+                                    }
+                                    output {
+                                        match copied_overlay() {
+                                            Some((id, true)) if id == overlay.id => "Copied.",
+                                            Some((id, false)) if id == overlay.id => "Couldn't copy.",
+                                            _ => "",
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

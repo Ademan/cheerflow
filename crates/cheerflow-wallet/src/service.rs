@@ -4,27 +4,33 @@
 //! defaults (`cheerflow-wallet.md` §3.1.1); the window talks to it through
 //! two channels: requests in, [`Update`]s out.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 
+use anyhow::Context;
 use cheerflow_rates::{Http, Oracle, Source, Timing};
 use cheerflow_service::delivery::{self, ALERT_AGE};
 use cheerflow_service::endpoints;
 use cheerflow_service::host::{self, Overlays, Running};
-use cheerflow_service::overlay::server::DEFAULT_PORT;
+use cheerflow_service::overlay::instances::Instances;
+use cheerflow_service::overlay::server::{DEFAULT_PORT, Overlay};
 use cheerflow_service::overlay::store::Store;
+use cheerflow_service::overlay::widgets::{self, Registry};
 use cheerflow_service::pipeline::{self, Pipeline};
+use cheerflow_service::profile;
 use cheerflow_service::run::{Command, Report};
 use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::LEDGER_FILE;
 use cheerflow_service::streamlabs::{self, Account, Streamlabs};
-use cheerflow_service::wallet::Setup;
+use cheerflow_service::wallet::{self, Setup};
+use nostr::key::Keys;
 use nostr::types::{RelayUrl, Timestamp};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::state::{self, Balance, Cheer, Update};
+use crate::marks::Marks;
+use crate::state::{self, Balance, Cheer, Name, Update};
 
 /// How often the balance is read besides after credits: payments that
 /// aren't cheers, and refreshes, change it too.
@@ -33,9 +39,21 @@ const BALANCE_INTERVAL: Duration = Duration::from_secs(30);
 /// How long quitting waits for the service to publish `paused` and stop.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The longest name the streamer can set, in characters.
+pub const MAX_NAME: usize = 50;
+
+/// The widget created on first run (`cheerflow-wallet.md` §3.1.1).
+const ALERT_WIDGET: &str = "cheerflow.alert";
+
 pub enum Request {
     Accept,
     Pause,
+    /// Set the streamer's name.
+    SetName(String),
+    /// Send the recovery words, to show.
+    ShowWords,
+    /// The streamer says they saved the recovery words.
+    BackedUp,
     /// Publish `paused`, stop, and answer once stopped. A std channel, so
     /// the UI thread can wait on it with a timeout outside any Dioxus task
     /// (those stop while the window is hidden).
@@ -115,6 +133,13 @@ async fn run(
             settings
         }
     };
+    let identity = keys.identity.clone();
+    let name = Name {
+        name: profile::effective_name(&settings.name, &identity.public_key()),
+        derived: settings.name.trim().is_empty(),
+    };
+    let _ = updates.send(Update::Name(name.clone()));
+    let _ = updates.send(Update::BackedUp(Marks::load(datadir)?.backed_up));
     let account = Account::load(datadir)?;
     let streamlabs = account.is_some();
     let published = host::publish_endpoint(&mut service, &keys, &settings, streamlabs).await?;
@@ -127,10 +152,16 @@ async fn run(
     let _ = updates.send(Update::Started {
         link: host::cheer_link(&options.spa_url, &published.naddr),
     });
+    spawn_profile(
+        identity.clone(),
+        name.name.clone(),
+        settings.relays.clone(),
+        updates.clone(),
+    );
 
     let now = Timestamp::now();
     let pipeline_settings = pipeline::Settings {
-        streamer: settings.name.clone(),
+        streamer: name.name,
         ..pipeline::Settings::default()
     };
     let mut pipeline = Pipeline::new(keys.service.clone(), pipeline_settings, now);
@@ -141,8 +172,10 @@ async fn run(
         alert_age: ALERT_AGE,
         salt: keys.salt,
     };
-    let overlays = host::start_overlay(datadir, DEFAULT_PORT, delivery_settings.clone()).await?;
     let store = Store::open(&datadir.join(LEDGER_FILE))?;
+    create_alert(datadir, &store)?;
+    let overlays = host::start_overlay(datadir, DEFAULT_PORT, delivery_settings.clone()).await?;
+    send_overlays(datadir, &overlays.overlay, &updates);
     let renew = host::signer(&keys, &settings, streamlabs);
     let created_at = published.endpoint.created_at;
     let parts = Parts {
@@ -153,6 +186,9 @@ async fn run(
         pool_size: opened.pool_size,
         overlays,
         store,
+        datadir: datadir.clone(),
+        identity,
+        relays: settings.relays.clone(),
     };
     match account {
         Some(account) => {
@@ -186,6 +222,11 @@ struct Parts {
     pool_size: cheerflow_service::pool::PoolSize,
     overlays: Overlays,
     store: Store,
+    datadir: PathBuf,
+    /// The identity key, for the profile.
+    identity: Keys,
+    /// The endpoint's relays, where the profile goes too.
+    relays: Vec<RelayUrl>,
 }
 
 /// Runs the loop, passing the window's requests on and its reports back,
@@ -220,6 +261,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
     );
     let renewal = host::spawn_renewal(commands.clone(), created_at, renew);
     let store = parts.store;
+    let (datadir, identity, relays) = (parts.datadir, parts.identity, parts.relays);
     send_cheers(&store, updates);
     let mut accepting = false;
     let mut balance = tokio::time::interval(BALANCE_INTERVAL);
@@ -251,6 +293,30 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
             request = requests.recv() => match request {
                 Some(Request::Accept) => commands.send(Command::Accept).await?,
                 Some(Request::Pause) => commands.send(Command::Pause).await?,
+                Some(Request::SetName(name)) => {
+                    set_name(name, &commands, (&identity, &relays), updates).await;
+                }
+                Some(Request::ShowWords) => match wallet::mnemonic(&datadir) {
+                    Ok(mnemonic) => {
+                        let words = mnemonic.to_string().split(' ').map(str::to_owned).collect();
+                        let _ = updates.send(Update::Words(Some(words)));
+                    }
+                    Err(error) => {
+                        let _ = updates.send(Update::Notice(format!(
+                            "Couldn't read the recovery words: {error:#}"
+                        )));
+                    }
+                },
+                Some(Request::BackedUp) => {
+                    let saved = Marks::load(&datadir).and_then(|mut marks| {
+                        marks.backed_up = true;
+                        marks.save(&datadir)
+                    });
+                    let _ = updates.send(match saved {
+                        Ok(()) => Update::BackedUp(true),
+                        Err(error) => Update::Notice(format!("Couldn't save that: {error:#}")),
+                    });
+                }
                 Some(Request::Shutdown(done)) => break (None, Some(done)),
                 // The window is gone.
                 None => break (None, None),
@@ -291,6 +357,104 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
         let _ = done.send(());
     }
     result
+}
+
+/// Creates the alert box on first run, unless overlays were already set up
+/// (with `cheerflow overlay`), and never again, so removing it sticks
+/// (`cheerflow-wallet.md` §3.1.1).
+fn create_alert(datadir: &Path, store: &Store) -> anyhow::Result<()> {
+    let mut marks = Marks::load(datadir)?;
+    if marks.alert_created {
+        return Ok(());
+    }
+    let instances = Instances::new(datadir);
+    if instances.list()?.is_empty() {
+        let manifest = widgets::manifest(ALERT_WIDGET)?.context("no built-in alert box")?;
+        let instance = instances.create(&manifest.id, &manifest.name, manifest.defaults.clone())?;
+        // Its alert queue starts now, so cheers before OBS opens it still
+        // alert.
+        store.register(&instance.id)?;
+    }
+    marks.alert_created = true;
+    marks.save(datadir)
+}
+
+/// The overlay instances, with their links for OBS.
+fn send_overlays(datadir: &Path, overlay: &Overlay, updates: &mpsc::UnboundedSender<Update>) {
+    let registry = Registry::new(datadir);
+    let listed = Instances::new(datadir).list().and_then(|instances| {
+        instances
+            .into_iter()
+            .map(|instance| {
+                let size = registry.manifest(&instance.widget)?.and_then(|m| m.size);
+                Ok(state::Overlay {
+                    url: overlay.overlay_url(&instance),
+                    drag_url: overlay.drag_url(&instance, size),
+                    id: instance.id,
+                    name: instance.name,
+                    size,
+                })
+            })
+            .collect()
+    });
+    let _ = updates.send(match listed {
+        Ok(overlays) => Update::Overlays(overlays),
+        Err(error) => Update::Notice(format!("Couldn't list the overlays: {error:#}")),
+    });
+}
+
+/// Publishes the profile named `name` in the background, telling the
+/// streamer if that fails (it's tried again at the next start).
+fn spawn_profile(
+    identity: Keys,
+    name: String,
+    relays: Vec<RelayUrl>,
+    updates: mpsc::UnboundedSender<Update>,
+) {
+    tokio::spawn(async move {
+        if let Err(error) = profile::publish(&identity, &name, &relays).await {
+            let _ = updates.send(Update::Notice(format!(
+                "Couldn't publish your profile, so your cheer page may not show your name: {error:#}"
+            )));
+        }
+    });
+}
+
+/// [`Request::SetName`]: saved, used in invoice memos, and published.
+async fn set_name(
+    name: String,
+    commands: &mpsc::Sender<Command>,
+    (identity, relays): (&Keys, &[RelayUrl]),
+    updates: &mpsc::UnboundedSender<Update>,
+) {
+    let name = name.trim().to_owned();
+    if name.is_empty() || name.chars().count() > MAX_NAME {
+        let _ = updates.send(Update::Notice(format!(
+            "A name has 1 to {MAX_NAME} characters."
+        )));
+        return;
+    }
+    let (reply, answer) = oneshot::channel();
+    if commands
+        .send(Command::SetName(name.clone(), reply))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    match answer.await {
+        Ok(Ok(())) => {
+            let _ = updates.send(Update::Name(Name {
+                name: name.clone(),
+                derived: false,
+            }));
+            spawn_profile(identity.clone(), name, relays.to_vec(), updates.clone());
+        }
+        Ok(Err(error)) => {
+            let _ = updates.send(Update::Notice(format!("Couldn't save the name: {error:#}")));
+        }
+        Err(_) => {}
+    }
 }
 
 async fn send_balance(commands: &mpsc::Sender<Command>, updates: &mpsc::UnboundedSender<Update>) {
@@ -378,6 +542,15 @@ mod tests {
         };
         let (requests, mut updates) = start(options);
 
+        let name = wait_for(&mut updates, "the name", |u| matches!(u, Update::Name(_)));
+        let Update::Name(name) = name else {
+            unreachable!()
+        };
+        assert!(name.derived, "{name:?}");
+        assert_eq!(name.name.split(' ').count(), 2, "{name:?}");
+        wait_for(&mut updates, "not backed up", |u| {
+            *u == Update::BackedUp(false)
+        });
         let started = wait_for(&mut updates, "the cheer link", |u| {
             matches!(u, Update::Started { .. })
         });
@@ -387,6 +560,19 @@ mod tests {
         assert!(
             link.starts_with("http://localhost:8080/?e=naddr1"),
             "{link}"
+        );
+        let overlays = wait_for(&mut updates, "the overlays", |u| {
+            matches!(u, Update::Overlays(_))
+        });
+        let Update::Overlays(overlays) = overlays else {
+            unreachable!()
+        };
+        assert_eq!(overlays.len(), 1, "the alert box: {overlays:?}");
+        assert!(
+            overlays[0]
+                .drag_url
+                .ends_with("?layer-name=Alert%20box&layer-width=800&layer-height=600"),
+            "{overlays:?}"
         );
         // The cheers list is read as the loop starts, before its first
         // status.
@@ -399,6 +585,28 @@ mod tests {
         wait_for(&mut updates, "the balance", |u| {
             matches!(u, Update::Balance(_))
         });
+
+        requests.send(Request::SetName(" Ada ".to_owned())).unwrap();
+        wait_for(&mut updates, "the name set", |u| {
+            *u == Update::Name(Name {
+                name: "Ada".to_owned(),
+                derived: false,
+            })
+        });
+        requests.send(Request::ShowWords).unwrap();
+        let words = wait_for(&mut updates, "the words", |u| {
+            matches!(u, Update::Words(Some(_)))
+        });
+        assert!(matches!(words, Update::Words(Some(words)) if words.len() == 12));
+        requests.send(Request::BackedUp).unwrap();
+        wait_for(&mut updates, "backed up", |u| *u == Update::BackedUp(true));
+        assert_eq!(
+            Marks::load(&datadir).unwrap(),
+            Marks {
+                backed_up: true,
+                alert_created: true
+            }
+        );
 
         let (done, stopped) = std_mpsc::channel();
         requests.send(Request::Shutdown(done)).unwrap();

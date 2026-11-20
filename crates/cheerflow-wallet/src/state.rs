@@ -70,6 +70,27 @@ pub struct Balance {
     pub incoming: u64,
 }
 
+/// The name the cheer page shows ("Cheer for <name>").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Name {
+    pub name: String,
+    /// Made up from the identity key, not set by the streamer.
+    pub derived: bool,
+}
+
+/// An overlay instance, with its links for OBS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Overlay {
+    pub id: String,
+    pub name: String,
+    /// The widget's suggested size.
+    pub size: Option<(u32, u32)>,
+    /// The OBS URL, to copy.
+    pub url: String,
+    /// The OBS URL with OBS's `layer-*` parameters, to drag onto OBS.
+    pub drag_url: String,
+}
+
 /// Where the service is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -94,16 +115,30 @@ pub struct State {
     pub cheers: Vec<Cheer>,
     /// Things the streamer should know, newest first.
     pub notices: Vec<String>,
+    pub name: Option<Name>,
+    /// Whether the streamer said they saved their recovery words; `None`
+    /// until known.
+    pub backed_up: Option<bool>,
+    /// The recovery words, while shown.
+    pub words: Option<Vec<String>>,
+    pub overlays: Vec<Overlay>,
 }
 
 /// A change to what the window shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Update {
-    Started { link: String },
+    Started {
+        link: String,
+    },
     Accepting(bool),
     Balance(Balance),
     Cheers(Vec<Cheer>),
     Notice(String),
+    Name(Name),
+    BackedUp(bool),
+    /// Show the recovery words, or hide them (`None`).
+    Words(Option<Vec<String>>),
+    Overlays(Vec<Overlay>),
     Stopped(Option<String>),
 }
 
@@ -124,11 +159,44 @@ impl State {
                     self.notices.truncate(NOTICES);
                 }
             }
+            Update::Name(name) => self.name = Some(name),
+            Update::BackedUp(backed_up) => {
+                self.backed_up = Some(backed_up);
+                if backed_up {
+                    self.words = None;
+                }
+            }
+            Update::Words(words) => self.words = words,
+            Update::Overlays(overlays) => self.overlays = overlays,
             Update::Stopped(error) => {
                 self.phase = Phase::Stopped(error);
                 self.accepting = None;
             }
         }
+    }
+}
+
+impl State {
+    /// What to tell the streamer before they first press Accept
+    /// (`cheerflow-wallet.md` §3.1.1): warnings only, they may go ahead.
+    pub fn accept_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.backed_up == Some(false) {
+            warnings.push(
+                "You haven't saved your recovery words. Without them, the money cheered to you is lost if this computer breaks or is lost."
+                    .to_owned(),
+            );
+        }
+        if let Some(Name {
+            name,
+            derived: true,
+        }) = &self.name
+        {
+            warnings.push(format!(
+                "Your cheer page says \"Cheer for {name}\", a name made up for you. Set your own below."
+            ));
+        }
+        warnings
     }
 }
 
@@ -284,6 +352,26 @@ mod tests {
         }
         assert_eq!(state.notices.len(), NOTICES);
         assert_eq!(state.notices[0], "9");
+    }
+
+    #[test]
+    fn warns_before_accepting_unprepared() {
+        let mut state = State::default();
+        assert!(state.accept_warnings().is_empty(), "nothing known yet");
+        state.apply(Update::BackedUp(false));
+        state.apply(Update::Name(Name {
+            name: "Amber Otter".to_owned(),
+            derived: true,
+        }));
+        assert_eq!(state.accept_warnings().len(), 2);
+        state.apply(Update::Words(Some(vec!["abandon".to_owned(); 12])));
+        state.apply(Update::BackedUp(true));
+        assert_eq!(state.words, None, "hidden once saved");
+        state.apply(Update::Name(Name {
+            name: "Ada".to_owned(),
+            derived: false,
+        }));
+        assert!(state.accept_warnings().is_empty());
     }
 
     #[test]
