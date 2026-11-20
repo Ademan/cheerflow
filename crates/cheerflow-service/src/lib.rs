@@ -10,6 +10,7 @@ pub mod pipeline;
 pub mod pool;
 pub mod profile;
 pub mod reconcile;
+pub mod refresh;
 pub mod relay;
 pub mod review;
 pub mod run;

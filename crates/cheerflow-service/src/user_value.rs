@@ -37,8 +37,62 @@ pub struct WordsSavedAt;
 /// doesn't clear it, so it isn't created again.
 pub struct AlertCreatedAt;
 
+/// Out-of-round funds are refreshed once paused above this many sats
+/// (`cheerflow-wallet.md` §3.12); [`crate::refresh::ON_PAUSE`] unless set.
+pub struct RefreshOnPause;
+
+/// Out-of-round funds are refreshed while accepting above this many sats;
+/// [`crate::refresh::WHILE_ACCEPTING`] unless set.
+pub struct RefreshWhileAccepting;
+
 impl sealed::Sealed for WordsSavedAt {}
 impl sealed::Sealed for AlertCreatedAt {}
+impl sealed::Sealed for RefreshOnPause {}
+impl sealed::Sealed for RefreshWhileAccepting {}
+
+impl UserValue for RefreshOnPause {
+    type Value = u64;
+
+    fn read(ledger: &Ledger) -> anyhow::Result<Self::Value> {
+        Ok(read_setting(ledger, "refresh_on_pause_sats")?.unwrap_or(crate::refresh::ON_PAUSE))
+    }
+
+    fn write(ledger: &mut Ledger, value: &Self::Value) -> anyhow::Result<()> {
+        write_setting(ledger, "refresh_on_pause_sats", *value)
+    }
+}
+
+impl UserValue for RefreshWhileAccepting {
+    type Value = u64;
+
+    fn read(ledger: &Ledger) -> anyhow::Result<Self::Value> {
+        Ok(read_setting(ledger, "refresh_while_accepting_sats")?
+            .unwrap_or(crate::refresh::WHILE_ACCEPTING))
+    }
+
+    fn write(ledger: &mut Ledger, value: &Self::Value) -> anyhow::Result<()> {
+        write_setting(ledger, "refresh_while_accepting_sats", *value)
+    }
+}
+
+/// `column` of `app_settings`: one of its own, never from a caller.
+fn read_setting(ledger: &Ledger, column: &'static str) -> anyhow::Result<Option<u64>> {
+    let value: Option<i64> =
+        ledger
+            .conn
+            .query_row(&format!("SELECT {column} FROM app_settings"), [], |row| {
+                row.get(0)
+            })?;
+    Ok(value.map(u64::try_from).transpose()?)
+}
+
+fn write_setting(ledger: &mut Ledger, column: &'static str, value: u64) -> anyhow::Result<()> {
+    ledger.conn.execute(
+        &format!("UPDATE app_settings SET {column} = ?1"),
+        params![i64::try_from(value)?],
+    )?;
+    Ok(())
+}
 
 impl UserValue for WordsSavedAt {
     type Value = Option<Timestamp>;
@@ -126,5 +180,23 @@ mod tests {
         assert_eq!(ledger.user_value(AlertCreatedAt).unwrap(), None);
         ledger.set_user_value(WordsSavedAt, None).unwrap();
         assert_eq!(ledger.user_value(WordsSavedAt).unwrap(), None);
+    }
+
+    #[test]
+    fn refresh_thresholds_default_until_set() {
+        let temp = TempLedger::new("user-settings");
+        let mut ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        assert_eq!(
+            ledger.user_value(RefreshOnPause).unwrap(),
+            crate::refresh::ON_PAUSE
+        );
+        ledger
+            .set_user_value(RefreshWhileAccepting, 100_000)
+            .unwrap();
+        assert_eq!(ledger.user_value(RefreshWhileAccepting).unwrap(), 100_000);
+        assert!(
+            ledger.set_user_value(RefreshOnPause, 0).is_err(),
+            "the schema refuses zero"
+        );
     }
 }

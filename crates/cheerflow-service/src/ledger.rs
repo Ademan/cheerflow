@@ -27,7 +27,7 @@ use crate::delivery::streamlabs::{self, Decision};
 use crate::delivery::{self, Undelivered};
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -382,6 +382,20 @@ CREATE TABLE app_setup (
 INSERT INTO app_setup (id) VALUES (1);
 ";
 
+/// Schema version 9: the app's own settings, beside the endpoints'
+/// (`cheerflow-wallet.md` §3.16), read and written as
+/// [`crate::user_value`]s. One row; NULL is the default.
+const APP_SETTINGS: &str = "
+CREATE TABLE app_settings (
+    id                            INTEGER PRIMARY KEY CHECK (id = 1),
+    -- Refresh out-of-round funds once paused above this many sats (§3.12).
+    refresh_on_pause_sats         INTEGER CHECK (refresh_on_pause_sats > 0),
+    -- Refresh them while accepting above this many sats.
+    refresh_while_accepting_sats  INTEGER CHECK (refresh_while_accepting_sats > 0)
+);
+INSERT INTO app_settings (id) VALUES (1);
+";
+
 /// How long a connection waits for another (the overlay's) to finish
 /// writing before giving up.
 pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -598,6 +612,7 @@ impl Ledger {
                 tx.execute_batch(REQUEST_RELAYS)?;
                 tx.execute_batch(ENDPOINTS)?;
                 tx.execute_batch(APP_SETUP)?;
+                tx.execute_batch(APP_SETTINGS)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -628,7 +643,10 @@ impl Ledger {
                     if version < 7 {
                         tx.execute_batch(ENDPOINTS)?;
                     }
-                    tx.execute_batch(APP_SETUP)?;
+                    if version < 8 {
+                        tx.execute_batch(APP_SETUP)?;
+                    }
+                    tx.execute_batch(APP_SETTINGS)?;
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
                 }
@@ -3095,7 +3113,7 @@ pub(crate) mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_APP_SETUP} {DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} DROP INDEX deliveries_request; DROP INDEX deliveries_open;
+                "{DROP_APP_SETTINGS} {DROP_APP_SETUP} {DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} DROP INDEX deliveries_request; DROP INDEX deliveries_open;
                      DROP TABLE deliveries; {DROP_OVERLAY} PRAGMA user_version = 1;"
             ))
             .unwrap();
@@ -3109,6 +3127,23 @@ pub(crate) mod tests {
         assert_eq!(count(&ledger, "deliveries"), 0);
     }
 
+    /// Undoes schema version 9.
+    const DROP_APP_SETTINGS: &str = "DROP TABLE app_settings;";
+
+    #[test]
+    fn migrates_a_version_8_ledger() {
+        let temp = TempLedger::new("migrate-8");
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger
+            .conn
+            .execute_batch(&format!("{DROP_APP_SETTINGS} PRAGMA user_version = 8;"))
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        assert_eq!(count(&ledger, "app_settings"), 1);
+        assert_eq!(count(&ledger, "app_setup"), 1);
+    }
+
     /// Undoes schema version 8.
     const DROP_APP_SETUP: &str = "DROP TABLE app_setup;";
 
@@ -3118,7 +3153,9 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         ledger
             .conn
-            .execute_batch(&format!("{DROP_APP_SETUP} PRAGMA user_version = 7;"))
+            .execute_batch(&format!(
+                "{DROP_APP_SETTINGS} {DROP_APP_SETUP} PRAGMA user_version = 7;"
+            ))
             .unwrap();
         drop(ledger);
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
@@ -3136,7 +3173,7 @@ pub(crate) mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_APP_SETUP} {DROP_ENDPOINTS} PRAGMA user_version = 6;"
+                "{DROP_APP_SETTINGS} {DROP_APP_SETUP} {DROP_ENDPOINTS} PRAGMA user_version = 6;"
             ))
             .unwrap();
         drop(ledger);
@@ -3159,7 +3196,7 @@ pub(crate) mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_APP_SETUP} {DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} PRAGMA user_version = 5;"
+                "{DROP_APP_SETTINGS} {DROP_APP_SETUP} {DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} PRAGMA user_version = 5;"
             ))
             .unwrap();
         drop(ledger);
@@ -3187,7 +3224,7 @@ pub(crate) mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_APP_SETUP} {DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} PRAGMA user_version = 4;"
+                "{DROP_APP_SETTINGS} {DROP_APP_SETUP} {DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} PRAGMA user_version = 4;"
             ))
             .unwrap();
         drop(ledger);
@@ -3210,7 +3247,7 @@ pub(crate) mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_APP_SETUP} {DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} {DROP_OVERLAY} PRAGMA user_version = 3;"
+                "{DROP_APP_SETTINGS} {DROP_APP_SETUP} {DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} {DROP_OVERLAY} PRAGMA user_version = 3;"
             ))
             .unwrap();
         drop(ledger);
@@ -3226,7 +3263,7 @@ pub(crate) mod tests {
         ledger
             .conn
             .execute_batch(&format!(
-                "{DROP_APP_SETUP} {DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} ALTER TABLE deliveries DROP COLUMN stuck_since; {DROP_OVERLAY}
+                "{DROP_APP_SETTINGS} {DROP_APP_SETUP} {DROP_ENDPOINTS} {DROP_REQUEST_RELAYS} {DROP_REVIEW} ALTER TABLE deliveries DROP COLUMN stuck_since; {DROP_OVERLAY}
                      PRAGMA user_version = 2;"
             ))
             .unwrap();

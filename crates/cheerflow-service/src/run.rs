@@ -24,6 +24,7 @@ use crate::overlay::server::Status as OverlayStatus;
 use crate::pipeline::{Outcome, Pipeline, Rates};
 use crate::pool::{self, PoolSize};
 use crate::reconcile;
+use crate::refresh::{self, OutOfRound, Thresholds};
 use crate::relay::{HEARTBEAT_INTERVAL, Published, Relays};
 use crate::review::{self, Then};
 use crate::sink::{self, Delivered, Delivery, Sink};
@@ -164,6 +165,13 @@ pub enum Report {
     /// Items newly in the review queue (`cheerflow-wallet.md` §3.17). At
     /// start, everything already there.
     Review(Vec<review::Item>),
+    /// Funds received out of round (`refresh`): `waiting` for a refresh, and
+    /// `refreshing` in a pending round (whose inputs may still count as
+    /// waiting until the server issues it).
+    OutOfRound {
+        waiting: u64,
+        refreshing: u64,
+    },
     /// A task failed; it is retried on the next occasion.
     Failed {
         task: &'static str,
@@ -207,6 +215,7 @@ pub async fn run(
         reports,
         last_status: Timestamp::from_secs(0),
         in_review: HashSet::new(),
+        out_of_round: OutOfRound::default(),
     };
     runner.publish_status().await;
     runner.flush().await;
@@ -232,7 +241,10 @@ pub async fn run(
                     runner.publish_status().await;
                 }
             }
-            _ = maintenance.tick() => runner.maintain().await,
+            _ = maintenance.tick() => {
+                runner.maintain().await;
+                runner.refresh().await;
+            }
             command = commands.recv() => match command {
                 Some(Command::Accept) => {
                     runner.pipeline.set_paused(false);
@@ -241,6 +253,8 @@ pub async fn run(
                 Some(Command::Pause) => {
                     runner.pipeline.set_paused(true);
                     runner.publish_status().await;
+                    // The end of a stream: refresh what came in out of round.
+                    runner.refresh().await;
                 }
                 Some(Command::Publish(event, reply)) => {
                     let published = runner.publish_endpoint(&event).await;
@@ -311,6 +325,8 @@ struct Runner<R, S> {
     last_status: Timestamp,
     /// The review queue as last seen, by label, to report only arrivals.
     in_review: HashSet<String>,
+    /// Which VTXOs came out of round, as found so far.
+    out_of_round: OutOfRound,
 }
 
 impl<R: Rates, S: Sink> Runner<R, S> {
@@ -539,6 +555,43 @@ impl<R: Rates, S: Sink> Runner<R, S> {
         if let Err(error) = pool::top_up(wallet, ledger, self.pool_size, Timestamp::now()).await {
             self.fail("pool", error);
         }
+    }
+
+    /// Refreshes out-of-round funds if they're due (`refresh`), unless a
+    /// round is already pending (a delegated refresh's inputs count as
+    /// spendable until the server issues its round), and reports what's
+    /// waiting.
+    async fn refresh(&mut self) {
+        let wallet = &self.service.wallet;
+        let found = async {
+            let refreshing = wallet.pending_round_balance().await?.to_sat();
+            let vtxos = self.out_of_round.vtxos(wallet).await?;
+            anyhow::Ok((refreshing, vtxos))
+        }
+        .await;
+        let (mut refreshing, vtxos) = match found {
+            Ok(found) => found,
+            Err(error) => return self.fail("refresh", error),
+        };
+        let waiting = refresh::total(&vtxos);
+        let accepting = !self.pipeline.is_paused();
+        if refreshing == 0 {
+            let due = Thresholds::read(&self.service.ledger)
+                .map(|thresholds| thresholds.due(waiting, accepting));
+            match due {
+                Ok(true) => match self.service.wallet.refresh_vtxos_delegated(vtxos).await {
+                    Ok(Some(_)) => refreshing = waiting,
+                    Ok(None) => {}
+                    Err(error) => self.fail("refresh", error),
+                },
+                Ok(false) => {}
+                Err(error) => self.fail("refresh", error),
+            }
+        }
+        self.report(Report::OutOfRound {
+            waiting,
+            refreshing,
+        });
     }
 
     async fn maintain(&mut self) {

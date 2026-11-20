@@ -1519,3 +1519,124 @@ async fn watch_until(
         .await
         .unwrap_or_else(|_| panic!("never {what}"))
 }
+
+/// Out-of-round funds (`cheerflow-wallet.md` §3.12): an Ark payment waits
+/// while accepting (below the higher threshold), is refreshed on pause
+/// (above the lower one), and the refresh completes in the next round.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn refreshes_out_of_round_funds_on_pause() {
+    let dir = TempDir::new("refresh");
+    let datadir = dir.0.join("bark");
+    let service_keys = Keys::generate();
+    let size = PoolSize::new(2, 2, 250).unwrap();
+    drop(wallet::create_with(&datadir, &setup()).await.unwrap());
+    let (service, _) = startup::start(&datadir, &setup(), service_keys.public_key(), size)
+        .await
+        .unwrap();
+    let address = service.wallet.new_address().await.unwrap().to_string();
+
+    let identity = Keys::generate();
+    let endpoint = Endpoint {
+        identity: identity.public_key(),
+        created_at: Timestamp::now(),
+        identifier: "main".to_owned(),
+        service: service_keys.public_key(),
+        relays: vec![relay_url()],
+        methods: vec![Method::Ark],
+        limits: Vec::new(),
+        min_vtxo: Some(VTXO_LIMITS.min),
+        max_vtxos: VTXO_LIMITS.max,
+        currency: None,
+        max_len_message: Some(500),
+        max_len_name: Some(50),
+        pow: None,
+        expiration: None,
+        description: String::new(),
+    };
+    let event = identity.sign_event(endpoint.to_unsigned()).unwrap();
+    let started = Timestamp::from_secs(Timestamp::now().as_secs() - 1);
+    let mut pipeline = Pipeline::new(service_keys.clone(), pipeline::Settings::default(), started);
+    pipeline.add_endpoint(&event).unwrap();
+
+    let (commands, command_receiver) = tokio::sync::mpsc::channel(8);
+    let (report_sender, mut reports) = tokio::sync::mpsc::channel(256);
+    let delivery = Delivery {
+        sink: MockSink::new(),
+        settings: Settings {
+            currency: None,
+            alert_age: ALERT_AGE,
+            salt: [5; 32],
+        },
+    };
+    let running = tokio::spawn(run::run(
+        service,
+        service_keys.clone(),
+        pipeline,
+        UsdRates,
+        delivery,
+        None,
+        size,
+        command_receiver,
+        report_sender,
+    ));
+    commands.send(run::Command::Accept).await.unwrap();
+
+    // The loop checks every maintenance interval (30 s).
+    let out_of_round = |wanted: fn(u64, u64) -> bool| {
+        move |report: &Report| {
+            matches!(report, Report::OutOfRound { waiting, refreshing } if wanted(*waiting, *refreshing))
+        }
+    };
+    pay_ark(&address, 21_000);
+    wait_report(&mut reports, "waiting while accepting", out_of_round(|waiting, refreshing| {
+        waiting >= 21_000 && refreshing == 0
+    }))
+    .await;
+
+    commands.send(run::Command::Pause).await.unwrap();
+    wait_report(&mut reports, "refreshing on pause", out_of_round(|_, refreshing| {
+        refreshing >= 21_000
+    }))
+    .await;
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        assert!(Instant::now() < deadline, "the refresh didn't complete");
+        assert!(script(&["round"]).stdout(Stdio::null()).status().unwrap().success());
+        let mined = script(&["mine", "1"]).stdout(Stdio::null()).status().unwrap();
+        assert!(mined.success());
+        let settled = tokio::time::timeout(
+            Duration::from_secs(40),
+            wait_report(&mut reports, "nothing waiting", out_of_round(|waiting, refreshing| {
+                waiting == 0 && refreshing == 0
+            })),
+        )
+        .await;
+        if settled.is_ok() {
+            break;
+        }
+    }
+
+    commands.send(run::Command::Shutdown).await.unwrap();
+    let service = running.await.unwrap().unwrap().service;
+    service.wallet.stop_daemon_wait().await.unwrap();
+}
+
+/// Waits up to 90 s for a report matching `wanted`.
+async fn wait_report(
+    reports: &mut tokio::sync::mpsc::Receiver<Report>,
+    what: &str,
+    wanted: impl Fn(&Report) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, reports.recv()).await {
+            Ok(Some(report)) if wanted(&report) => return,
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("the loop stopped while waiting for {what}"),
+            Err(_) => panic!("no {what} within 90 s"),
+        }
+    }
+}
