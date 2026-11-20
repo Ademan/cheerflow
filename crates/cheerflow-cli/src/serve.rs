@@ -230,8 +230,14 @@ pub async fn serve(datadir: &Path, args: Args) -> anyhow::Result<()> {
         println!("Saved the endpoint settings.");
     }
     print_settings(&endpoint_settings);
-    let published =
-        host::publish_endpoint(&mut service, &derived, &endpoint_settings, args.streamlabs).await?;
+    let published = host::publish_endpoint(
+        &mut service,
+        &derived,
+        &endpoint_settings,
+        args.streamlabs,
+        None,
+    )
+    .await?;
     for rejected in &published.rejected {
         let unlisted = if rejected.listed {
             ""
@@ -457,8 +463,7 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
         }
     };
     renewal.abort();
-    let service = result??;
-    drop(service);
+    drop(result??);
     println!("Stopped.");
     Ok(())
 }
