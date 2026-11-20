@@ -1204,15 +1204,14 @@ name = "cheerflow-wallet"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bark-wallet",
- "bitcoin",
+ "cheerflow-rates",
  "cheerflow-service",
  "cheerflow-theme",
  "clap",
  "dioxus",
- "futures-util",
- "qrcode",
+ "nostr",
  "rustls",
+ "serde_json",
  "tokio",
 ]
 

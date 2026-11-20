@@ -4,16 +4,15 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+cheerflow-rates = { workspace = true }
 cheerflow-service = { workspace = true }
 cheerflow-theme = { workspace = true }
 anyhow = { workspace = true }
-bark-wallet = { workspace = true }
-bitcoin = { workspace = true }
 clap = { workspace = true }
 dioxus = { workspace = true }
-futures-util = { workspace = true }
-qrcode = { workspace = true }
+nostr = { workspace = true }
 rustls = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 
 [features]

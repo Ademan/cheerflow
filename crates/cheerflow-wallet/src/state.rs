@@ -1,0 +1,298 @@
+//! What the window shows, made from what the service reports. Kept apart
+//! from the Dioxus code so it's tested natively.
+
+use cheerflow_service::overlay::server::Event as OverlayEvent;
+use cheerflow_service::run::Report;
+use serde_json::Value;
+
+/// How many notices the window keeps.
+pub const NOTICES: usize = 5;
+/// How many recent cheers it shows.
+pub const RECENT: u32 = 10;
+
+/// A cheer, as the recent cheers list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cheer {
+    pub id: String,
+    pub name: String,
+    pub message: String,
+    /// E.g. `2,100 sats (about 1.50 USD)`.
+    pub amount: String,
+}
+
+impl Cheer {
+    /// From a cheer in the overlay's feed (`browser-source.md` §5).
+    pub fn from_feed(cheer: &Value) -> Option<Cheer> {
+        let id = cheer["id"].as_str()?.to_owned();
+        let sats = cheer["sats"].as_u64()?;
+        let name = cheer["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Anonymous")
+            .to_owned();
+        let message = cheer["message"].as_str().unwrap_or_default().to_owned();
+        let mut amount = format!("{} sats", group(sats));
+        if let (Some(value), Some(currency)) = (
+            cheer["local"]["value"].as_str(),
+            cheer["local"]["currency"].as_str(),
+        ) {
+            amount.push_str(&format!(" (about {value} {currency})"));
+        }
+        Some(Cheer {
+            id,
+            name,
+            message,
+            amount,
+        })
+    }
+}
+
+/// `n` with thousands separators: `1,234,567`.
+pub fn group(n: u64) -> String {
+    let digits = n.to_string();
+    let mut grouped = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// The wallet's balance, in sats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Balance {
+    /// What can be spent now.
+    pub spendable: u64,
+    /// Lightning payments received but not yet claimed.
+    pub incoming: u64,
+}
+
+/// Where the service is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Starting,
+    Running,
+    /// Stopped, with why if it failed.
+    Stopped(Option<String>),
+}
+
+/// What the window shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct State {
+    pub phase: Phase,
+    /// What the service last published: accepting, or paused. `None`
+    /// until its first status.
+    pub accepting: Option<bool>,
+    /// The cheer link, once the endpoint is published.
+    pub link: Option<String>,
+    pub balance: Option<Balance>,
+    /// Newest first.
+    pub cheers: Vec<Cheer>,
+    /// Things the streamer should know, newest first.
+    pub notices: Vec<String>,
+}
+
+/// A change to what the window shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Update {
+    Started { link: String },
+    Accepting(bool),
+    Balance(Balance),
+    Cheers(Vec<Cheer>),
+    Notice(String),
+    Stopped(Option<String>),
+}
+
+impl State {
+    pub fn apply(&mut self, update: Update) {
+        match update {
+            Update::Started { link } => {
+                self.phase = Phase::Running;
+                self.link = Some(link);
+            }
+            Update::Accepting(accepting) => self.accepting = Some(accepting),
+            Update::Balance(balance) => self.balance = Some(balance),
+            Update::Cheers(cheers) => self.cheers = cheers,
+            Update::Notice(notice) => {
+                // A failure repeating at every retry shows once.
+                if self.notices.first() != Some(&notice) {
+                    self.notices.insert(0, notice);
+                    self.notices.truncate(NOTICES);
+                }
+            }
+            Update::Stopped(error) => {
+                self.phase = Phase::Stopped(error);
+                self.accepting = None;
+            }
+        }
+    }
+}
+
+/// What a report changes in the window. Reports of credits and new cheers
+/// change nothing here: they call for a fresh balance and cheers list
+/// ([`refreshes`]).
+pub fn from_report(report: &Report) -> Vec<Update> {
+    match report {
+        Report::Status {
+            accepting,
+            published,
+        } => {
+            let mut updates = vec![Update::Accepting(*accepting)];
+            if published.accepted.is_empty() {
+                updates.push(Update::Notice(format!(
+                    "No relay took the {} status, so viewers may not see it.",
+                    if *accepting { "accepting" } else { "paused" }
+                )));
+            }
+            updates
+        }
+        Report::Delivered(delivered) if delivered.reconnect => vec![Update::Notice(
+            "Streamlabs refused its token: reconnect it.".to_owned(),
+        )],
+        Report::Endpoint { rejected } if !rejected.is_empty() => {
+            let relays: Vec<&str> = rejected.iter().map(|r| r.relay.as_str()).collect();
+            vec![Update::Notice(format!(
+                "Renewed the cheer link, but {} didn't take it.",
+                relays.join(", ")
+            ))]
+        }
+        Report::Failed { task, error } => {
+            vec![Update::Notice(format!(
+                "{task} failed (will retry): {error}"
+            ))]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// What to fetch again after a report: (the balance, the recent cheers).
+pub fn refreshes(report: &Report) -> (bool, bool) {
+    match report {
+        Report::Credited(_) => (true, false),
+        Report::Fed(fed) => (false, !fed.entries.is_empty()),
+        _ => (false, false),
+    }
+}
+
+/// What an overlay event tells the streamer. `accepting`: whether cheers
+/// are being taken.
+pub fn from_overlay(event: &OverlayEvent, accepting: bool) -> Option<String> {
+    match event {
+        OverlayEvent::Streaming { started: true, .. } if !accepting => Some(
+            "OBS started streaming, but cheers are paused: press Accept to take them.".to_owned(),
+        ),
+        OverlayEvent::Streaming { .. } => None,
+        OverlayEvent::Unanswered {
+            instance,
+            cheer: Some(_),
+        } => Some(format!(
+            "The overlay {instance} didn't start an alert in time, so it wasn't shown. Is its browser source open in OBS?"
+        )),
+        OverlayEvent::Unanswered {
+            instance,
+            cheer: None,
+        } => Some(format!(
+            "The overlay {instance} didn't start the test alert in time."
+        )),
+        OverlayEvent::Failed(error) => Some(format!("The overlay: {error}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cheerflow_service::relay::Published;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn groups_thousands() {
+        assert_eq!(group(0), "0");
+        assert_eq!(group(999), "999");
+        assert_eq!(group(1_000), "1,000");
+        assert_eq!(group(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn reads_feed_cheers() {
+        let cheer = json!({
+            "id": "c_4", "name": " ", "message": "gm", "sats": 2100,
+            "local": {"value": "1.50", "currency": "USD"},
+        });
+        assert_eq!(
+            Cheer::from_feed(&cheer),
+            Some(Cheer {
+                id: "c_4".to_owned(),
+                name: "Anonymous".to_owned(),
+                message: "gm".to_owned(),
+                amount: "2,100 sats (about 1.50 USD)".to_owned(),
+            })
+        );
+        let plain =
+            json!({"id": "c_5", "name": "moonbeam", "message": "", "sats": 500, "local": null});
+        assert_eq!(Cheer::from_feed(&plain).unwrap().amount, "500 sats");
+        assert_eq!(Cheer::from_feed(&json!({"name": "x"})), None);
+    }
+
+    #[test]
+    fn follows_the_status() {
+        let mut state = State::default();
+        state.apply(Update::Started {
+            link: "http://localhost:8080/?e=naddr1".to_owned(),
+        });
+        assert_eq!(state.phase, Phase::Running);
+        let published = Published {
+            accepted: vec![],
+            rejected: vec![],
+        };
+        for update in from_report(&Report::Status {
+            accepting: true,
+            published,
+        }) {
+            state.apply(update);
+        }
+        assert_eq!(state.accepting, Some(true));
+        assert_eq!(
+            state.notices.len(),
+            1,
+            "no relay took it: {:?}",
+            state.notices
+        );
+        state.apply(Update::Stopped(Some("the relay client stopped".to_owned())));
+        assert_eq!(state.accepting, None);
+    }
+
+    #[test]
+    fn keeps_a_few_notices_without_repeats() {
+        let mut state = State::default();
+        let failed = Report::Failed {
+            task: "status",
+            error: "timeout".to_owned(),
+        };
+        for _ in 0..3 {
+            for update in from_report(&failed) {
+                state.apply(update);
+            }
+        }
+        assert_eq!(state.notices.len(), 1);
+        for n in 0..10 {
+            state.apply(Update::Notice(n.to_string()));
+        }
+        assert_eq!(state.notices.len(), NOTICES);
+        assert_eq!(state.notices[0], "9");
+    }
+
+    #[test]
+    fn warns_of_streaming_while_paused() {
+        let started = OverlayEvent::Streaming {
+            started: true,
+            instance: "alert".to_owned(),
+        };
+        assert!(from_overlay(&started, false).is_some());
+        assert_eq!(from_overlay(&started, true), None);
+    }
+}
