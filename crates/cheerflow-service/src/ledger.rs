@@ -3674,6 +3674,10 @@ pub(crate) mod tests {
         let rest = store.feed(Some(first.cursor), None, 100).unwrap();
         assert_eq!(rest.cheers.len(), 2);
         assert_eq!(rest.cheers[0]["id"], "c_4");
+
+        // The newest first, for the app.
+        let latest = store.latest(2).unwrap();
+        assert_eq!(latest, vec![page.cheers[2].clone(), page.cheers[1].clone()]);
     }
 
     #[test]

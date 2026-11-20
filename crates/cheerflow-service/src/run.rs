@@ -51,6 +51,8 @@ pub enum Command {
         Box<Event>,
         oneshot::Sender<anyhow::Result<Vec<host::Rejected>>>,
     ),
+    /// Answer with the wallet's balance.
+    Balance(oneshot::Sender<anyhow::Result<bark::Balance>>),
     /// Act on the review queue (`cheerflow-wallet.md` §3.17), answering on
     /// the channel.
     Review(
@@ -174,6 +176,9 @@ pub async fn run(
                         }),
                     }
                     let _ = reply.send(published);
+                }
+                Some(Command::Balance(reply)) => {
+                    let _ = reply.send(runner.service.wallet.balance().await);
                 }
                 Some(Command::Review(action, reply)) => {
                     let answer = runner.service.ledger.review(

@@ -115,6 +115,24 @@ impl Store {
         })
     }
 
+    /// The newest `limit` feed entries (capped at [`MAX_PAGE`]), newest
+    /// first, each with its `id`.
+    pub fn latest(&self, limit: u32) -> anyhow::Result<Vec<Value>> {
+        let mut statement = self.conn.prepare(
+            "SELECT seq, cheer FROM overlay_feed WHERE state = 'entry'
+             ORDER BY seq DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![limit.clamp(1, MAX_PAGE)], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut cheers = Vec::new();
+        for row in rows {
+            let (seq, cheer) = row?;
+            cheers.push(with_id(seq, &cheer)?);
+        }
+        Ok(cheers)
+    }
+
     /// Makes sure `instance` has a queue. A new one starts at the end of
     /// the feed.
     pub fn register(&self, instance: &str) -> anyhow::Result<()> {

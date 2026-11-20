@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use cheerflow_proto::amount::Denomination;
+use cheerflow_proto::currency::Currency;
 use cheerflow_proto::endpoint::Endpoint;
 use cheerflow_proto::method::Method;
 use cheerflow_rates::{Http, Oracle};
@@ -53,6 +54,40 @@ pub const MAX_LEN_NAME: u32 = 50;
 /// limit, and how many it derives at a time.
 pub const POOL_TARGET: u32 = 1_000;
 pub const POOL_BATCH: u32 = 10;
+
+/// The relays an endpoint lists unless the streamer chooses others
+/// (§3.2): provisional until the Phase 0 relay choice. Each took all four
+/// of Cheerflow's kinds in the 2026-11-12 probe and forwarded requests and
+/// acknowledgements in Phase A (`phase-d-findings.md` D5).
+pub const DEFAULT_RELAYS: [&str; 3] = [
+    "wss://relay.primal.net",
+    "wss://nostr.bitcoiner.social",
+    "wss://offchain.pub",
+];
+
+/// The cheer page's address during development (`dx serve`'s), until the
+/// pilot's host is decided.
+pub const DEV_SPA_URL: &str = "http://localhost:8080/";
+
+/// The default endpoint's settings before the streamer changes any
+/// (`cheerflow-wallet.md` §3.1.1): USD, no limits of the streamer's own,
+/// no name yet, and `relays`.
+pub fn default_settings(relays: Vec<RelayUrl>) -> EndpointSettings {
+    EndpointSettings {
+        currency: Currency::from_code("USD"),
+        name: String::new(),
+        limits: Vec::new(),
+        relays,
+    }
+}
+
+/// [`DEFAULT_RELAYS`], parsed.
+pub fn default_relays() -> Vec<RelayUrl> {
+    DEFAULT_RELAYS
+        .iter()
+        .map(|url| RelayUrl::parse(url).expect("DEFAULT_RELAYS are relay URLs"))
+        .collect()
+}
 
 /// The service started on its wallet, before its endpoint is published.
 pub struct Opened {
@@ -357,6 +392,12 @@ pub fn spawn<S: Sink + Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn defaults_parse() {
+        assert_eq!(default_relays().len(), DEFAULT_RELAYS.len());
+        assert_eq!(default_settings(Vec::new()).currency.unwrap().code(), "USD");
+    }
 
     #[test]
     fn renews_at_half_the_lifetime() {
