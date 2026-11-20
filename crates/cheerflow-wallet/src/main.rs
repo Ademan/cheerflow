@@ -12,7 +12,6 @@
 //!
 //! Usage: `cheerflow-wallet [--datadir DIR] [--regtest] [--spa-url URL]`.
 
-mod marks;
 mod service;
 mod state;
 

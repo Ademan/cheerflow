@@ -14,22 +14,23 @@ use cheerflow_rates::{Http, Oracle, Source, Timing};
 use cheerflow_service::delivery::{self, ALERT_AGE};
 use cheerflow_service::endpoints;
 use cheerflow_service::host::{self, Overlays, Running};
+use cheerflow_service::ledger::Ledger;
 use cheerflow_service::overlay::instances::Instances;
 use cheerflow_service::overlay::server::{DEFAULT_PORT, Overlay};
 use cheerflow_service::overlay::store::Store;
 use cheerflow_service::overlay::widgets::{self, Registry};
 use cheerflow_service::pipeline::{self, Pipeline};
 use cheerflow_service::profile;
-use cheerflow_service::run::{Command, Report};
+use cheerflow_service::run::{self, Command, Report};
 use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::LEDGER_FILE;
 use cheerflow_service::streamlabs::{self, Account, Streamlabs};
+use cheerflow_service::user_value::{AlertCreatedAt, WordsSavedAt};
 use cheerflow_service::wallet::{self, Setup};
 use nostr::key::Keys;
 use nostr::types::{RelayUrl, Timestamp};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::marks::Marks;
 use crate::state::{self, Balance, Cheer, Name, Update};
 
 /// How often the balance is read besides after credits: payments that
@@ -40,7 +41,7 @@ const BALANCE_INTERVAL: Duration = Duration::from_secs(30);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest name the streamer can set, in characters.
-pub const MAX_NAME: usize = 50;
+pub const MAX_NAME: usize = 100;
 
 /// The widget created on first run (`cheerflow-wallet.md` §3.1.1).
 const ALERT_WIDGET: &str = "cheerflow.alert";
@@ -139,7 +140,9 @@ async fn run(
         derived: settings.name.trim().is_empty(),
     };
     let _ = updates.send(Update::Name(name.clone()));
-    let _ = updates.send(Update::BackedUp(Marks::load(datadir)?.backed_up));
+    let _ = updates.send(Update::BackedUp(
+        service.ledger.user_value(WordsSavedAt)?.is_some(),
+    ));
     let account = Account::load(datadir)?;
     let streamlabs = account.is_some();
     let published = host::publish_endpoint(&mut service, &keys, &settings, streamlabs).await?;
@@ -173,7 +176,7 @@ async fn run(
         salt: keys.salt,
     };
     let store = Store::open(&datadir.join(LEDGER_FILE))?;
-    create_alert(datadir, &store)?;
+    create_alert(datadir, &mut service.ledger, &store)?;
     let overlays = host::start_overlay(datadir, DEFAULT_PORT, delivery_settings.clone()).await?;
     send_overlays(datadir, &overlays.overlay, &updates);
     let renew = host::signer(&keys, &settings, streamlabs);
@@ -308,10 +311,8 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                     }
                 },
                 Some(Request::BackedUp) => {
-                    let saved = Marks::load(&datadir).and_then(|mut marks| {
-                        marks.backed_up = true;
-                        marks.save(&datadir)
-                    });
+                    let saved =
+                        run::set_user_value(&commands, WordsSavedAt, Some(Timestamp::now())).await;
                     let _ = updates.send(match saved {
                         Ok(()) => Update::BackedUp(true),
                         Err(error) => Update::Notice(format!("Couldn't save that: {error:#}")),
@@ -362,9 +363,8 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
 /// Creates the alert box on first run, unless overlays were already set up
 /// (with `cheerflow overlay`), and never again, so removing it sticks
 /// (`cheerflow-wallet.md` §3.1.1).
-fn create_alert(datadir: &Path, store: &Store) -> anyhow::Result<()> {
-    let mut marks = Marks::load(datadir)?;
-    if marks.alert_created {
+fn create_alert(datadir: &Path, ledger: &mut Ledger, store: &Store) -> anyhow::Result<()> {
+    if ledger.user_value(AlertCreatedAt)?.is_some() {
         return Ok(());
     }
     let instances = Instances::new(datadir);
@@ -375,8 +375,7 @@ fn create_alert(datadir: &Path, store: &Store) -> anyhow::Result<()> {
         // alert.
         store.register(&instance.id)?;
     }
-    marks.alert_created = true;
-    marks.save(datadir)
+    ledger.set_user_value(AlertCreatedAt, Some(Timestamp::now()))
 }
 
 /// The overlay instances, with their links for OBS.
@@ -600,13 +599,6 @@ mod tests {
         assert!(matches!(words, Update::Words(Some(words)) if words.len() == 12));
         requests.send(Request::BackedUp).unwrap();
         wait_for(&mut updates, "backed up", |u| *u == Update::BackedUp(true));
-        assert_eq!(
-            Marks::load(&datadir).unwrap(),
-            Marks {
-                backed_up: true,
-                alert_created: true
-            }
-        );
 
         let (done, stopped) = std_mpsc::channel();
         requests.send(Request::Shutdown(done)).unwrap();
