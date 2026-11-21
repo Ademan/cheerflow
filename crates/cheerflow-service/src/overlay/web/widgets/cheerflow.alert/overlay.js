@@ -1,7 +1,7 @@
 "use strict";
 const defaults = {
   template: "{name} cheered {amount}!", anonymous: "Someone", amount: "local", duration: 8,
-  show_message: true, follow_suggestion: true, image: null, sound: null, volume: 0.8,
+  show_message: true, image: null, sound: null, volume: 0.8,
   font_size: "8vmin", text_color: "#ffffff", accent_color: "#f7931a", position: "bottom",
 };
 const cf = Cheerflow.overlay({ defaults });
@@ -40,9 +40,9 @@ cf.onAlert(
   async (alert, settings) => {
     const cheer = alert.cheer;
     // Follow the service's suggestion: a top-up that didn't pay for a
-    // message shows the name only (browser-source.md §5.3).
-    const withMessage = settings.show_message && cheer.message &&
-      (!settings.follow_suggestion || alert.suggest === "alert");
+    // message shows the name only (browser-source.md §5.3). Not a setting:
+    // the streamer's minimum is what a message costs.
+    const withMessage = settings.show_message && cheer.message && alert.suggest === "alert";
     const name = (cheer.name || "").trim() || settings.anonymous;
     renderHeadline(settings.template, name, Cheerflow.formatAmount(cheer, settings.amount));
     Cheerflow.text(message, withMessage ? cheer.message : "");
@@ -64,6 +64,6 @@ cf.onAlert(
     await sleep(450);
     box.hidden = true;
   },
-  // Below min never alerts unless the streamer turned suggestions off.
-  (alert, settings) => !settings.follow_suggestion || alert.suggest !== "none",
+  // Below min never alerts.
+  (alert) => alert.suggest !== "none",
 );

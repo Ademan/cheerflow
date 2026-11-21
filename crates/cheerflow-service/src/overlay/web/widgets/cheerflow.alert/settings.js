@@ -1,7 +1,7 @@
 "use strict";
 const defaults = {
   template: "{name} cheered {amount}!", anonymous: "Someone", amount: "local", duration: 8,
-  show_message: true, follow_suggestion: true, image: null, sound: null, volume: 0.8,
+  show_message: true, image: null, sound: null, volume: 0.8,
   font_size: "8vmin", text_color: "#ffffff", accent_color: "#f7931a", position: "bottom",
 };
 const form = document.getElementById("form");

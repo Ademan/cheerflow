@@ -1,7 +1,7 @@
 {
   "id": "cheerflow.alert",
   "name": "Alert box",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "protocol": 1,
   "overlay": "overlay.html",
   "settings_page": "settings.html",
@@ -15,7 +15,6 @@
     "amount": "local",
     "duration": 8,
     "show_message": true,
-    "follow_suggestion": true,
     "image": null,
     "sound": null,
     "volume": 0.8,
