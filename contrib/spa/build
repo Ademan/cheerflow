@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Builds the cheer page for release from a git commit (default.nix): a page
+# per network (bitcoin, signet, regtest), each with its Content Security
+# Policy, and SHA256SUMS over them, in target/spa-release.
+#
+#   contrib/spa/build [commit]          # HEAD by default
+#   contrib/spa/build --check [commit]  # build again and compare: reproducible?
+#
+# Only committed changes are built. Upload target/spa-release/bitcoin to
+# https://tip.cheerflow.org/ and target/spa-release/signet to
+# https://signet.tip.cheerflow.org/, and publish SHA256SUMS with the commit.
+
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+out=$repo/target/spa-release
+
+log() { echo "spa: $*" >&2; }
+die() { log "$*"; exit 1; }
+
+nix_cmd() {
+	local nix=nix
+	if ! command -v nix > /dev/null; then
+		nix=/nix/var/nix/profiles/default/bin/nix
+		[ -x "$nix" ] || die "nix not found"
+	fi
+	"$nix" --extra-experimental-features 'nix-command flakes' --option accept-flake-config false "$@"
+}
+
+check=()
+if [ "${1:-}" = --check ]; then
+	check=(--rebuild)
+	shift
+fi
+rev=$(git -C "$repo" rev-parse --verify "${1:-HEAD}^{commit}")
+if [ -z "${1:-}" ] && [ -n "$(git -C "$repo" status --porcelain --untracked-files=no)" ]; then
+	log "uncommitted changes aren't in the build; building $rev"
+fi
+
+nix_cmd build "${check[@]}" --out-link "$out" -f "$here/default.nix" --argstr rev "$rev"
+log "built $rev in $out"
+log "SHA256SUMS: $(sha256sum "$out/SHA256SUMS" | cut -d' ' -f1)"
