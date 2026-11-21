@@ -66,7 +66,7 @@ const WIDGET_CSP: &str = "default-src 'none'; script-src SELF; style-src SELF 'u
 /// What the overlay server is started with.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Where instances and assets live, under `overlay/`.
+    /// Where assets and installed widgets live, under `overlay/`.
     pub datadir: PathBuf,
     /// The ledger file.
     pub ledger: PathBuf,
@@ -804,10 +804,12 @@ async fn handle(
         "save" if mode == Mode::Settings => {
             let settings = message["settings"].clone();
             let revision = message["revision"].as_u64().unwrap_or(0);
-            match shared
-                .instances
-                .save_settings(&instance.id, settings.clone(), revision)
-            {
+            match shared.instances.save_settings(
+                &instance.id,
+                settings.clone(),
+                revision,
+                Some(&manifest.version),
+            ) {
                 Ok(Ok(saved)) => {
                     let _ = hub
                         .send(ToHub::Broadcast(json!({
@@ -1085,9 +1087,6 @@ async fn run_hub(shared: Arc<Shared>, id: String, mut receiver: mpsc::Receiver<T
     let mut alerts = false;
     // Checked now and then, so expiries happen and a changed widget is seen.
     let mut tick = tokio::time::interval(Duration::from_secs(15));
-    if let Err(error) = shared.store.lock().unwrap().register(&id) {
-        shared.fail(error);
-    }
     loop {
         // What the instance is now.
         match shared.instances.get(&id) {

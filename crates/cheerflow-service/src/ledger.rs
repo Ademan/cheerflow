@@ -27,7 +27,7 @@ use crate::delivery::streamlabs::{self, Decision};
 use crate::delivery::{self, Undelivered};
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -234,8 +234,8 @@ CREATE INDEX deliveries_open ON deliveries (sink, state)
 /// Schema version 3: deliveries can be stuck.
 const STUCK: &str = "ALTER TABLE deliveries ADD COLUMN stuck_since INTEGER;";
 
-/// Schema version 4: the overlay's cheers feed and alert queues
-/// (`browser-source.md` §5.3, §5.4, §6.4).
+/// Schema version 4: the overlay's cheers feed (`browser-source.md` §5.3,
+/// §6.4). Its instances and their alert queues are version 10's.
 const OVERLAY: &str = "
 -- What each credit became on the overlay: one row per credit, once decided.
 -- Entries are the cheers feed, in `seq` order: the order they entered it,
@@ -263,10 +263,46 @@ CREATE TABLE overlay_feed (
 );
 CREATE INDEX overlay_feed_request ON overlay_feed (request_id);
 
+";
+
+/// Schema version 10: widget instances (`browser-source.md` §3.2, §4.4),
+/// which were one JSON file each in `overlay/instances/`, and each one's
+/// alert queue (§5.4), now tied to it. A version 4 to 9 ledger's queues are
+/// dropped, not carried over: before 0.1.0 there's nothing to upgrade, and
+/// the instance files aren't imported.
+const OVERLAY_INSTANCES: &str = "
+-- An instance of a widget type: a name, the token in its OBS URL, and the
+-- widget's settings. Widget types are files (overlay/widgets/), so `widget`
+-- names one without a foreign key: an instance of a removed type is broken
+-- until it's removed.
+CREATE TABLE overlay_instances (
+    -- Short, random, lower-case hex.
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    -- The widget type's id, e.g. 'cheerflow.alert'.
+    widget         TEXT NOT NULL,
+    -- The secret in its OBS URL.
+    token          TEXT NOT NULL UNIQUE,
+    -- The widget's settings, opaque to the server: a JSON object.
+    settings       TEXT NOT NULL CHECK (json_valid(settings)
+                       AND json_type(settings) = 'object'
+                       AND length(settings) <= 262144),
+    -- Bumped on every save; a save from a stale revision is refused.
+    revision       INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    -- The widget version that last saved the settings; NULL until a save.
+    widget_version TEXT,
+    -- The streamer's own CSS, passed to the widget (§8.3).
+    custom_css     TEXT NOT NULL DEFAULT '',
+    created_at     INTEGER NOT NULL,
+    -- How far its alert queue has taken entries from the feed. A new
+    -- instance starts at the end, so it doesn't replay history.
+    alert_seq      INTEGER NOT NULL
+);
+
 -- Each alert instance's queue: feed entries offered to it, and replays.
 CREATE TABLE overlay_alerts (
     id             INTEGER PRIMARY KEY,
-    instance       TEXT NOT NULL,
+    instance       TEXT NOT NULL REFERENCES overlay_instances ON DELETE CASCADE,
     seq            INTEGER NOT NULL REFERENCES overlay_feed,
     replay         INTEGER NOT NULL CHECK (replay IN (0, 1)),
     -- queued: waiting; sent: on its way to a page, not yet handled;
@@ -287,12 +323,6 @@ CREATE TABLE overlay_alerts (
 CREATE INDEX overlay_alerts_open ON overlay_alerts (instance, state)
     WHERE state IN ('queued', 'sent', 'handled');
 
--- How far each instance's queue has taken entries from the feed. A new
--- instance starts at the end of the feed, so it doesn't replay history.
-CREATE TABLE overlay_instances (
-    instance       TEXT PRIMARY KEY,
-    alert_seq      INTEGER NOT NULL
-);
 ";
 
 /// Schema version 5: what the streamer decided in the review queue
@@ -608,6 +638,7 @@ impl Ledger {
                 tx.execute_batch(SCHEMA)?;
                 tx.execute_batch(DELIVERIES)?;
                 tx.execute_batch(OVERLAY)?;
+                tx.execute_batch(OVERLAY_INSTANCES)?;
                 tx.execute_batch(REVIEW)?;
                 tx.execute_batch(REQUEST_RELAYS)?;
                 tx.execute_batch(ENDPOINTS)?;
@@ -646,7 +677,15 @@ impl Ledger {
                     if version < 8 {
                         tx.execute_batch(APP_SETUP)?;
                     }
-                    tx.execute_batch(APP_SETTINGS)?;
+                    if version < 9 {
+                        tx.execute_batch(APP_SETTINGS)?;
+                    }
+                    if version >= 4 {
+                        tx.execute_batch(
+                            "DROP TABLE overlay_alerts; DROP TABLE overlay_instances;",
+                        )?;
+                    }
+                    tx.execute_batch(OVERLAY_INSTANCES)?;
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
                 }
@@ -3207,6 +3246,32 @@ pub(crate) mod tests {
         assert_eq!(pending[0].relays, ["ws://127.0.0.1:28777"]);
     }
 
+    /// Undoes schema version 10: the instances and queues as version 4
+    /// made them.
+    const UNDO_INSTANCES: &str = "DROP TABLE overlay_alerts; DROP TABLE overlay_instances;
+        CREATE TABLE overlay_alerts (id INTEGER PRIMARY KEY, instance TEXT NOT NULL,
+            seq INTEGER NOT NULL REFERENCES overlay_feed, replay INTEGER NOT NULL,
+            state TEXT NOT NULL, queued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+            sent_at INTEGER, handled_at INTEGER, ended_at INTEGER, reason TEXT);
+        CREATE TABLE overlay_instances (instance TEXT PRIMARY KEY, alert_seq INTEGER NOT NULL);
+        INSERT INTO overlay_instances VALUES ('old', 0);";
+
+    #[test]
+    fn migrates_a_version_9_ledger() {
+        let temp = TempLedger::new("migrate-9");
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger
+            .conn
+            .execute_batch(&format!("{UNDO_INSTANCES} PRAGMA user_version = 9;"))
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        // The old queues are dropped, not carried over.
+        assert_eq!(count(&ledger, "overlay_instances"), 0);
+        add_instance(&ledger, "new");
+        assert_eq!(count(&ledger, "overlay_instances"), 1);
+    }
+
     /// Undoes schema version 4.
     const DROP_OVERLAY: &str =
         "DROP TABLE overlay_alerts; DROP TABLE overlay_instances; DROP TABLE overlay_feed;";
@@ -3792,6 +3857,20 @@ pub(crate) mod tests {
         );
     }
 
+    /// An alert box `id`, as `Instances::create` makes it.
+    fn add_instance(ledger: &Ledger, id: &str) {
+        ledger
+            .conn
+            .execute(
+                "INSERT INTO overlay_instances
+                     (id, name, widget, token, settings, created_at, alert_seq)
+                 VALUES (?1, ?1, 'cheerflow.alert', ?1, '{}', 0,
+                         (SELECT coalesce(max(seq), 0) FROM overlay_feed))",
+                params![id],
+            )
+            .unwrap();
+    }
+
     #[test]
     fn alerts_queue_per_instance_and_are_never_resent_once_handled() {
         use crate::overlay::store::{Ending, Store};
@@ -3799,8 +3878,8 @@ pub(crate) mod tests {
         let temp = TempLedger::new("alerts");
         let mut ledger = with_pool(&temp);
         let mut store = Store::open(&temp.path()).unwrap();
-        // Registered before any cheer: it gets every alert from now on.
-        store.register("big").unwrap();
+        // Created before any cheer: it gets every alert from now on.
+        add_instance(&ledger, "big");
         invoiced_with_min(&mut ledger, &[(Method::Ark, Sats::new(3000).unwrap())]);
         let ark = movement(
             1,
@@ -3815,8 +3894,10 @@ pub(crate) mod tests {
 
         assert_eq!(store.enqueue("big", LATER).unwrap(), 1);
         assert_eq!(store.enqueue("big", LATER).unwrap(), 0, "each entry once");
-        // Registered after the cheer: starts at the end of the feed.
+        // Created after the cheer: starts at the end of the feed.
+        add_instance(&ledger, "late");
         assert_eq!(store.enqueue("late", LATER).unwrap(), 0);
+        assert!(store.enqueue("gone", LATER).is_err(), "no such instance");
 
         let alert = store.next("big", LATER).unwrap().unwrap();
         assert_eq!((alert.suggest.as_str(), alert.replay), ("alert", false));
@@ -3847,6 +3928,13 @@ pub(crate) mod tests {
         let later = Timestamp::from_secs(LATER.as_secs() + 61);
         assert_eq!(store.next("big", later).unwrap(), None);
         assert_eq!(store.queued("big", later).unwrap(), 0);
+
+        // Removing the instance removes its queue.
+        ledger
+            .conn
+            .execute("DELETE FROM overlay_instances WHERE id = 'big'", [])
+            .unwrap();
+        assert_eq!(count(&ledger, "overlay_alerts"), 0);
     }
 
     #[test]
@@ -3855,9 +3943,7 @@ pub(crate) mod tests {
 
         let temp = TempLedger::new("alerts-old");
         let mut ledger = with_pool(&temp);
-        let store = Store::open(&temp.path()).unwrap();
-        store.register("big").unwrap();
-        drop(store);
+        add_instance(&ledger, "big");
         invoiced_with_min(&mut ledger, &[(Method::Ark, Sats::new(3000).unwrap())]);
         let ark = movement(
             1,

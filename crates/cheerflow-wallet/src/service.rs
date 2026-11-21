@@ -175,7 +175,7 @@ async fn run(
         salt: keys.salt,
     };
     let store = Store::open(&datadir.join(LEDGER_FILE))?;
-    create_alert(datadir, &mut service.ledger, &store)?;
+    create_alert(datadir, &mut service.ledger)?;
     let Overlays {
         feeder,
         overlay,
@@ -521,7 +521,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                     }
                 }
                 Some(Request::AddOverlay(widget)) => {
-                    match add_overlay(&datadir, store, &widget) {
+                    match add_overlay(&datadir, &widget) {
                         Ok(_) => send_overlays(&datadir, overlay, updates).await,
                         Err(error) => {
                             let _ = updates.send(Update::Notice(format!(
@@ -680,17 +680,16 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
 /// Creates the alert box on first run, unless overlays were already set up
 /// (with `cheerflow overlay`), and never again, so removing it sticks
 /// (`cheerflow-wallet.md` §3.1.1).
-fn create_alert(datadir: &Path, ledger: &mut Ledger, store: &Store) -> anyhow::Result<()> {
+fn create_alert(datadir: &Path, ledger: &mut Ledger) -> anyhow::Result<()> {
     if ledger.user_value(AlertCreatedAt)?.is_some() {
         return Ok(());
     }
     let instances = Instances::new(datadir);
     if instances.list()?.is_empty() {
         let manifest = widgets::manifest(ALERT_WIDGET)?.context("no built-in alert box")?;
-        let instance = instances.create(&manifest.id, &manifest.name, manifest.defaults.clone())?;
         // Its alert queue starts now, so cheers before OBS opens it still
         // alert.
-        store.register(&instance.id)?;
+        instances.create(&manifest.id, &manifest.name, manifest.defaults.clone())?;
     }
     ledger.set_user_value(AlertCreatedAt, Some(Timestamp::now()))
 }
@@ -744,14 +743,11 @@ fn send_widgets(datadir: &Path, updates: &mpsc::UnboundedSender<Update>) {
 
 /// Adds an overlay of `widget` with its default settings, named after it.
 /// Its alert queue starts now, so cheers before OBS opens it still alert.
-fn add_overlay(datadir: &Path, store: &Store, widget: &str) -> anyhow::Result<Instance> {
+fn add_overlay(datadir: &Path, widget: &str) -> anyhow::Result<Instance> {
     let manifest = Registry::new(datadir)
         .manifest(widget)?
         .with_context(|| format!("no widget type {widget}"))?;
-    let instance =
-        Instances::new(datadir).create(&manifest.id, &manifest.name, manifest.defaults.clone())?;
-    store.register(&instance.id)?;
-    Ok(instance)
+    Instances::new(datadir).create(&manifest.id, &manifest.name, manifest.defaults.clone())
 }
 
 /// Publishes the profile named `name` in the background, telling the

@@ -82,8 +82,7 @@ mod tests {
 
     #[test]
     fn deletes_old_unreferenced_assets_only() {
-        let datadir = std::env::temp_dir().join(format!("cheerflow-assets-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&datadir);
+        let datadir = crate::overlay::instances::tests::datadir("assets");
         let assets = dir(&datadir);
         std::fs::create_dir_all(&assets).unwrap();
         let hash = |n: u8| format!("{n:x}").repeat(64);
@@ -125,9 +124,6 @@ mod tests {
         left.sort();
         assert_eq!(left, vec![hash(1), hash(2), "notes.txt".to_owned()]);
 
-        // An instance that can't be read stops it.
-        std::fs::write(datadir.join("overlay/instances/broken.json"), b"{").unwrap();
-        assert!(collect(&datadir, GRACE, later).is_err());
         std::fs::remove_dir_all(&datadir).unwrap();
     }
 }

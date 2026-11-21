@@ -65,8 +65,8 @@ impl Store {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         anyhow::ensure!(
-            version >= 4,
-            "the ledger has no overlay tables (version {version})"
+            version >= 10,
+            "the ledger has no overlay instances (version {version})"
         );
         Ok(Store { conn })
     }
@@ -133,30 +133,22 @@ impl Store {
         Ok(cheers)
     }
 
-    /// Makes sure `instance` has a queue. A new one starts at the end of
-    /// the feed.
-    pub fn register(&self, instance: &str) -> anyhow::Result<()> {
-        self.conn.execute(
-            "INSERT OR IGNORE INTO overlay_instances (instance, alert_seq)
-             VALUES (?1, (SELECT coalesce(max(seq), 0) FROM overlay_feed))",
-            params![instance],
-        )?;
-        Ok(())
-    }
-
     /// Queues for `instance` the feed entries offered to alert widgets that
     /// entered the feed since it last looked, unless already past their
-    /// alert age. Returns how many were queued.
+    /// alert age. Returns how many were queued. Each instance's queue
+    /// starts where the feed was when it was created.
     pub fn enqueue(&mut self, instance: &str, now: Timestamp) -> anyhow::Result<u32> {
-        self.register(instance)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let from: i64 = tx.query_row(
-            "SELECT alert_seq FROM overlay_instances WHERE instance = ?1",
-            params![instance],
-            |row| row.get(0),
-        )?;
+        let from: i64 = tx
+            .query_row(
+                "SELECT alert_seq FROM overlay_instances WHERE id = ?1",
+                params![instance],
+                |row| row.get(0),
+            )
+            .optional()?
+            .with_context(|| format!("no overlay instance {instance}"))?;
         let queued = tx.execute(
             "INSERT INTO overlay_alerts (instance, seq, replay, state, queued_at, expires_at)
              SELECT ?1, seq, 0, 'queued', ?3, alert_expires_at FROM overlay_feed
@@ -167,7 +159,7 @@ impl Store {
         tx.execute(
             "UPDATE overlay_instances
              SET alert_seq = (SELECT coalesce(max(seq), 0) FROM overlay_feed)
-             WHERE instance = ?1",
+             WHERE id = ?1",
             params![instance],
         )?;
         tx.commit()?;

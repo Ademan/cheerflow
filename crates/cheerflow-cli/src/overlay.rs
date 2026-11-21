@@ -6,9 +6,7 @@ use std::path::Path;
 use anyhow::Context;
 use cheerflow_service::overlay::instances::{Instance, Instances};
 use cheerflow_service::overlay::server::{DEFAULT_PORT, Overlay};
-use cheerflow_service::overlay::store::Store;
 use cheerflow_service::overlay::widgets::{Manifest, Registry};
-use cheerflow_service::startup::LEDGER_FILE;
 
 #[derive(clap::Subcommand)]
 pub enum Command {
@@ -130,13 +128,9 @@ pub fn run(datadir: &Path, command: Command) -> anyhow::Result<()> {
                 .manifest(&widget)?
                 .with_context(|| format!("no widget {widget}; see `overlay widgets`"))?;
             let name = name.unwrap_or_else(|| manifest.name.clone());
-            let instance = instances.create(&manifest.id, &name, manifest.defaults.clone())?;
             // Its alert queue starts now, so cheers before OBS opens it
             // still alert.
-            let ledger = datadir.join(LEDGER_FILE);
-            if ledger.exists() {
-                Store::open(&ledger)?.register(&instance.id)?;
-            }
+            let instance = instances.create(&manifest.id, &name, manifest.defaults.clone())?;
             println!("Added:");
             print_instance(&instance, port);
             if let Some((width, height)) = manifest.size {
