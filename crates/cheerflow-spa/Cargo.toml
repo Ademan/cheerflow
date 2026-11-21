@@ -7,7 +7,6 @@ edition = "2024"
 cheerflow-payer = { workspace = true }
 cheerflow-proto = { workspace = true }
 cheerflow-rates = { workspace = true }
-cheerflow-theme = { workspace = true }
 ark-lib = { workspace = true, features = ["wasm-web"] }
 bitcoin = { workspace = true }
 bip321 = { workspace = true }

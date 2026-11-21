@@ -21,14 +21,20 @@ const GLUE: Asset = asset!("/assets/nostr-pow-worker/nostr_pow_worker.js");
 const WASM: Asset = asset!("/assets/nostr-pow-worker/nostr_pow_worker_bg.wasm");
 
 /// The network the page is built for: `CHEERFLOW_NETWORK` at build time
-/// (`bitcoin`, `signet`, `testnet`, `testnet4` or `regtest`), mainnet if
-/// unset. A build setting, not a link parameter, so a link can't turn off
-/// the test-network warning.
+/// (`bitcoin`, `signet`, `testnet`, `testnet4` or `regtest`), required and
+/// checked by build.rs. A build setting, not a link parameter, so a link
+/// can't turn off the test-network warning.
 pub fn network() -> bitcoin::Network {
-    match option_env!("CHEERFLOW_NETWORK") {
-        Some(name) => name.parse().expect("CHEERFLOW_NETWORK names a network"),
-        None => bitcoin::Network::Bitcoin,
-    }
+    env!("CHEERFLOW_NETWORK")
+        .parse()
+        .expect("build.rs checked CHEERFLOW_NETWORK")
+}
+
+/// The commit the page was built from: `CHEERFLOW_SOURCE` at build time,
+/// set by the release build (`contrib/spa`); none for a development build.
+/// Shown so a viewer can rebuild that commit and compare.
+pub fn source() -> Option<&'static str> {
+    option_env!("CHEERFLOW_SOURCE")
 }
 
 /// The page's own exchange rates (`cheerflow-spa.md` §3.10): fetched on

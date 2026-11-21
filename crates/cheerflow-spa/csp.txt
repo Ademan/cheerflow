@@ -1,0 +1,8 @@
+default-src 'none'
+script-src 'self' 'wasm-unsafe-eval'
+style-src 'self'
+img-src 'self'
+connect-src 'self' wss: https://api.coinbase.com https://api.kraken.com https://api.yadio.io https://blockchain.info https://api.coingecko.com
+worker-src 'self'
+base-uri 'none'
+form-action 'none'

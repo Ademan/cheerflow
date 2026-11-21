@@ -1178,7 +1178,6 @@ dependencies = [
  "cheerflow-payer",
  "cheerflow-proto",
  "cheerflow-rates",
- "cheerflow-theme",
  "dioxus",
  "getrandom 0.4.3",
  "js-sys",
