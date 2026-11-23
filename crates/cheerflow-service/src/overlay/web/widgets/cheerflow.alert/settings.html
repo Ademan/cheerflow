@@ -11,6 +11,7 @@
   <form id="form">
     <label>Headline <input name="template" type="text" aria-describedby="template-hint"></label>
     <p class="hint" id="template-hint">{name} and {amount} are replaced.</p>
+    <label>Headline for a top-up <input name="topup_template" type="text"></label>
     <label>Name for cheers without one <input name="anonymous" type="text"></label>
     <label>Amount shown
       <select name="amount">
@@ -21,6 +22,15 @@
     </label>
     <label>Seconds on screen <input name="duration" type="number" min="1" max="60"></label>
     <label class="check"><input name="show_message" type="checkbox"> Show messages</label>
+    <fieldset>
+      <legend>When to alert</legend>
+      <p class="hint">A cheer alerts once it's paid in full, however the viewer's wallet split the payment. Cheers below your minimum never alert.</p>
+      <label class="check"><input name="short_cheers" type="checkbox" aria-describedby="short-hint"> Alert for short cheers</label>
+      <p class="hint" id="short-hint">A cheer paid only in part, but at least your minimum, alerts when its invoice expires.</p>
+      <label class="check"><input name="replays" type="checkbox" aria-describedby="replays-hint"> Alert again for top-ups</label>
+      <p class="hint" id="replays-hint">A top-up that meets your minimum on its own shows the alert again, with the message.</p>
+      <label>Seconds between a cheer's alerts <input name="cooldown" type="number" min="0" max="3600"></label>
+    </fieldset>
     <label>Position
       <select name="position">
         <option value="bottom">Bottom</option>

@@ -103,7 +103,7 @@ impl Instances {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         anyhow::ensure!(
-            version >= 10,
+            version >= 11,
             "the ledger has no overlay instances (version {version}); start the service once"
         );
         Ok(Some(conn))
@@ -134,15 +134,13 @@ impl Instances {
     }
 
     /// Creates an instance of `widget` named `name`, with `settings` to
-    /// start from. Its alert queue starts at the end of the feed.
+    /// start from.
     pub fn create(&self, widget: &str, name: &str, settings: Value) -> anyhow::Result<Instance> {
         let conn = self.conn()?;
         let id = random(6);
         conn.execute(
-            "INSERT INTO overlay_instances
-                 (id, name, widget, token, settings, created_at, alert_seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6,
-                     (SELECT coalesce(max(seq), 0) FROM overlay_feed))",
+            "INSERT INTO overlay_instances (id, name, widget, token, settings, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 id,
                 name,

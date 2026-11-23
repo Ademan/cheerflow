@@ -456,7 +456,7 @@ pub fn from_report(report: &Report) -> Vec<Update> {
 pub fn refreshes(report: &Report) -> (bool, bool) {
     match report {
         Report::Credited(_) => (true, false),
-        Report::Fed(fed) => (false, !fed.entries.is_empty()),
+        Report::Fed(fed) => (false, !fed.versions.is_empty()),
         _ => (false, false),
     }
 }
@@ -469,18 +469,6 @@ pub fn from_overlay(event: &OverlayEvent, accepting: bool) -> Option<String> {
             "OBS started streaming, but cheers are paused: press Accept to take them.".to_owned(),
         ),
         OverlayEvent::Streaming { .. } => None,
-        OverlayEvent::Unanswered {
-            instance,
-            cheer: Some(_),
-        } => Some(format!(
-            "The overlay {instance} didn't start an alert in time, so it wasn't shown. Is its browser source open in OBS?"
-        )),
-        OverlayEvent::Unanswered {
-            instance,
-            cheer: None,
-        } => Some(format!(
-            "The overlay {instance} didn't start the test alert in time."
-        )),
         OverlayEvent::Failed(error) => Some(format!("The overlay: {error}")),
     }
 }

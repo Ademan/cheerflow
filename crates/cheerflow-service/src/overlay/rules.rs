@@ -141,18 +141,15 @@ impl Payment {
 }
 
 impl Money {
-    fn from_json(money: &Value) -> Option<Money> {
+    pub(crate) fn from_json(money: &Value) -> Option<Money> {
         Some(Money {
             value: money["value"].as_str()?.to_owned(),
             currency: money["currency"].as_str()?.to_owned(),
         })
     }
 
-    fn to_json(money: &Option<Money>) -> Value {
-        match money {
-            Some(money) => json!({ "value": money.value, "currency": money.currency }),
-            None => Value::Null,
-        }
+    pub(crate) fn to_json(&self) -> Value {
+        json!({ "value": self.value, "currency": self.currency })
     }
 }
 
@@ -200,8 +197,8 @@ impl Occurrence {
             "at": self.at,
             "cheer": self.cheer,
             "sats": self.sats,
-            "credited": Money::to_json(&self.credited),
-            "local": Money::to_json(&self.local),
+            "credited": self.credited.as_ref().map_or(Value::Null, Money::to_json),
+            "local": self.local.as_ref().map_or(Value::Null, Money::to_json),
         })
     }
 }
@@ -361,7 +358,7 @@ fn occurrence(
 
 /// The sum of amounts in one currency, with as many places as the most
 /// precise; `None` if any is missing, or they differ in currency.
-fn sum<'a>(amounts: impl Iterator<Item = Option<&'a Money>>) -> Option<Money> {
+pub(crate) fn sum<'a>(amounts: impl Iterator<Item = Option<&'a Money>>) -> Option<Money> {
     let mut currency: Option<&str> = None;
     let mut places = 0usize;
     let mut parts = Vec::new();

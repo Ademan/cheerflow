@@ -12,7 +12,7 @@
 //!   hold no data.
 //! - `/a/<sha256>`: uploaded assets, addressed by hash.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -35,11 +35,11 @@ use tokio::sync::{mpsc, watch};
 
 use super::assets;
 use super::instances::{Instance, Instances, SaveError, random, same_secret};
-use super::store::{Ending, Store};
+use super::store::{AlertState, Show, Shown, Store};
 use super::widgets::{self, Manifest, Registry};
 
 /// The feed protocol's version (`browser-source.md` §5.2).
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 /// The default port (`browser-source.md` §3.2): fixed, since OBS keeps the
 /// URL.
 pub const DEFAULT_PORT: u16 = 28420;
@@ -71,7 +71,9 @@ pub struct Config {
     /// The ledger file.
     pub ledger: PathBuf,
     pub port: u16,
-    /// How long a replayed alert may wait.
+    /// Nothing alerts once its request is older than this, in seconds
+    /// (`browser-source.md` §5.4.1): pages get it, and the shown record and
+    /// the streamer's shows are kept this long.
     pub alert_age: u64,
 }
 
@@ -86,12 +88,6 @@ pub struct Status {
 pub enum Event {
     /// OBS started or stopped streaming, as an overlay page saw it.
     Streaming { started: bool, instance: String },
-    /// No open page started an alert within the widget's time, so it
-    /// wasn't shown; `cheer` is its cheer's id, or `None` for a test.
-    Unanswered {
-        instance: String,
-        cheer: Option<String>,
-    },
     /// A task failed; it goes on.
     Failed(String),
 }
@@ -138,7 +134,6 @@ impl Overlay {
             })?;
         let addr = listener.local_addr()?;
         let store = Store::open(&config.ledger)?;
-        store.recover(Timestamp::now())?;
         let shared = Arc::new(Shared {
             instances: Instances::new(&config.datadir),
             widgets: Registry::new(&config.datadir),
@@ -155,11 +150,6 @@ impl Overlay {
             ],
             config,
         });
-        // Every alert instance's queue runs from the start, so its alerts
-        // are queued (and age out) even before OBS opens it.
-        for instance in shared.instances.list()? {
-            shared.hub(&instance.id);
-        }
         // Unused uploads go, now and then (browser-source.md §4.5).
         let datadir = shared.config.datadir.clone();
         let events = shared.events.clone();
@@ -229,50 +219,80 @@ impl Overlay {
     /// Sends a test alert to `instance`'s pages, previews included.
     pub async fn test_alert(&self, id: &str, sample: Value) -> anyhow::Result<()> {
         let instance = self.instance(id)?;
-        self.shared
-            .hub(&instance.id)
-            .send(ToHub::Test(sample))
+        let n = self.shared.page_id();
+        let command = json!({
+            "id": format!("t_{n}"),
+            "kind": "test",
+            "issued_at": Timestamp::now().as_secs(),
+            "cheer": test_cheer(&sample, n),
+        });
+        self.send(&instance.id, ALERT_PAGES, command_message(command))
             .await
-            .ok()
-            .context("the instance's queue stopped")
     }
 
-    /// Queues cheer `seq` (its id without `c_`) again for `instance`.
-    pub async fn replay(&self, id: &str, seq: i64) -> anyhow::Result<()> {
+    /// Asks `instance` to show cheer `cheer_id` (`browser-source.md`
+    /// §5.4.3): sent to its open pages, and kept for those that open within
+    /// the alert age.
+    pub async fn show(&self, id: &str, cheer_id: &str) -> anyhow::Result<()> {
         let instance = self.instance(id)?;
-        self.shared.store.lock().unwrap().replay(
-            &instance.id,
-            seq,
-            Timestamp::now(),
-            self.shared.config.alert_age,
-        )?;
-        let _ = self.shared.hub(&instance.id).send(ToHub::Poke).await;
-        Ok(())
+        let show =
+            self.shared
+                .store
+                .lock()
+                .unwrap()
+                .add_show(&instance.id, cheer_id, Timestamp::now())?;
+        self.send(&instance.id, &[PageKind::Overlay], show_message(&show))
+            .await
+    }
+
+    /// Asks every alert instance to show cheer `cheer_id`; returns how many
+    /// were asked.
+    pub async fn show_everywhere(&self, cheer_id: &str) -> anyhow::Result<usize> {
+        let mut asked = 0;
+        for instance in self.shared.instances.list()? {
+            if self.has_alerts(&instance) {
+                self.show(&instance.id, cheer_id).await?;
+                asked += 1;
+            }
+        }
+        Ok(asked)
+    }
+
+    /// Ends the alert `instance`'s pages are showing now, if any.
+    pub async fn skip(&self, id: &str) -> anyhow::Result<()> {
+        let instance = self.instance(id)?;
+        let command = json!({
+            "id": format!("s_{}", self.shared.page_id()),
+            "kind": "skip",
+            "issued_at": Timestamp::now().as_secs(),
+        });
+        self.send(&instance.id, ALERT_PAGES, command_message(command))
+            .await
     }
 
     /// Pauses or resumes `instance`'s alerts.
     pub async fn pause_alerts(&self, id: &str, paused: bool) -> anyhow::Result<()> {
         let instance = self.instance(id)?;
-        let _ = self
-            .shared
-            .hub(&instance.id)
-            .send(ToHub::Pause(paused))
-            .await;
-        Ok(())
+        self.shared
+            .store
+            .lock()
+            .unwrap()
+            .set_paused(&instance.id, paused)?;
+        self.send_status(&instance.id).await
     }
 
-    /// Ends every alert waiting for `instance`; returns how many.
-    pub fn clear(&self, id: &str) -> anyhow::Result<u32> {
+    /// Drops everything due for `instance` and not yet started.
+    pub async fn clear(&self, id: &str) -> anyhow::Result<()> {
         let instance = self.instance(id)?;
         self.shared
             .store
             .lock()
             .unwrap()
-            .clear(&instance.id, Timestamp::now())
+            .clear(&instance.id, Timestamp::now())?;
+        self.send_status(&instance.id).await
     }
 
-    /// Each instance, with how many OBS pages have it open and how many
-    /// alerts wait.
+    /// Each instance, with how many OBS pages have it open.
     pub async fn summary(&self) -> anyhow::Result<Vec<Summary>> {
         let mut summaries = Vec::new();
         for instance in self.shared.instances.list()? {
@@ -283,29 +303,56 @@ impl Overlay {
                 .send(ToHub::Count(reply))
                 .await;
             let pages = answer.await.unwrap_or(0);
-            let (queued, unanswered) = {
-                let store = self.shared.store.lock().unwrap();
-                let now = Timestamp::now();
-                (
-                    store.queued(&instance.id, now)?,
-                    store.unanswered(&instance.id, now - Duration::from_secs(86400))?,
-                )
-            };
-            let alerts = self
+            let alerts = self.has_alerts(&instance);
+            let state = self
                 .shared
-                .widgets
-                .manifest(&instance.widget)?
-                .is_some_and(|m| m.has_feed("alerts"));
+                .store
+                .lock()
+                .unwrap()
+                .alert_state(&instance.id)?;
             summaries.push(Summary {
                 url: self.overlay_url(&instance),
                 instance,
                 pages,
-                queued,
-                unanswered,
                 alerts,
+                paused: state.paused,
             });
         }
         Ok(summaries)
+    }
+
+    fn has_alerts(&self, instance: &Instance) -> bool {
+        self.shared
+            .widgets
+            .manifest(&instance.widget)
+            .ok()
+            .flatten()
+            .is_some_and(|m| m.has_feed("alerts"))
+    }
+
+    /// Sends `message` to `instance`'s pages of `kinds`.
+    async fn send(&self, instance: &str, kinds: &[PageKind], message: Value) -> anyhow::Result<()> {
+        self.shared
+            .hub(instance)
+            .send(ToHub::Send {
+                kinds: kinds.to_vec(),
+                message,
+            })
+            .await
+            .ok()
+            .context("the instance's hub stopped")
+    }
+
+    /// Sends `instance`'s pages its status, after the streamer changed it.
+    async fn send_status(&self, instance: &str) -> anyhow::Result<()> {
+        let accepting = self.shared.status.borrow().accepting;
+        let state = self.shared.store.lock().unwrap().alert_state(instance)?;
+        self.send(
+            instance,
+            &[PageKind::Overlay, PageKind::Preview, PageKind::Settings],
+            status_message(accepting, Some(state)),
+        )
+        .await
     }
 
     fn instance(&self, id: &str) -> anyhow::Result<Instance> {
@@ -323,12 +370,10 @@ pub struct Summary {
     pub url: String,
     /// OBS pages connected, previews not counted.
     pub pages: usize,
-    /// Alerts waiting.
-    pub queued: u32,
-    /// Alerts no page started in time, in the last day.
-    pub unanswered: u32,
     /// The widget shows alerts.
     pub alerts: bool,
+    /// The streamer paused its alerts.
+    pub paused: bool,
 }
 
 impl Shared {
@@ -672,7 +717,7 @@ async fn page(
         .context("no such widget")?;
     let mut status = shared.status.clone();
     let mut feed = shared.feed.clone();
-    let hello = json!({
+    let mut hello = json!({
         "type": "hello",
         "protocol": PROTOCOL,
         "instance": { "id": instance.id, "name": instance.name },
@@ -687,8 +732,41 @@ async fn page(
         "custom_css": instance.custom_css,
         "accepting": status.borrow_and_update().accepting,
         "preview_url": preview_url,
+        "alert_age": shared.config.alert_age,
     });
+    // A page that shows one-off things gets what it needs to catch up
+    // (browser-source.md §5.4.2): the shown record, and for alerts the
+    // shows waiting. A settings preview gets test traffic only.
+    let alerts = manifest.has_feed("alerts");
+    let records = alerts || manifest.has_feed("shown");
+    let mut state = None;
+    if records && mode == Mode::Overlay {
+        let (shown, shows, alert_state) = {
+            let store = shared.store.lock().unwrap();
+            let now = Timestamp::now();
+            let age = shared.config.alert_age;
+            (
+                store.shown(&instance.id, now, age)?,
+                store.shows(&instance.id, now, age)?,
+                store.alert_state(&instance.id)?,
+            )
+        };
+        let shown: serde_json::Map<String, Value> = shown
+            .into_iter()
+            .map(|s| (s.key, json!({ "seq": s.seq, "at": s.at, "cheer": s.cheer })))
+            .collect();
+        hello["shown"] = Value::Object(shown);
+        if alerts {
+            hello["commands"] = shows
+                .iter()
+                .map(|show| show_message(show)["command"].clone())
+                .collect();
+            state = Some(alert_state);
+        }
+    }
     send(&mut socket, &hello).await?;
+    let accepting = status.borrow().accepting;
+    send(&mut socket, &status_message(accepting, state)).await?;
 
     let id = shared.page_id();
     let (to_page, mut from_hub) = mpsc::channel::<Value>(64);
@@ -734,8 +812,7 @@ async fn page(
                 let page = shared.store.lock().unwrap().feed(cursor, None, super::store::MAX_PAGE);
                 match page {
                     Ok(page) => {
-                        for cheer in page.cheers {
-                            let seq = seq_of(&cheer);
+                        for (cheer, seq) in page.cheers.into_iter().zip(page.positions) {
                             cursor = Some(seq.max(cursor.unwrap_or(0)));
                             send(&mut socket, &json!({ "type": "cheer", "cheer": cheer, "cursor": cursor })).await?;
                         }
@@ -745,7 +822,12 @@ async fn page(
             }
             Ok(()) = status.changed(), if manifest.has_feed("status") || mode == Mode::Settings => {
                 let accepting = status.borrow_and_update().accepting;
-                send(&mut socket, &json!({ "type": "status", "accepting": accepting, "session": Value::Null })).await?;
+                let state = if alerts && mode == Mode::Overlay {
+                    shared.store.lock().unwrap().alert_state(&instance.id).ok()
+                } else {
+                    None
+                };
+                send(&mut socket, &status_message(accepting, state)).await?;
             }
             _ = ping.tick() => {
                 socket.send(Message::Ping(Bytes::new())).await?;
@@ -769,13 +851,30 @@ async fn handle(
 ) -> Option<Value> {
     let request = message.get("request").cloned().unwrap_or(Value::Null);
     match message["type"].as_str()? {
-        "alert_started" | "alert_done" | "alert_skipped" if mode != Mode::Settings => {
-            let _ = hub
-                .send(ToHub::FromPage {
-                    message: message.clone(),
+        // What an OBS page started showing (browser-source.md §5.4.2).
+        "shown"
+            if mode == Mode::Overlay
+                && (manifest.has_feed("alerts") || manifest.has_feed("shown")) =>
+        {
+            let shown = (|| {
+                Some(Shown {
+                    key: message["key"].as_str()?.to_owned(),
+                    seq: message["seq"].as_i64()?,
+                    at: message["at"].as_u64()?,
+                    cheer: message["cheer"].as_str().map(str::to_owned),
                 })
-                .await;
-            None
+            })();
+            let recorded = match shown {
+                Some(shown) => shared
+                    .store
+                    .lock()
+                    .unwrap()
+                    .record_shown(&instance.id, &shown),
+                None => Err(anyhow::anyhow!("a shown message needs key, seq and at")),
+            };
+            recorded.err().map(
+                |error| json!({ "type": "error", "code": "shown", "message": error.to_string() }),
+            )
         }
         "subscribe" if manifest.has_feed("cheers") || mode == Mode::Settings => {
             let after = message["cursor"]
@@ -834,7 +933,19 @@ async fn handle(
         }
         "test_alert" if mode == Mode::Settings => {
             let sample = message["sample"].clone();
-            let _ = hub.send(ToHub::Test(sample)).await;
+            let n = shared.page_id();
+            let command = json!({
+                "id": format!("t_{n}"),
+                "kind": "test",
+                "issued_at": Timestamp::now().as_secs(),
+                "cheer": test_cheer(&sample, n),
+            });
+            let _ = hub
+                .send(ToHub::Send {
+                    kinds: ALERT_PAGES.to_vec(),
+                    message: command_message(command),
+                })
+                .await;
             Some(json!({ "type": "test_sent", "request": request }))
         }
         "visibility" => None,
@@ -854,14 +965,6 @@ async fn handle(
             json!({ "type": "error", "code": "unknown", "message": "unknown or not allowed here" }),
         ),
     }
-}
-
-fn seq_of(cheer: &Value) -> i64 {
-    cheer["id"]
-        .as_str()
-        .and_then(|id| id.strip_prefix("c_"))
-        .and_then(|seq| seq.parse().ok())
-        .unwrap_or(0)
 }
 
 async fn send(socket: &mut WebSocket, message: &Value) -> anyhow::Result<()> {
@@ -1022,13 +1125,16 @@ pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
 /// What a page is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageKind {
-    /// An OBS page: gets alerts.
+    /// An OBS page (or the OBS URL in a browser).
     Overlay,
     /// A preview in a settings page: gets test alerts only.
     Preview,
     /// A settings page: gets broadcasts.
     Settings,
 }
+
+/// The pages that show alerts: tests and skips go to them.
+const ALERT_PAGES: &[PageKind] = &[PageKind::Overlay, PageKind::Preview];
 
 /// What an instance's hub is told.
 enum ToHub {
@@ -1040,269 +1146,96 @@ enum ToHub {
     Disconnect {
         page: u64,
     },
-    FromPage {
+    /// A message for the pages of these kinds.
+    Send {
+        kinds: Vec<PageKind>,
         message: Value,
     },
-    Test(Value),
     Broadcast(Value),
-    Pause(bool),
-    /// Look at the queue again.
-    Poke,
     Count(tokio::sync::oneshot::Sender<usize>),
 }
 
-/// An alert on its way to, or being shown by, the instance's pages.
-struct InFlight {
-    /// `a_<n>` for a queued alert, `t_<n>` for a test.
-    id: String,
-    alert: Option<i64>,
-    handled: bool,
-    deadline: tokio::time::Instant,
-    /// Kept to send again if every page goes away before handling it.
-    test: Option<Value>,
-    /// The message, for pages that connect before it is handled.
-    message: Value,
-}
-
-impl InFlight {
-    /// Whether a page of `kind` gets it.
-    fn for_kind(&self, kind: PageKind) -> bool {
-        match self.test {
-            Some(_) => kind != PageKind::Settings,
-            None => kind == PageKind::Overlay,
-        }
-    }
-}
-
-/// An instance's hub: its pages, and its alert queue, one alert at a time
-/// (`browser-source.md` §5.4).
+/// An instance's hub: its open pages, so the streamer's commands and saved
+/// settings reach them. Pages decide what to show (`browser-source.md`
+/// §5.4).
 async fn run_hub(shared: Arc<Shared>, id: String, mut receiver: mpsc::Receiver<ToHub>) {
     let mut pages: HashMap<u64, (PageKind, mpsc::Sender<Value>)> = HashMap::new();
-    let mut tests: VecDeque<Value> = VecDeque::new();
-    let mut in_flight: Option<InFlight> = None;
-    let mut paused = false;
-    let mut test_counter = 0u64;
-    let mut feed = shared.feed.clone();
-    let mut timeout = Duration::from_secs(60);
-    let mut alerts = false;
-    // Checked now and then, so expiries happen and a changed widget is seen.
+    // Checked now and then, so a removed instance's hub stops.
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     loop {
-        // What the instance is now.
-        match shared.instances.get(&id) {
-            Ok(Some(instance)) => {
-                if let Ok(Some(manifest)) = shared.widgets.manifest(&instance.widget) {
-                    alerts = manifest.has_feed("alerts");
-                    timeout = Duration::from_secs(manifest.alert_timeout);
-                }
-            }
-            // Removed: stop.
-            Ok(None) => break,
-            Err(error) => shared.fail(error),
-        }
-
-        if in_flight.is_none() && !paused && alerts {
-            in_flight = dispatch(&shared, &id, &pages, &mut tests, &mut test_counter, timeout);
-        }
-
-        let deadline = in_flight.as_ref().map(|f| f.deadline);
         tokio::select! {
             message = receiver.recv() => {
                 let Some(message) = message else { break };
                 match message {
                     ToHub::Connect { page, kind, sender } => {
-                        // An alert not yet started goes to a page that
-                        // arrives meanwhile, e.g. after a reload.
-                        if let Some(f) = &in_flight
-                            && !f.handled
-                            && f.for_kind(kind)
-                        {
-                            let _ = sender.try_send(f.message.clone());
-                        }
                         pages.insert(page, (kind, sender));
                     }
                     ToHub::Disconnect { page } => {
                         pages.remove(&page);
-                        if let Some(f) = &in_flight
-                            && !pages.values().any(|(kind, _)| f.for_kind(*kind))
-                        {
-                            if f.handled {
-                                // Started, then its page went away: shown,
-                                // never resent.
-                                end(&shared, f.alert, Ending::Done, Some("interrupted"));
-                            } else {
-                                // Nobody took it: send it again later.
-                                if let Some(alert) = f.alert {
-                                    let _ = shared.store.lock().unwrap().requeue(alert);
-                                }
-                                if let Some(test) = &f.test {
-                                    tests.push_front(test.clone());
-                                }
+                    }
+                    ToHub::Send { kinds, message } => {
+                        for (kind, sender) in pages.values() {
+                            if kinds.contains(kind) {
+                                let _ = sender.try_send(message.clone());
                             }
-                            in_flight = None;
                         }
                     }
-                    ToHub::FromPage { message, .. } => {
-                        let Some(f) = &mut in_flight else { continue };
-                        if message["id"].as_str() != Some(f.id.as_str()) {
-                            continue;
-                        }
-                        let now = Timestamp::now();
-                        match message["type"].as_str() {
-                            Some("alert_started") if !f.handled => {
-                                f.handled = true;
-                                f.deadline = tokio::time::Instant::now() + timeout;
-                                if let Some(alert) = f.alert
-                                    && let Err(error) = shared.store.lock().unwrap().handled(alert, now)
-                                {
-                                    shared.fail(error);
-                                }
-                            }
-                            Some("alert_done") => {
-                                end(&shared, f.alert, Ending::Done, None);
-                                in_flight = None;
-                            }
-                            Some("alert_skipped") => {
-                                let reason = message["reason"].as_str().unwrap_or("widget");
-                                end(&shared, f.alert, Ending::Skipped, Some(reason));
-                                in_flight = None;
-                            }
-                            _ => {}
-                        }
-                    }
-                    ToHub::Test(sample) => tests.push_back(sample),
                     ToHub::Broadcast(message) => {
                         for (_, sender) in pages.values() {
                             let _ = sender.try_send(message.clone());
                         }
                     }
-                    ToHub::Pause(pause) => paused = pause,
-                    ToHub::Poke => {}
                     ToHub::Count(reply) => {
                         let _ = reply.send(pages.values().filter(|(kind, _)| *kind == PageKind::Overlay).count());
                     }
                 }
             }
-            Ok(()) = feed.changed() => { feed.borrow_and_update(); }
-            _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)), if deadline.is_some() => {
-                if let Some(f) = in_flight.take() {
-                    if f.handled {
-                        // Started but never finished: shown; go on.
-                        end(&shared, f.alert, Ending::Done, Some("timeout"));
-                    } else {
-                        // Open pages, but none started it: not shown. Not
-                        // sent again either, so a broken widget can't hold
-                        // up the queue; the streamer can replay it.
-                        end(&shared, f.alert, Ending::Unanswered, Some("timeout"));
-                        let _ = shared.events.try_send(Event::Unanswered {
-                            instance: id.clone(),
-                            cheer: f.alert.and(f.message["cheer"]["id"].as_str().map(str::to_owned)),
-                        });
-                    }
+            _ = tick.tick() => {
+                match shared.instances.get(&id) {
+                    Ok(Some(_)) => {}
+                    // Removed: stop.
+                    Ok(None) => break,
+                    Err(error) => shared.fail(error),
                 }
             }
-            _ = tick.tick() => {}
         }
     }
     shared.hubs.lock().unwrap().remove(&id);
 }
 
-/// Sends the next alert, tests first, to the pages that take it.
-fn dispatch(
-    shared: &Arc<Shared>,
-    id: &str,
-    pages: &HashMap<u64, (PageKind, mpsc::Sender<Value>)>,
-    tests: &mut VecDeque<Value>,
-    test_counter: &mut u64,
-    timeout: Duration,
-) -> Option<InFlight> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let any = |kinds: &[PageKind]| pages.values().any(|(kind, _)| kinds.contains(kind));
-    if any(&[PageKind::Overlay, PageKind::Preview])
-        && let Some(sample) = tests.pop_front()
-    {
-        *test_counter += 1;
-        let alert_id = format!("t_{test_counter}");
-        let message = json!({
-            "type": "alert",
-            "id": alert_id,
-            "cheer": test_cheer(&sample, *test_counter),
-            "suggest": "alert",
-            "replay": false,
-            "test": true,
-        });
-        for (kind, sender) in pages.values() {
-            if *kind != PageKind::Settings {
-                let _ = sender.try_send(message.clone());
-            }
-        }
-        return Some(InFlight {
-            id: alert_id,
-            alert: None,
-            handled: false,
-            deadline,
-            test: Some(sample),
-            message,
-        });
-    }
-    if !any(&[PageKind::Overlay]) {
-        return None;
-    }
-    let now = Timestamp::now();
-    let mut store = shared.store.lock().unwrap();
-    let next = store.enqueue(id, now).and_then(|_| store.next(id, now));
-    let alert = match next {
-        Ok(Some(alert)) => alert,
-        Ok(None) => return None,
-        Err(error) => {
-            shared.fail(error);
-            return None;
-        }
-    };
-    if let Err(error) = store.sent(alert.id, now) {
-        shared.fail(error);
-        return None;
-    }
-    drop(store);
-    let alert_id = format!("a_{}", alert.id);
-    let message = json!({
-        "type": "alert",
-        "id": alert_id,
-        "cheer": alert.cheer,
-        "suggest": alert.suggest,
-        "replay": alert.replay,
-        "test": false,
+/// A `status` message (`browser-source.md` §5.2); `alerts` for an alert
+/// page.
+fn status_message(accepting: bool, alerts: Option<AlertState>) -> Value {
+    let mut message = json!({
+        "type": "status",
+        "server_time": Timestamp::now().as_secs(),
+        "accepting": accepting,
+        // Stream sessions aren't kept yet (browser-source.md §5.5).
+        "session": Value::Null,
     });
-    for (kind, sender) in pages.values() {
-        if *kind == PageKind::Overlay {
-            let _ = sender.try_send(message.clone());
-        }
+    if let Some(alerts) = alerts {
+        message["alerts"] = json!({ "paused": alerts.paused, "cleared_at": alerts.cleared_at });
     }
-    Some(InFlight {
-        id: alert_id,
-        alert: Some(alert.id),
-        handled: false,
-        deadline,
-        test: None,
-        message,
-    })
+    message
 }
 
-fn end(shared: &Shared, alert: Option<i64>, ending: Ending, reason: Option<&str>) {
-    if let Some(alert) = alert
-        && let Err(error) =
-            shared
-                .store
-                .lock()
-                .unwrap()
-                .end(alert, ending, reason, Timestamp::now())
-    {
-        shared.fail(error);
-    }
+fn command_message(command: Value) -> Value {
+    json!({ "type": "command", "command": command })
 }
 
-/// A cheer object for a test alert, from what the settings page or the app
-/// chose, with plausible values for the rest.
+/// A show command (`browser-source.md` §5.4.3).
+fn show_message(show: &Show) -> Value {
+    command_message(json!({
+        "id": format!("k_{}", show.id),
+        "seq": show.id,
+        "kind": "show",
+        "issued_at": show.issued_at,
+        "cheer": show.cheer,
+    }))
+}
+
+/// A cheer for a test alert, from what the settings page or the app chose,
+/// with plausible values for the rest: paid in full, just now.
 fn test_cheer(sample: &Value, n: u64) -> Value {
     let text = |name: &str, default: &str| -> Value {
         match sample.get(name) {
@@ -1312,20 +1245,30 @@ fn test_cheer(sample: &Value, n: u64) -> Value {
         }
     };
     let sats = sample.get("sats").and_then(Value::as_u64).unwrap_or(5_000);
+    let now = Timestamp::now().as_secs();
+    let local = sample
+        .get("local")
+        .cloned()
+        .unwrap_or(json!({ "value": "5.00", "currency": "USD" }));
+    let credited = json!({ "value": "5.00", "currency": "USD" });
     json!({
         "id": format!("test_{n}"),
-        "request": format!("r_test_{n}"),
-        "at": Timestamp::now().as_secs(),
-        "kind": "cheer",
+        "version": 1,
+        "requested_at": now,
+        "expires_at": now + 660,
         "name": text("name", "Satoshi"),
-        "donor": "test",
         "message": text("message", "This is a test cheer."),
-        "meets_min": true,
-        "sats": sats,
+        "donor": "test",
         "requested": { "value": "5.00", "currency": "USD" },
-        "credited": { "value": "5.00", "currency": "USD" },
-        "local": sample.get("local").cloned().unwrap_or(json!({ "value": "5.00", "currency": "USD" })),
-        "method": "lightning",
+        "invoiced_sats": sats,
+        "min_sats": 0,
+        "payments": [{
+            "seq": 0, "at": now, "method": "lightning", "sats": sats, "counted": true,
+            "credited": credited, "local": local,
+        }],
+        "sats": sats,
+        "credited": credited,
+        "local": local,
         "test": true,
     })
 }
@@ -1365,7 +1308,8 @@ mod tests {
         instance: Instance,
         feed: watch::Sender<i64>,
         status: watch::Sender<Status>,
-        events: mpsc::Receiver<Event>,
+        // Kept open, so the server can report.
+        _events: mpsc::Receiver<Event>,
     }
 
     impl Drop for Fixture {
@@ -1411,7 +1355,7 @@ mod tests {
             instance,
             feed,
             status,
-            events,
+            _events: events,
         }
     }
 
@@ -1424,30 +1368,26 @@ mod tests {
             format!("/i/{}/{}/", self.instance.id, self.instance.token)
         }
 
-        /// Adds an entry offered as an alert to the feed, as the service
-        /// would, and says so.
-        fn add_cheer(&self, seq: i64, name: &str) {
+        /// Writes version `version` of cheer `id` to the feed, as the
+        /// service would, at position `seq`, and says so.
+        fn add_cheer(&self, seq: i64, id: &str, version: u64, name: &str) {
             let conn = rusqlite::Connection::open(self.dir.join("cheerflow.sqlite3")).unwrap();
             conn.pragma_update(None, "foreign_keys", false).unwrap();
-            let cheer = json!({ "kind": "cheer", "name": name, "at": Timestamp::now().as_secs(), "sats": 1000 });
+            let now = Timestamp::now().as_secs();
+            let cheer = json!({
+                "id": id, "version": version, "name": name, "requested_at": now,
+                "expires_at": now + 660, "invoiced_sats": 1000, "min_sats": 0,
+                "payments": [{ "seq": seq, "at": now, "sats": 1000, "counted": true }],
+                "sats": 1000,
+            });
             conn.execute(
-                "INSERT INTO overlay_feed (seq, credit_id, request_id, state, reason, sats, suggest,
-                                           offered, alert_expires_at, cheer, decided_at)
-                 VALUES (?1, ?1, 'r', 'entry', 'cheer', 1000, 'alert', 1, ?2, ?3, 0)",
-                params![seq, Timestamp::now().as_secs() + 3600, cheer.to_string()],
+                "INSERT INTO overlay_cheers (seq, request_id, cheer_id, version, last_credit,
+                                             expired, last_paid_at, cheer, written_at)
+                 VALUES (?1, ?2, ?2, ?3, ?1, 0, ?4, ?5, ?4)",
+                params![seq, id, version, now, cheer.to_string()],
             )
             .unwrap();
             self.feed.send_replace(seq);
-        }
-
-        fn alert_state(&self, id: i64) -> String {
-            let conn = rusqlite::Connection::open(self.dir.join("cheerflow.sqlite3")).unwrap();
-            conn.query_row(
-                "SELECT state FROM overlay_alerts WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .unwrap()
         }
     }
 
@@ -1661,127 +1601,129 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sends_alerts_one_at_a_time_and_resends_until_handled() {
-        let mut f = fixture("alerts").await;
-        let path = format!("{}ws", f.path());
+    async fn an_alert_page_records_what_it_showed_and_catches_up_from_it() {
+        let f = fixture("shown").await;
         let origin = format!("http://{}", f.host());
+        let path = format!("{}ws", f.path());
         let mut page = Client::connect(f.overlay.addr, &f.host(), &path, &origin)
             .await
             .unwrap();
         let hello = page.recv_type("hello").await;
-        assert_eq!(hello["protocol"], PROTOCOL);
-        assert_eq!(hello["instance"]["id"], f.instance.id.as_str());
-        assert_eq!(hello["settings"]["duration"], 8);
-
-        f.add_cheer(1, "first");
-        f.add_cheer(2, "second");
-        let alert = page.recv_type("alert").await;
+        assert_eq!(hello["alert_age"], 3600);
+        assert_eq!(hello["shown"], json!({}));
+        assert_eq!(hello["commands"], json!([]));
+        let status = page.recv_type("status").await;
         assert_eq!(
-            (&alert["cheer"]["name"], &alert["suggest"]),
-            (&json!("first"), &json!("alert"))
+            status["alerts"],
+            json!({ "paused": false, "cleared_at": null })
         );
-        let id = alert["id"].as_str().unwrap().to_owned();
+        assert!(status["server_time"].as_u64().is_some());
 
-        // The page goes away before starting it: the next page gets it.
+        // It starts showing a cheer's alert.
+        let at = Timestamp::now().as_secs();
+        page.send(
+            &json!({ "type": "shown", "key": "r_a/alert", "seq": 7, "at": at, "cheer": "r_a" }),
+        )
+        .await;
+        // A bad one is refused.
+        page.send(&json!({ "type": "shown", "key": "r_a/alert" }))
+            .await;
+        assert_eq!(page.recv_type("error").await["code"], "shown");
         drop(page);
+
+        // A reload gets the record, to catch up from.
         let mut page = Client::connect(f.overlay.addr, &f.host(), &path, &origin)
             .await
             .unwrap();
-        let again = page.recv_type("alert").await;
-        assert_eq!(again["id"], id.as_str());
-
-        page.send(&json!({ "type": "alert_started", "id": id }))
-            .await;
-        page.send(&json!({ "type": "alert_done", "id": id })).await;
-        let second = page.recv_type("alert").await;
-        assert_eq!(second["cheer"]["name"], "second");
-        let n: i64 = id.strip_prefix("a_").unwrap().parse().unwrap();
-        assert_eq!(f.alert_state(n), "done");
-
-        // Started, then the page goes away: never sent again.
-        let second_id = second["id"].as_str().unwrap().to_owned();
-        page.send(&json!({ "type": "alert_started", "id": second_id }))
-            .await;
-        // Let the hub record it.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        drop(page);
-        f.overlay
-            .test_alert(&f.instance.id, json!({ "name": "Tester" }))
-            .await
-            .unwrap();
-        let mut page = Client::connect(f.overlay.addr, &f.host(), &path, &origin)
-            .await
-            .unwrap();
-        let test = page.recv_type("alert").await;
+        let hello = page.recv_type("hello").await;
         assert_eq!(
-            (&test["test"], &test["cheer"]["name"]),
-            (&json!(true), &json!("Tester"))
+            hello["shown"],
+            json!({ "r_a/alert": { "seq": 7, "at": at, "cheer": "r_a" } })
         );
-        let n: i64 = second_id.strip_prefix("a_").unwrap().parse().unwrap();
-        assert_eq!(f.alert_state(n), "done");
 
-        // Accepting reaches pages of widgets with the status feed.
-        f.status.send_replace(Status { accepting: true });
-        assert_eq!(page.recv_type("status").await["accepting"], true);
-        assert!(f.events.try_recv().is_err());
+        // A settings preview records nothing.
+        let url = f.overlay.settings_url(&f.instance.id).unwrap();
+        let settings = url.split_once(&f.host()).unwrap().1.to_owned();
+        let mut preview = Client::connect(
+            f.overlay.addr,
+            &f.host(),
+            &format!("{settings}preview/ws"),
+            &origin,
+        )
+        .await
+        .unwrap();
+        let hello = preview.recv_type("hello").await;
+        assert!(hello.get("shown").is_none());
+        preview
+            .send(&json!({ "type": "shown", "key": "r_b/alert", "seq": 8, "at": at }))
+            .await;
+        assert_eq!(preview.recv_type("error").await["code"], "unknown");
     }
 
     #[tokio::test]
-    async fn an_alert_no_page_starts_in_time_is_unanswered_and_not_resent() {
-        let mut f = fixture("unanswered").await;
-        let source = f.dir.join("source");
-        std::fs::create_dir_all(&source).unwrap();
-        std::fs::write(
-            source.join("widget.json"),
-            r#"{"id": "example.slow", "name": "Slow", "version": "1", "overlay": "o.html",
-                "feeds": ["alerts"], "alert_timeout": 1}"#,
-        )
-        .unwrap();
-        std::fs::write(source.join("o.html"), "<p>slow</p>").unwrap();
-        Registry::new(&f.dir).install(&source).unwrap();
-        let instance = Instances::new(&f.dir)
-            .create("example.slow", "Slow", json!({}))
-            .unwrap();
-        let path = format!("/i/{}/{}/ws", instance.id, instance.token);
+    async fn the_streamers_commands_reach_alert_pages() {
+        let f = fixture("commands").await;
+        f.add_cheer(1, "r_a", 1, "first");
         let origin = format!("http://{}", f.host());
+        let path = format!("{}ws", f.path());
         let mut page = Client::connect(f.overlay.addr, &f.host(), &path, &origin)
             .await
             .unwrap();
         page.recv_type("hello").await;
 
-        f.add_cheer(1, "first");
-        f.add_cheer(2, "second");
-        let alert = page.recv_type("alert").await;
-        assert_eq!(alert["cheer"]["name"], "first");
-        // The page never starts it: after the widget's second, the next.
-        let next = page.recv_type("alert").await;
-        assert_eq!(next["cheer"]["name"], "second");
-        let n: i64 = alert["id"]
-            .as_str()
-            .unwrap()
-            .strip_prefix("a_")
-            .unwrap()
-            .parse()
+        // Show: live, and kept for pages that open later.
+        f.overlay.show(&f.instance.id, "r_a").await.unwrap();
+        let show = page.recv_type("command").await["command"].clone();
+        assert_eq!(
+            (&show["kind"], &show["cheer"]["name"]),
+            (&json!("show"), &json!("first"))
+        );
+        assert!(show["id"].as_str().unwrap().starts_with("k_"));
+        assert!(show["seq"].as_i64().is_some());
+        assert!(f.overlay.show(&f.instance.id, "r_nope").await.is_err());
+        let mut later = Client::connect(f.overlay.addr, &f.host(), &path, &origin)
+            .await
             .unwrap();
-        assert_eq!(f.alert_state(n), "unanswered");
-        match f.events.recv().await.unwrap() {
-            Event::Unanswered {
-                instance: id,
-                cheer,
-            } => {
-                assert_eq!(
-                    (id.as_str(), cheer.as_deref()),
-                    (instance.id.as_str(), Some("c_1"))
-                );
-            }
-            other => panic!("{other:?}"),
-        }
+        let hello = later.recv_type("hello").await;
+        assert_eq!(hello["commands"], json!([show]));
+        drop(later);
+
+        // Test and skip: live only.
+        f.overlay
+            .test_alert(&f.instance.id, json!({ "name": "Tester" }))
+            .await
+            .unwrap();
+        let test = page.recv_type("command").await["command"].clone();
+        assert_eq!(
+            (
+                &test["kind"],
+                &test["cheer"]["name"],
+                &test["cheer"]["test"]
+            ),
+            (&json!("test"), &json!("Tester"), &json!(true))
+        );
+        f.overlay.skip(&f.instance.id).await.unwrap();
+        assert_eq!(page.recv_type("command").await["command"]["kind"], "skip");
+
+        // Pause and clear are state, in status.
+        f.overlay.pause_alerts(&f.instance.id, true).await.unwrap();
+        let status = page.recv_type("status").await;
+        assert_eq!(status["alerts"]["paused"], true);
+        f.overlay.clear(&f.instance.id).await.unwrap();
+        let status = page.recv_type("status").await;
+        assert!(status["alerts"]["cleared_at"].as_u64().is_some());
+        let mut later = Client::connect(f.overlay.addr, &f.host(), &path, &origin)
+            .await
+            .unwrap();
+        let hello = later.recv_type("hello").await;
+        assert_eq!(hello["commands"], json!([]), "cleared");
+        assert_eq!(later.recv_type("status").await["alerts"]["paused"], true);
         let summary = f.overlay.summary().await.unwrap();
-        let slow = summary
-            .iter()
-            .find(|s| s.instance.id == instance.id)
-            .unwrap();
-        assert_eq!(slow.unanswered, 1);
+        assert!(summary[0].paused && summary[0].alerts);
+
+        // Accepting reaches pages of widgets with the status feed.
+        f.status.send_replace(Status { accepting: true });
+        assert_eq!(page.recv_type("status").await["accepting"], true);
     }
 
     #[tokio::test]
@@ -1791,7 +1733,10 @@ mod tests {
         let recent = Instances::new(&f.dir)
             .create("cheerflow.recent", "Recent", manifest.defaults)
             .unwrap();
-        f.add_cheer(1, "old");
+        f.add_cheer(1, "r_old", 1, "old");
+        f.add_cheer(2, "r_new", 1, "new");
+        // A newer version of the first: history has it, once.
+        f.add_cheer(3, "r_old", 2, "old");
         let origin = format!("http://{}", f.host());
         let path = format!("/i/{}/{}/ws", recent.id, recent.token);
         let mut page = Client::connect(f.overlay.addr, &f.host(), &path, &origin)
@@ -1801,19 +1746,28 @@ mod tests {
         page.send(&json!({ "type": "subscribe", "since": 0, "cursor": null, "limit": 1000 }))
             .await;
         let history = page.recv_type("cheers").await;
-        assert_eq!(history["cheers"][0]["name"], "old");
+        let names: Vec<(&Value, &Value)> = history["cheers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (&c["name"], &c["version"]))
+            .collect();
+        assert_eq!(
+            names,
+            [(&json!("new"), &json!(1)), (&json!("old"), &json!(2))]
+        );
         assert_eq!(
             (&history["cursor"], &history["more"]),
-            (&json!(1), &json!(false))
+            (&json!(3), &json!(false))
         );
-        f.add_cheer(2, "new");
+        f.add_cheer(4, "r_new", 2, "new");
         let live = page.recv_type("cheer").await;
         assert_eq!(
-            (&live["cheer"]["name"], &live["cursor"]),
-            (&json!("new"), &json!(2))
+            (&live["cheer"]["version"], &live["cursor"]),
+            (&json!(2), &json!(4))
         );
 
-        // The alert box has no cheers feed.
+        // The alert box reads cheers too: it applies the rules itself.
         let mut alerts = Client::connect(
             f.overlay.addr,
             &f.host(),
@@ -1826,7 +1780,13 @@ mod tests {
         alerts
             .send(&json!({ "type": "subscribe", "since": 0 }))
             .await;
-        assert_eq!(alerts.recv_type("error").await["code"], "unknown");
+        assert_eq!(
+            alerts.recv_type("cheers").await["cheers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[tokio::test]

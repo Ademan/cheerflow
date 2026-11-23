@@ -27,7 +27,7 @@ use crate::delivery::streamlabs::{self, Decision};
 use crate::delivery::{self, Undelivered};
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -426,6 +426,94 @@ CREATE TABLE app_settings (
 INSERT INTO app_settings (id) VALUES (1);
 ";
 
+/// Schema version 11: cheers on stream (`browser-source.md` §5.3, §5.4,
+/// §6.4). The feed becomes one versioned cheer per request, and the alert
+/// queues give way to the shown record and the streamer's commands: pages
+/// decide what to show. An older ledger's feed and queues are dropped, not
+/// carried over (before 0.1.0 there's nothing to upgrade); instances stay.
+const CHEERS_ON_STREAM: &str = "
+DROP TABLE overlay_alerts;
+DROP TABLE overlay_feed;
+
+-- Instances as in version 10, without the alert queue's position, and with
+-- the streamer's alert state. Rebuilt, keeping every instance.
+CREATE TABLE overlay_instances_11 (
+    id             TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    widget         TEXT NOT NULL,
+    token          TEXT NOT NULL UNIQUE,
+    settings       TEXT NOT NULL CHECK (json_valid(settings)
+                       AND json_type(settings) = 'object'
+                       AND length(settings) <= 262144),
+    revision       INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    widget_version TEXT,
+    custom_css     TEXT NOT NULL DEFAULT '',
+    created_at     INTEGER NOT NULL,
+    -- The streamer paused its alerts.
+    alerts_paused  INTEGER NOT NULL DEFAULT 0 CHECK (alerts_paused IN (0, 1)),
+    -- The streamer cleared its alerts: nothing due at or before this alerts.
+    cleared_at     INTEGER
+);
+INSERT INTO overlay_instances_11
+    (id, name, widget, token, settings, revision, widget_version, custom_css, created_at)
+SELECT id, name, widget, token, settings, revision, widget_version, custom_css, created_at
+FROM overlay_instances;
+DROP TABLE overlay_instances;
+ALTER TABLE overlay_instances_11 RENAME TO overlay_instances;
+
+-- The cheers feed: every version of every cheer, in the order written. The
+-- latest version of a request is its cheer; `seq` is the feed's cursor,
+-- never reused, so a later version always has a later cursor.
+CREATE TABLE overlay_cheers (
+    seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id     TEXT NOT NULL REFERENCES requests,
+    -- The cheer's id, as widgets know it: an opaque handle for the request.
+    cheer_id       TEXT NOT NULL,
+    version        INTEGER NOT NULL CHECK (version > 0),
+    -- Every credit of the request up to this one is in it.
+    last_credit    INTEGER NOT NULL REFERENCES credits,
+    -- The request's credited amount so far, in minor units of the
+    -- requested currency; NULL for BTC requests, or none yet.
+    credited_minor INTEGER,
+    -- Written once the invoice had expired, with its grace.
+    expired        INTEGER NOT NULL CHECK (expired IN (0, 1)),
+    -- When its latest payment was credited, for reading the feed by time.
+    last_paid_at   INTEGER NOT NULL,
+    -- The cheer object as widgets get it, JSON.
+    cheer          TEXT NOT NULL CHECK (json_valid(cheer)),
+    written_at     INTEGER NOT NULL,
+    UNIQUE (request_id, version)
+);
+CREATE INDEX overlay_cheers_request ON overlay_cheers (request_id, seq);
+CREATE INDEX overlay_cheers_id ON overlay_cheers (cheer_id);
+
+-- What OBS pages showed (§5.4.2): per instance and key, the highest `seq`
+-- (the payment it depended on) shown, so a reload doesn't show it again.
+-- Pruned at the alert age.
+CREATE TABLE overlay_shown (
+    instance       TEXT NOT NULL REFERENCES overlay_instances ON DELETE CASCADE,
+    key            TEXT NOT NULL CHECK (length(key) BETWEEN 1 AND 200),
+    seq            INTEGER NOT NULL,
+    -- When it fell due.
+    at             INTEGER NOT NULL,
+    -- The cheer it's about, if any: a reference, not part of the key.
+    cheer          TEXT,
+    PRIMARY KEY (instance, key)
+);
+CREATE INDEX overlay_shown_cheer ON overlay_shown (cheer);
+
+-- The streamer's lasting commands (§5.4.3): a cheer to show. Pages get
+-- them live, and from `hello` until the alert age after they were issued.
+CREATE TABLE overlay_commands (
+    id             INTEGER PRIMARY KEY,
+    instance       TEXT NOT NULL REFERENCES overlay_instances ON DELETE CASCADE,
+    kind           TEXT NOT NULL CHECK (kind IN ('show')),
+    cheer_id       TEXT NOT NULL,
+    issued_at      INTEGER NOT NULL
+);
+CREATE INDEX overlay_commands_instance ON overlay_commands (instance, issued_at);
+";
+
 /// How long a connection waits for another (the overlay's) to finish
 /// writing before giving up.
 pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -644,6 +732,7 @@ impl Ledger {
                 tx.execute_batch(ENDPOINTS)?;
                 tx.execute_batch(APP_SETUP)?;
                 tx.execute_batch(APP_SETTINGS)?;
+                tx.execute_batch(CHEERS_ON_STREAM)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -680,12 +769,15 @@ impl Ledger {
                     if version < 9 {
                         tx.execute_batch(APP_SETTINGS)?;
                     }
-                    if version >= 4 {
-                        tx.execute_batch(
-                            "DROP TABLE overlay_alerts; DROP TABLE overlay_instances;",
-                        )?;
+                    if version < 10 {
+                        if version >= 4 {
+                            tx.execute_batch(
+                                "DROP TABLE overlay_alerts; DROP TABLE overlay_instances;",
+                            )?;
+                        }
+                        tx.execute_batch(OVERLAY_INSTANCES)?;
                     }
-                    tx.execute_batch(OVERLAY_INSTANCES)?;
+                    tx.execute_batch(CHEERS_ON_STREAM)?;
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
                 }
@@ -3145,10 +3237,59 @@ pub(crate) mod tests {
         )
     }
 
+    /// Undoes schema version 11: the overlay as version 10 left it.
+    fn undo_cheers(ledger: &Ledger) {
+        ledger
+            .conn
+            .execute_batch(&format!(
+                "DROP TABLE overlay_commands; DROP TABLE overlay_shown; DROP TABLE overlay_cheers;
+                 DROP TABLE overlay_instances; {OVERLAY} {OVERLAY_INSTANCES}"
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn migrates_a_version_10_ledger() {
+        let temp = TempLedger::new("migrate-10");
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_cheers(&ledger);
+        ledger
+            .conn
+            .execute_batch(
+                "INSERT INTO overlay_instances
+                     (id, name, widget, token, settings, revision, created_at, alert_seq)
+                 VALUES ('kept', 'Alert box', 'cheerflow.alert', 'secret', '{\"duration\": 3}', 2, 5, 0);
+                 PRAGMA user_version = 10;",
+            )
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        // Instances stay, with their settings and token; the old feed goes.
+        let kept: (String, String, i64, bool) = ledger
+            .conn
+            .query_row(
+                "SELECT token, settings, revision, alerts_paused FROM overlay_instances",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            kept,
+            (
+                "secret".to_owned(),
+                r#"{"duration": 3}"#.to_owned(),
+                2,
+                false
+            )
+        );
+        assert_eq!(count(&ledger, "overlay_cheers"), 0);
+    }
+
     #[test]
     fn migrates_a_version_1_ledger() {
         let temp = TempLedger::new("migrate");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_cheers(&ledger);
         ledger
             .conn
             .execute_batch(&format!(
@@ -3173,6 +3314,7 @@ pub(crate) mod tests {
     fn migrates_a_version_8_ledger() {
         let temp = TempLedger::new("migrate-8");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_cheers(&ledger);
         ledger
             .conn
             .execute_batch(&format!("{DROP_APP_SETTINGS} PRAGMA user_version = 8;"))
@@ -3190,6 +3332,7 @@ pub(crate) mod tests {
     fn migrates_a_version_7_ledger() {
         let temp = TempLedger::new("migrate-7");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_cheers(&ledger);
         ledger
             .conn
             .execute_batch(&format!(
@@ -3209,6 +3352,7 @@ pub(crate) mod tests {
     fn migrates_a_version_6_ledger() {
         let temp = TempLedger::new("migrate-6");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_cheers(&ledger);
         ledger
             .conn
             .execute_batch(&format!(
@@ -3232,6 +3376,7 @@ pub(crate) mod tests {
         let temp = TempLedger::new("migrate-5");
         let mut ledger = with_pool(&temp);
         invoiced(&mut ledger);
+        undo_cheers(&ledger);
         ledger
             .conn
             .execute_batch(&format!(
@@ -3260,6 +3405,7 @@ pub(crate) mod tests {
     fn migrates_a_version_9_ledger() {
         let temp = TempLedger::new("migrate-9");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_cheers(&ledger);
         ledger
             .conn
             .execute_batch(&format!("{UNDO_INSTANCES} PRAGMA user_version = 9;"))
@@ -3286,6 +3432,7 @@ pub(crate) mod tests {
     fn migrates_a_version_4_ledger() {
         let temp = TempLedger::new("migrate-4");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_cheers(&ledger);
         ledger
             .conn
             .execute_batch(&format!(
@@ -3302,13 +3449,14 @@ pub(crate) mod tests {
                 |row| row.get::<_, i64>(0),
             )
             .unwrap();
-        assert_eq!(count(&ledger, "overlay_feed"), 0);
+        assert_eq!(count(&ledger, "overlay_cheers"), 0);
     }
 
     #[test]
     fn migrates_a_version_3_ledger() {
         let temp = TempLedger::new("migrate-3");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_cheers(&ledger);
         ledger
             .conn
             .execute_batch(&format!(
@@ -3317,14 +3465,15 @@ pub(crate) mod tests {
             .unwrap();
         drop(ledger);
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
-        assert_eq!(count(&ledger, "overlay_feed"), 0);
-        assert_eq!(count(&ledger, "overlay_alerts"), 0);
+        assert_eq!(count(&ledger, "overlay_cheers"), 0);
+        assert_eq!(count(&ledger, "overlay_shown"), 0);
     }
 
     #[test]
     fn migrates_a_version_2_ledger() {
         let temp = TempLedger::new("migrate-2");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_cheers(&ledger);
         ledger
             .conn
             .execute_batch(&format!(
@@ -3703,19 +3852,28 @@ pub(crate) mod tests {
         }
     }
 
-    fn feed_rows(ledger: &Ledger) -> Vec<(i64, String, String)> {
+    /// The invoice's expiry, in Unix seconds.
+    fn invoice_expiry(ledger: &Ledger) -> u64 {
         ledger
             .conn
-            .prepare("SELECT credit_id, state, reason FROM overlay_feed ORDER BY seq")
-            .unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
+            .query_row("SELECT expires_at FROM invoices", [], |row| row.get(0))
             .unwrap()
     }
 
+    fn ark_payment(ledger: &mut Ledger, id: u32, sats: u64, at: Timestamp) {
+        let ark = movement(
+            id,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-3"), sats)],
+        );
+        ledger.record_movement(&ark, at).unwrap();
+        ledger.credit(at).unwrap();
+    }
+
     #[test]
-    fn the_feed_folds_below_min_into_the_cheer_and_carries_top_ups_whole() {
+    fn the_feed_writes_a_new_version_of_the_cheer_for_each_change() {
+        use crate::overlay::store::Store;
+
         let temp = TempLedger::new("feed");
         let mut ledger = with_pool(&temp);
         let min_sats = [
@@ -3723,58 +3881,28 @@ pub(crate) mod tests {
             (Method::Lightning, Sats::new(4000).unwrap()),
         ];
         let (_, hash) = invoiced_with_min(&mut ledger, &min_sats);
+        // A split payment, one VTXO of it too small to count.
         for (id, sats) in [(1, 2000), (2, 500), (3, 1500)] {
-            let ark = movement(
-                id,
-                BarkStatus::Successful,
-                &[(Method::Ark, Some("tark-3"), sats)],
-            );
-            ledger.record_movement(&ark, LATER).unwrap();
+            ark_payment(&mut ledger, id, sats, LATER);
         }
-        ledger.credit(LATER).unwrap();
         assert!(ledger.has_undecided_feed().unwrap());
         let settings = overlay_settings(Some("USD"));
         let prepared = ledger.prepare_feed(&settings, None, LATER, 60).unwrap();
-        assert_eq!(prepared.entries.len(), 1);
-        assert_eq!(prepared.skipped, 2);
-        assert_eq!(
-            feed_rows(&ledger),
-            [
-                (1, "skipped".to_owned(), "in_alert".to_owned()),
-                (2, "skipped".to_owned(), "not_counted".to_owned()),
-                (3, "entry".to_owned(), "cheer".to_owned()),
-            ]
-        );
+        assert_eq!(prepared.versions.len(), 1, "one cheer, not one per payment");
         assert!(!ledger.has_undecided_feed().unwrap());
 
-        // A top-up below min on its own: in the feed with the message.
-        let small = movement(
-            4,
-            BarkStatus::Successful,
-            &[(Method::Ark, Some("tark-3"), 1000)],
-        );
-        ledger.record_movement(&small, LATER).unwrap();
-        ledger.credit(LATER).unwrap();
-        ledger.prepare_feed(&settings, None, LATER, 60).unwrap();
-        // And a Lightning payment meeting min alone.
-        let large = movement(
-            5,
-            BarkStatus::Successful,
-            &[(Method::Lightning, Some(&hash), 4762)],
-        );
-        ledger.record_movement(&large, LATER).unwrap();
-        ledger.credit(LATER).unwrap();
-        ledger.prepare_feed(&settings, None, LATER, 60).unwrap();
-
-        let store = crate::overlay::store::Store::open(&temp.path()).unwrap();
+        let store = Store::open(&temp.path()).unwrap();
         let page = store.feed(None, None, 100).unwrap();
         assert!(!page.more);
-        assert_eq!(page.cheers.len(), 3);
+        assert_eq!(page.cheers.len(), 1);
         let cheer = &page.cheers[0];
-        assert_eq!(cheer["id"], "c_3");
-        assert_eq!(cheer["kind"], "cheer");
+        assert!(cheer["id"].as_str().unwrap().starts_with("r_"));
+        assert_eq!(cheer["version"], 1);
+        assert_eq!(cheer["requested_at"], NOW);
+        assert_eq!(cheer["expires_at"], invoice_expiry(&ledger) + 60);
         assert_eq!(cheer["message"], "gm");
-        assert_eq!(cheer["meets_min"], true);
+        assert_eq!(cheer["invoiced_sats"], 4762);
+        assert_eq!(cheer["min_sats"], 3000, "Ark's, the method counted");
         assert_eq!(cheer["sats"], 3500);
         assert_eq!(
             cheer["requested"],
@@ -3788,36 +3916,89 @@ pub(crate) mod tests {
         assert_eq!(cheer["local"], cheer["credited"]);
         assert_eq!(cheer["test"], false);
         assert!(cheer["donor"].as_str().unwrap().len() == 64);
-        assert!(cheer["request"].as_str().unwrap().starts_with("r_"));
-
-        let small = &page.cheers[1];
+        let usd = |value: &str| json!({ "value": value, "currency": "USD" });
         assert_eq!(
-            (
-                &small["kind"],
-                &small["meets_min"],
-                &small["message"],
-                &small["sats"]
-            ),
-            (&json!("top_up"), &json!(false), &json!("gm"), &json!(1000))
+            cheer["payments"],
+            json!([
+                { "seq": 1, "at": LATER.as_secs(), "method": "ark", "sats": 2000, "counted": true,
+                  "credited": usd("2.10"), "local": usd("2.10") },
+                { "seq": 2, "at": LATER.as_secs(), "method": "ark", "sats": 500, "counted": false,
+                  "credited": null, "local": null },
+                { "seq": 3, "at": LATER.as_secs(), "method": "ark", "sats": 1500, "counted": true,
+                  "credited": usd("1.57"), "local": usd("1.57") },
+            ])
         );
-        assert_eq!(small["request"], cheer["request"]);
-        let large = &page.cheers[2];
+        let first = page.cursor;
+
+        // A top-up, then a Lightning payment: the same cheer, newer versions.
+        ark_payment(&mut ledger, 4, 1000, LATER);
+        ledger.prepare_feed(&settings, None, LATER, 60).unwrap();
+        let large = movement(
+            5,
+            BarkStatus::Successful,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        ledger.record_movement(&large, LATER).unwrap();
+        ledger.credit(LATER).unwrap();
+        ledger.prepare_feed(&settings, None, LATER, 60).unwrap();
+        let page = store.feed(None, None, 100).unwrap();
+        assert_eq!(page.cheers.len(), 1, "the latest version only");
+        let cheer = &page.cheers[0];
+        assert_eq!(cheer["version"], 3);
+        assert_eq!(cheer["payments"].as_array().unwrap().len(), 5);
+        assert_eq!(cheer["sats"], 3500 + 1000 + 4762);
+        assert_eq!(cheer["min_sats"], 4000, "Lightning's now counts too");
+        assert_eq!(page.cursor, first + 2);
+
+        // Resuming from a cursor gives the cheers changed since.
+        let since_first = store.feed(Some(first), None, 100).unwrap();
+        assert_eq!(since_first.cheers, page.cheers);
+        let none = store.feed(Some(page.cursor), None, 100).unwrap();
+        assert!(none.cheers.is_empty());
+        assert_eq!(none.cursor, page.cursor);
+        // By time: the latest payment's.
         assert_eq!(
-            (&large["meets_min"], &large["method"]),
-            (&json!(true), &json!("lightning"))
+            store
+                .feed(None, Some(LATER.as_secs() + 1), 100)
+                .unwrap()
+                .cheers
+                .len(),
+            0
         );
-        assert_eq!(page.cursor, 5);
+        assert_eq!(store.latest(10).unwrap(), page.cheers);
+        let id = cheer["id"].as_str().unwrap();
+        assert_eq!(store.cheer(id).unwrap().as_ref(), Some(cheer));
+        assert_eq!(store.cheer("r_nope").unwrap(), None);
 
-        // Paging by cursor.
-        let first = store.feed(None, None, 1).unwrap();
-        assert!(first.more);
-        let rest = store.feed(Some(first.cursor), None, 100).unwrap();
-        assert_eq!(rest.cheers.len(), 2);
-        assert_eq!(rest.cheers[0]["id"], "c_4");
+        // The invoice expires: one more version, once.
+        let expired = Timestamp::from_secs(invoice_expiry(&ledger) + 60);
+        let prepared = ledger.prepare_feed(&settings, None, expired, 60).unwrap();
+        assert_eq!(prepared.versions.len(), 1);
+        assert_eq!(store.cheer(id).unwrap().unwrap()["version"], 4);
+        let prepared = ledger.prepare_feed(&settings, None, expired, 60).unwrap();
+        assert!(prepared.versions.is_empty());
+    }
 
-        // The newest first, for the app.
-        let latest = store.latest(2).unwrap();
-        assert_eq!(latest, vec![page.cheers[2].clone(), page.cheers[1].clone()]);
+    #[test]
+    fn a_request_with_nothing_counted_isnt_a_cheer_yet() {
+        use crate::overlay::store::Store;
+
+        let temp = TempLedger::new("feed-uncounted");
+        let mut ledger = with_pool(&temp);
+        invoiced_with_min(&mut ledger, &[(Method::Ark, Sats::new(3000).unwrap())]);
+        ark_payment(&mut ledger, 1, 500, LATER);
+        let settings = overlay_settings(None);
+        let prepared = ledger.prepare_feed(&settings, None, LATER, 60).unwrap();
+        assert!(prepared.versions.is_empty());
+        ark_payment(&mut ledger, 2, 4762, LATER);
+        ledger.prepare_feed(&settings, None, LATER, 60).unwrap();
+        let store = Store::open(&temp.path()).unwrap();
+        let cheer = &store.feed(None, None, 10).unwrap().cheers[0];
+        assert_eq!(cheer["version"], 1);
+        assert_eq!(cheer["payments"].as_array().unwrap().len(), 2);
+        assert_eq!(cheer["sats"], 4762);
+        // No streamer currency: no local amounts.
+        assert_eq!(cheer["local"], serde_json::Value::Null);
     }
 
     #[test]
@@ -3837,24 +4018,22 @@ pub(crate) mod tests {
         let store = crate::overlay::store::Store::open(&temp.path()).unwrap();
         let cheer = &store.feed(None, None, 10).unwrap().cheers[0];
         // 4,762 sats at €90,000.
-        assert_eq!(
-            cheer["local"],
-            json!({ "value": "4.29", "currency": "EUR" })
-        );
+        let local = json!({ "value": "4.29", "currency": "EUR" });
+        assert_eq!(cheer["local"], local);
+        assert_eq!(cheer["payments"][0]["local"], local);
         assert_eq!(
             cheer["credited"],
             json!({ "value": "5.00", "currency": "USD" })
         );
 
-        // Without a rate there is no local amount; without a currency neither.
+        // Without a rate there is no local amount.
         let temp = TempLedger::new("feed-norate");
         let mut ledger = paid(&temp);
         ledger.prepare_feed(&settings, None, LATER, 60).unwrap();
         let store = crate::overlay::store::Store::open(&temp.path()).unwrap();
-        assert_eq!(
-            store.feed(None, None, 10).unwrap().cheers[0]["local"],
-            serde_json::Value::Null
-        );
+        let cheer = &store.feed(None, None, 10).unwrap().cheers[0];
+        assert_eq!(cheer["local"], serde_json::Value::Null);
+        assert_eq!(cheer["payments"][0]["local"], serde_json::Value::Null);
     }
 
     /// An alert box `id`, as `Instances::create` makes it.
@@ -3862,105 +4041,103 @@ pub(crate) mod tests {
         ledger
             .conn
             .execute(
-                "INSERT INTO overlay_instances
-                     (id, name, widget, token, settings, created_at, alert_seq)
-                 VALUES (?1, ?1, 'cheerflow.alert', ?1, '{}', 0,
-                         (SELECT coalesce(max(seq), 0) FROM overlay_feed))",
+                "INSERT INTO overlay_instances (id, name, widget, token, settings, created_at)
+                 VALUES (?1, ?1, 'cheerflow.alert', ?1, '{}', 0)",
                 params![id],
             )
             .unwrap();
     }
 
     #[test]
-    fn alerts_queue_per_instance_and_are_never_resent_once_handled() {
-        use crate::overlay::store::{Ending, Store};
+    fn the_shown_record_keeps_the_highest_seq_per_key() {
+        use crate::overlay::store::{Shown, Store};
 
-        let temp = TempLedger::new("alerts");
-        let mut ledger = with_pool(&temp);
-        let mut store = Store::open(&temp.path()).unwrap();
-        // Created before any cheer: it gets every alert from now on.
+        let temp = TempLedger::new("shown");
+        let ledger = with_pool(&temp);
         add_instance(&ledger, "big");
-        invoiced_with_min(&mut ledger, &[(Method::Ark, Sats::new(3000).unwrap())]);
-        let ark = movement(
-            1,
-            BarkStatus::Successful,
-            &[(Method::Ark, Some("tark-3"), 4762)],
-        );
-        ledger.record_movement(&ark, LATER).unwrap();
-        ledger.credit(LATER).unwrap();
-        ledger
-            .prepare_feed(&overlay_settings(None), None, LATER, 60)
+        add_instance(&ledger, "small");
+        let store = Store::open(&temp.path()).unwrap();
+        let shown = |key: &str, seq: i64, at: u64| Shown {
+            key: key.to_owned(),
+            seq,
+            at,
+            cheer: Some("r_a".to_owned()),
+        };
+        store
+            .record_shown("big", &shown("goal/reached", 900, NOW))
             .unwrap();
-
-        assert_eq!(store.enqueue("big", LATER).unwrap(), 1);
-        assert_eq!(store.enqueue("big", LATER).unwrap(), 0, "each entry once");
-        // Created after the cheer: starts at the end of the feed.
-        add_instance(&ledger, "late");
-        assert_eq!(store.enqueue("late", LATER).unwrap(), 0);
-        assert!(store.enqueue("gone", LATER).is_err(), "no such instance");
-
-        let alert = store.next("big", LATER).unwrap().unwrap();
-        assert_eq!((alert.suggest.as_str(), alert.replay), ("alert", false));
-        assert_eq!(alert.cheer["id"], format!("c_{}", alert.seq));
-        store.sent(alert.id, LATER).unwrap();
-        assert_eq!(store.next("big", LATER).unwrap(), None, "in flight");
-
-        // The page went away before handling it: sent again.
-        store.requeue(alert.id).unwrap();
-        assert_eq!(store.next("big", LATER).unwrap().unwrap().id, alert.id);
-        store.sent(alert.id, LATER).unwrap();
-        // A restart puts a sent alert back in the queue.
-        store.recover(LATER).unwrap();
-        assert_eq!(store.next("big", LATER).unwrap().unwrap().id, alert.id);
-
-        // Handled: never sent again, even after a restart.
-        store.handled(alert.id, LATER).unwrap();
-        store.requeue(alert.id).unwrap();
-        store.recover(LATER).unwrap();
-        assert_eq!(store.next("big", LATER).unwrap(), None);
-        store.end(alert.id, Ending::Done, None, LATER).unwrap();
-
-        // A replay is a new alert of the same cheer.
-        let replay = store.replay("big", alert.seq, LATER, 60).unwrap();
-        let again = store.next("big", LATER).unwrap().unwrap();
-        assert_eq!((again.id, again.replay), (replay, true));
-        // Not handled in time: expired.
-        let later = Timestamp::from_secs(LATER.as_secs() + 61);
-        assert_eq!(store.next("big", later).unwrap(), None);
-        assert_eq!(store.queued("big", later).unwrap(), 0);
-
-        // Removing the instance removes its queue.
+        // An older occurrence of the key doesn't replace it; a newer does.
+        store
+            .record_shown("big", &shown("goal/reached", 899, NOW + 5))
+            .unwrap();
+        assert_eq!(
+            store.shown("big", LATER, 3600).unwrap(),
+            [shown("goal/reached", 900, NOW)]
+        );
+        store
+            .record_shown("big", &shown("goal/reached", 950, NOW + 10))
+            .unwrap();
+        assert_eq!(
+            store.shown("big", LATER, 3600).unwrap(),
+            [shown("goal/reached", 950, NOW + 10)]
+        );
+        // Per instance.
+        assert!(store.shown("small", LATER, 3600).unwrap().is_empty());
+        // Keys are 1 to 200 bytes.
+        assert!(store.record_shown("big", &shown("", 1, NOW)).is_err());
+        assert!(
+            store
+                .record_shown("big", &shown(&"k".repeat(201), 1, NOW))
+                .is_err()
+        );
+        // Pruned once past the alert age.
+        let later = Timestamp::from_secs(NOW + 10 + 3601);
+        assert!(store.shown("big", later, 3600).unwrap().is_empty());
+        // Removing an instance removes its record.
+        store.record_shown("small", &shown("x", 1, NOW)).unwrap();
         ledger
             .conn
-            .execute("DELETE FROM overlay_instances WHERE id = 'big'", [])
+            .execute("DELETE FROM overlay_instances WHERE id = 'small'", [])
             .unwrap();
-        assert_eq!(count(&ledger, "overlay_alerts"), 0);
+        assert_eq!(count(&ledger, "overlay_shown"), 0);
     }
 
     #[test]
-    fn an_alert_past_its_age_isnt_queued() {
-        use crate::overlay::store::Store;
+    fn shows_wait_for_the_alert_age_and_clear_drops_them() {
+        use crate::overlay::store::{AlertState, Store};
 
-        let temp = TempLedger::new("alerts-old");
-        let mut ledger = with_pool(&temp);
-        add_instance(&ledger, "big");
-        invoiced_with_min(&mut ledger, &[(Method::Ark, Sats::new(3000).unwrap())]);
-        let ark = movement(
-            1,
-            BarkStatus::Successful,
-            &[(Method::Ark, Some("tark-3"), 4762)],
-        );
-        ledger.record_movement(&ark, LATER).unwrap();
-        ledger.credit(LATER).unwrap();
-        // Found two hours after its request arrived.
-        let found = Timestamp::from_secs(NOW + 2 * 60 * 60);
+        let temp = TempLedger::new("shows");
+        let mut ledger = paid(&temp);
         ledger
-            .prepare_feed(&overlay_settings(None), None, found, 60)
+            .prepare_feed(&overlay_settings(None), None, LATER, 60)
             .unwrap();
-        let mut store = Store::open(&temp.path()).unwrap();
-        assert_eq!(store.enqueue("big", found).unwrap(), 0);
-        // Still in the cheers feed, for leaderboards.
-        assert_eq!(store.feed(None, None, 10).unwrap().cheers.len(), 1);
+        add_instance(&ledger, "big");
+        let store = Store::open(&temp.path()).unwrap();
+        let id = store.latest(1).unwrap()[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(store.add_show("big", "r_nope", LATER).is_err());
+        let show = store.add_show("big", &id, LATER).unwrap();
+        assert_eq!(show.cheer["id"], id.as_str());
+        assert_eq!(store.shows("big", LATER, 3600).unwrap(), std::slice::from_ref(&show));
+        // Gone once past the alert age.
+        let later = Timestamp::from_secs(LATER.as_secs() + 3601);
+        assert!(store.shows("big", later, 3600).unwrap().is_empty());
+
+        // Pause, and clear: the waiting show goes, and the time is kept.
+        assert_eq!(store.alert_state("big").unwrap(), AlertState::default());
+        store.set_paused("big", true).unwrap();
+        store.add_show("big", &id, LATER).unwrap();
+        store.clear("big", LATER).unwrap();
+        assert!(store.shows("big", LATER, 3600).unwrap().is_empty());
+        assert_eq!(
+            store.alert_state("big").unwrap(),
+            AlertState {
+                paused: true,
+                cleared_at: Some(LATER.as_secs()),
+            }
+        );
     }
 
     fn unmatched_ids(ledger: &Ledger) -> Vec<i64> {

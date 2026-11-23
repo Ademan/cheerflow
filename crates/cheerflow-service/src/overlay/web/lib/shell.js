@@ -7,9 +7,9 @@
   const config = JSON.parse(document.getElementById("cf-config").textContent);
   // Messages a widget may send, by mode.
   const allowed = {
-    overlay: ["alert_started", "alert_done", "alert_skipped", "subscribe", "visibility"],
+    overlay: ["shown", "subscribe", "visibility"],
     settings: ["save", "test_alert", "subscribe"],
-    preview: ["alert_started", "alert_done", "alert_skipped", "subscribe"],
+    preview: ["subscribe"],
   }[config.mode];
 
   const frame = document.createElement("iframe");
@@ -42,7 +42,13 @@
     socket.onmessage = (event) => {
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
-      if (message.type === "hello") applyCss(message.custom_css || "");
+      if (message.type === "hello") {
+        applyCss(message.custom_css || "");
+        // Only OBS pages catch up and record what they showed
+        // (browser-source.md §5.4.2); the widget can't see OBS from its
+        // sandbox, so it's told.
+        message.in_obs = !!window.obsstudio;
+      }
       toWidget(message);
     };
     socket.onclose = () => {
@@ -69,6 +75,9 @@
       upload(message);
       return;
     }
+    // A page outside OBS (a browser preview) records nothing, so it can
+    // never hide anything from the stream.
+    if (message.type === "shown" && !window.obsstudio) return;
     if (allowed.includes(message.type)) send(message);
   });
 

@@ -1,11 +1,11 @@
 {
   "id": "cheerflow.goal",
   "name": "Goal",
-  "version": "0.1.0",
-  "protocol": 1,
+  "version": "0.2.0",
+  "protocol": 2,
   "overlay": "overlay.html",
   "settings_page": "settings.html",
-  "feeds": ["cheers"],
+  "feeds": ["cheers", "shown"],
   "size": [800, 120],
   "remote_origins": [],
   "defaults": {
@@ -16,6 +16,8 @@
     "week_start": 1,
     "since": 0,
     "include_below_min": true,
+    "celebrate": true,
+    "celebration": "Goal reached!",
     "font_size": "23.3vmin",
     "text_color": "#ffffff",
     "bar_color": "#f7931a",

@@ -513,22 +513,22 @@ impl<R: Rates, S: Sink> Runner<R, S> {
         }
     }
 
-    /// Adds new credits to the overlay's cheers feed, and tells the
-    /// overlay.
+    /// Writes new versions of cheers to the overlay's feed, for new
+    /// credits and expired invoices, and tells the overlay.
     async fn feed(&mut self) {
         let Some(overlay) = &self.overlay else {
             return;
         };
         let ledger = &mut self.service.ledger;
         let fed = async {
-            if !ledger.has_undecided_feed()? {
-                return Ok(Prepared::default());
-            }
-            // A rate only to give amounts in the streamer's currency.
+            // A rate only to give new payments amounts in the streamer's
+            // currency.
             let now = Timestamp::now();
             let quote = match overlay.settings.currency {
-                Some(currency) => self.rates.quotes(&[currency], now).await.remove(&currency),
-                None => None,
+                Some(currency) if ledger.has_undecided_feed()? => {
+                    self.rates.quotes(&[currency], now).await.remove(&currency)
+                }
+                _ => None,
             };
             ledger.prepare_feed(
                 &overlay.settings,
@@ -541,7 +541,7 @@ impl<R: Rates, S: Sink> Runner<R, S> {
         match fed {
             Ok(prepared) if prepared == Prepared::default() => {}
             Ok(prepared) => {
-                if let Some(&last) = prepared.entries.last() {
+                if let Some(&last) = prepared.versions.last() {
                     overlay.feed.send_replace(last);
                 }
                 self.report(Report::Fed(prepared));

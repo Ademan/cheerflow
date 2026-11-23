@@ -1,23 +1,23 @@
 //! The overlay server's view of the ledger, on its own connection to the
-//! same file: the cheers feed, read by cursor or time, and each alert
-//! instance's queue (`browser-source.md` §5.4, §5.5, §6.4).
-//!
-//! An alert moves `queued` → `sent` → `handled` → `done`, or ends `skipped`
-//! (the widget chose not to show it) or `expired` (not handled within the
-//! alert age). A `sent` alert whose page went away goes back to `queued`
-//! and is sent again; a `handled` one is never resent.
+//! same file (`browser-source.md` §5.4, §5.5, §6.4): the cheers feed, read
+//! by cursor or time as the latest version of each cheer; the shown record,
+//! which OBS pages write as they start showing something and catch up from;
+//! and the streamer's lasting commands and alert state.
 
 use std::path::Path;
 
 use anyhow::Context;
 use nostr::types::Timestamp;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 use crate::ledger::{BUSY_TIMEOUT, secs};
 
-/// The most feed entries one read returns.
+/// The most cheers one read returns.
 pub const MAX_PAGE: u32 = 1_000;
+
+/// The longest key a widget may record.
+pub const MAX_KEY: usize = 200;
 
 pub struct Store {
     conn: Connection,
@@ -26,33 +26,42 @@ pub struct Store {
 /// A page of the cheers feed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page {
-    /// Cheer objects, oldest first, each with its `id`.
+    /// The latest version of each cheer, in the order those were written.
     pub cheers: Vec<Value>,
-    /// The last entry's position (the newest position read if none).
+    /// Each one's feed position.
+    pub positions: Vec<i64>,
+    /// The last one's position (the newest position read if none).
     pub cursor: i64,
-    /// More entries follow: read again from `cursor`.
+    /// More follow: read again from `cursor`.
     pub more: bool,
 }
 
-/// An alert to send.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Alert {
-    pub id: i64,
+/// What the shown record holds for a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    pub key: String,
+    /// The payment it depended on.
     pub seq: i64,
-    pub replay: bool,
-    pub suggest: String,
+    /// When it fell due.
+    pub at: u64,
+    pub cheer: Option<String>,
+}
+
+/// A cheer the streamer asked to show (`browser-source.md` §5.4.3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Show {
+    pub id: i64,
+    pub issued_at: u64,
+    /// The cheer's latest version.
     pub cheer: Value,
 }
 
-/// How an alert that was shown, or not, ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ending {
-    /// Shown (started, at least).
-    Done,
-    /// The widget chose not to show it.
-    Skipped,
-    /// Sent to open pages, none of which started it in time: not shown.
-    Unanswered,
+/// An instance's alerts, as the streamer left them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AlertState {
+    pub paused: bool,
+    /// Nothing due at or before this alerts.
+    pub cleared_at: Option<u64>,
 }
 
 impl Store {
@@ -65,35 +74,38 @@ impl Store {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         anyhow::ensure!(
-            version >= 10,
-            "the ledger has no overlay instances (version {version})"
+            version >= 11,
+            "the ledger has no versioned cheers (version {version})"
         );
         Ok(Store { conn })
     }
 
-    /// The newest feed position, entries and skips alike; 0 if none.
+    /// The newest feed position; 0 if none.
     pub fn last_seq(&self) -> anyhow::Result<i64> {
         Ok(self.conn.query_row(
-            "SELECT coalesce(max(seq), 0) FROM overlay_feed",
+            "SELECT coalesce(max(seq), 0) FROM overlay_cheers",
             [],
             |row| row.get(0),
         )?)
     }
 
-    /// Feed entries after position `after`, or credited at or after `since`
-    /// (Unix seconds), at most `limit` (capped at [`MAX_PAGE`]).
+    /// The latest version of each cheer written after position `after`,
+    /// whose latest payment was at or after `since` (Unix seconds), at most
+    /// `limit` (capped at [`MAX_PAGE`]), in the order they were written.
     pub fn feed(&self, after: Option<i64>, since: Option<u64>, limit: u32) -> anyhow::Result<Page> {
         let limit = limit.clamp(1, MAX_PAGE);
         let mut statement = self.conn.prepare(
-            "SELECT seq, cheer FROM overlay_feed
-             WHERE state = 'entry' AND seq > ?1 AND json_extract(cheer, '$.at') >= ?2
-             ORDER BY seq LIMIT ?3",
+            "SELECT o.seq, o.cheer FROM overlay_cheers o
+             WHERE o.seq > ?1 AND o.last_paid_at >= ?2
+               AND o.seq = (SELECT max(seq) FROM overlay_cheers WHERE request_id = o.request_id)
+             ORDER BY o.seq LIMIT ?3",
         )?;
         let rows = statement.query_map(
             params![after.unwrap_or(0), since.unwrap_or(0), limit + 1],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
         )?;
         let mut cheers = Vec::new();
+        let mut positions = Vec::new();
         let mut cursor = after.unwrap_or(0);
         let mut more = false;
         for row in rows {
@@ -102,242 +114,174 @@ impl Store {
                 more = true;
                 break;
             }
-            cheers.push(with_id(seq, &cheer)?);
+            cheers.push(parse(&cheer)?);
+            positions.push(seq);
             cursor = seq;
         }
-        if !more && cheers.is_empty() {
+        if !more {
             cursor = cursor.max(self.last_seq()?);
         }
         Ok(Page {
             cheers,
+            positions,
             cursor,
             more,
         })
     }
 
-    /// The newest `limit` feed entries (capped at [`MAX_PAGE`]), newest
-    /// first, each with its `id`.
+    /// The `limit` cheers (capped at [`MAX_PAGE`]) changed most recently,
+    /// newest first, each its latest version.
     pub fn latest(&self, limit: u32) -> anyhow::Result<Vec<Value>> {
         let mut statement = self.conn.prepare(
-            "SELECT seq, cheer FROM overlay_feed WHERE state = 'entry'
-             ORDER BY seq DESC LIMIT ?1",
+            "SELECT o.cheer FROM overlay_cheers o
+             WHERE o.seq = (SELECT max(seq) FROM overlay_cheers WHERE request_id = o.request_id)
+             ORDER BY o.seq DESC LIMIT ?1",
         )?;
         let rows = statement.query_map(params![limit.clamp(1, MAX_PAGE)], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            row.get::<_, String>(0)
         })?;
-        let mut cheers = Vec::new();
-        for row in rows {
-            let (seq, cheer) = row?;
-            cheers.push(with_id(seq, &cheer)?);
-        }
-        Ok(cheers)
+        rows.map(|row| parse(&row?)).collect()
     }
 
-    /// Queues for `instance` the feed entries offered to alert widgets that
-    /// entered the feed since it last looked, unless already past their
-    /// alert age. Returns how many were queued. Each instance's queue
-    /// starts where the feed was when it was created.
-    pub fn enqueue(&mut self, instance: &str, now: Timestamp) -> anyhow::Result<u32> {
-        let tx = self
+    /// The latest version of cheer `id`, if there is one.
+    pub fn cheer(&self, id: &str) -> anyhow::Result<Option<Value>> {
+        let cheer: Option<String> = self
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let from: i64 = tx
             .query_row(
-                "SELECT alert_seq FROM overlay_instances WHERE id = ?1",
-                params![instance],
+                "SELECT cheer FROM overlay_cheers WHERE cheer_id = ?1 ORDER BY seq DESC LIMIT 1",
+                params![id],
                 |row| row.get(0),
             )
-            .optional()?
-            .with_context(|| format!("no overlay instance {instance}"))?;
-        let queued = tx.execute(
-            "INSERT INTO overlay_alerts (instance, seq, replay, state, queued_at, expires_at)
-             SELECT ?1, seq, 0, 'queued', ?3, alert_expires_at FROM overlay_feed
-             WHERE seq > ?2 AND state = 'entry' AND offered AND alert_expires_at > ?3
-             ORDER BY seq",
-            params![instance, from, secs(now)],
-        )?;
-        tx.execute(
-            "UPDATE overlay_instances
-             SET alert_seq = (SELECT coalesce(max(seq), 0) FROM overlay_feed)
-             WHERE id = ?1",
-            params![instance],
-        )?;
-        tx.commit()?;
-        Ok(queued as u32)
+            .optional()?;
+        cheer.map(|cheer| parse(&cheer)).transpose()
     }
 
-    /// Queues cheer `seq` for `instance` again, as a replay, for `age`
-    /// seconds.
-    pub fn replay(
-        &self,
-        instance: &str,
-        seq: i64,
-        now: Timestamp,
-        age: u64,
-    ) -> anyhow::Result<i64> {
-        let found: bool = self.conn.query_row(
-            "SELECT EXISTS (SELECT 1 FROM overlay_feed WHERE seq = ?1 AND state = 'entry')",
-            params![seq],
-            |row| row.get(0),
-        )?;
-        anyhow::ensure!(found, "no cheer {seq} in the feed");
+    /// Records that an OBS page of `instance` started showing `key`,
+    /// keeping the highest `seq` for the key.
+    pub fn record_shown(&self, instance: &str, shown: &Shown) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=MAX_KEY).contains(&shown.key.len()),
+            "a key of 1 to {MAX_KEY} bytes"
+        );
         self.conn.execute(
-            "INSERT INTO overlay_alerts (instance, seq, replay, state, queued_at, expires_at)
-             VALUES (?1, ?2, 1, 'queued', ?3, ?4)",
-            params![instance, seq, secs(now), secs(now) + age as i64],
-        )?;
-        Ok(self.conn.last_insert_rowid())
-    }
-
-    /// After a restart: alerts that were on their way go back to the queue;
-    /// alerts a page had started showing count as done, never resent.
-    pub fn recover(&self, now: Timestamp) -> anyhow::Result<()> {
-        self.conn.execute(
-            "UPDATE overlay_alerts SET state = 'queued' WHERE state = 'sent'",
-            [],
-        )?;
-        self.conn.execute(
-            "UPDATE overlay_alerts SET state = 'done', ended_at = ?1, reason = 'interrupted'
-             WHERE state = 'handled'",
-            params![secs(now)],
+            "INSERT INTO overlay_shown (instance, key, seq, at, cheer) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (instance, key) DO UPDATE
+                 SET seq = excluded.seq, at = excluded.at, cheer = excluded.cheer
+                 WHERE excluded.seq > overlay_shown.seq",
+            params![instance, shown.key, shown.seq, shown.at, shown.cheer],
         )?;
         Ok(())
     }
 
-    /// The next alert for `instance`, oldest first, after expiring queued
-    /// ones past their age.
-    pub fn next(&self, instance: &str, now: Timestamp) -> anyhow::Result<Option<Alert>> {
-        self.conn.execute(
-            "UPDATE overlay_alerts SET state = 'expired', ended_at = ?2
-             WHERE instance = ?1 AND state = 'queued' AND expires_at <= ?2",
-            params![instance, secs(now)],
+    /// `instance`'s shown record, after pruning what fell due more than
+    /// `age` seconds before `now`.
+    pub fn shown(&self, instance: &str, now: Timestamp, age: u64) -> anyhow::Result<Vec<Shown>> {
+        let oldest = secs(now) - age as i64;
+        self.conn
+            .execute("DELETE FROM overlay_shown WHERE at < ?1", params![oldest])?;
+        let mut statement = self.conn.prepare(
+            "SELECT key, seq, at, cheer FROM overlay_shown WHERE instance = ?1 ORDER BY at",
         )?;
-        let row = self
+        let rows = statement.query_map(params![instance], |row| {
+            Ok(Shown {
+                key: row.get(0)?,
+                seq: row.get(1)?,
+                at: row.get(2)?,
+                cheer: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Asks `instance` to show cheer `cheer_id`.
+    pub fn add_show(&self, instance: &str, cheer_id: &str, now: Timestamp) -> anyhow::Result<Show> {
+        let cheer = self
+            .cheer(cheer_id)?
+            .with_context(|| format!("no cheer {cheer_id}"))?;
+        self.conn.execute(
+            "INSERT INTO overlay_commands (instance, kind, cheer_id, issued_at)
+             VALUES (?1, 'show', ?2, ?3)",
+            params![instance, cheer_id, secs(now)],
+        )?;
+        Ok(Show {
+            id: self.conn.last_insert_rowid(),
+            issued_at: now.as_secs(),
+            cheer,
+        })
+    }
+
+    /// The shows `instance` was asked for within `age` seconds of `now`,
+    /// oldest first, each with its cheer's latest version.
+    pub fn shows(&self, instance: &str, now: Timestamp, age: u64) -> anyhow::Result<Vec<Show>> {
+        let oldest = secs(now) - age as i64;
+        self.conn.execute(
+            "DELETE FROM overlay_commands WHERE issued_at < ?1",
+            params![oldest],
+        )?;
+        let mut statement = self.conn.prepare(
+            "SELECT id, issued_at, cheer_id FROM overlay_commands
+             WHERE instance = ?1 AND kind = 'show' ORDER BY id",
+        )?;
+        let rows: Vec<(i64, u64, String)> = statement
+            .query_map(params![instance], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut shows = Vec::new();
+        for (id, issued_at, cheer_id) in rows {
+            if let Some(cheer) = self.cheer(&cheer_id)? {
+                shows.push(Show {
+                    id,
+                    issued_at,
+                    cheer,
+                });
+            }
+        }
+        Ok(shows)
+    }
+
+    /// How the streamer left `instance`'s alerts.
+    pub fn alert_state(&self, instance: &str) -> anyhow::Result<AlertState> {
+        Ok(self
             .conn
             .query_row(
-                "SELECT a.id, a.seq, a.replay, f.suggest, f.cheer
-                 FROM overlay_alerts a JOIN overlay_feed f ON f.seq = a.seq
-                 WHERE a.instance = ?1 AND a.state = 'queued'
-                 ORDER BY a.id LIMIT 1",
+                "SELECT alerts_paused, cleared_at FROM overlay_instances WHERE id = ?1",
                 params![instance],
                 |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, bool>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                    ))
+                    Ok(AlertState {
+                        paused: row.get(0)?,
+                        cleared_at: row.get(1)?,
+                    })
                 },
             )
-            .optional()?;
-        row.map(|(id, seq, replay, suggest, cheer)| {
-            Ok(Alert {
-                id,
-                seq,
-                replay,
-                suggest,
-                cheer: with_id(seq, &cheer)?,
-            })
-        })
-        .transpose()
+            .optional()?
+            .unwrap_or_default())
     }
 
-    /// How many alerts wait for `instance`, not counting expired ones.
-    pub fn queued(&self, instance: &str, now: Timestamp) -> anyhow::Result<u32> {
-        Ok(self.conn.query_row(
-            "SELECT count(*) FROM overlay_alerts
-             WHERE instance = ?1 AND state IN ('queued', 'sent') AND expires_at > ?2",
-            params![instance, secs(now)],
-            |row| row.get(0),
-        )?)
-    }
-
-    /// How many of `instance`'s alerts went unanswered since `since`.
-    pub fn unanswered(&self, instance: &str, since: Timestamp) -> anyhow::Result<u32> {
-        Ok(self.conn.query_row(
-            "SELECT count(*) FROM overlay_alerts
-             WHERE instance = ?1 AND state = 'unanswered' AND ended_at >= ?2",
-            params![instance, secs(since)],
-            |row| row.get(0),
-        )?)
-    }
-
-    pub fn sent(&self, id: i64, now: Timestamp) -> anyhow::Result<()> {
-        self.set(id, "sent", &["queued"], "sent_at", now)
-    }
-
-    /// A page started showing it: it is never sent again.
-    pub fn handled(&self, id: i64, now: Timestamp) -> anyhow::Result<()> {
-        self.set(id, "handled", &["queued", "sent"], "handled_at", now)
-    }
-
-    /// The page went away before handling it: send it again.
-    pub fn requeue(&self, id: i64) -> anyhow::Result<()> {
+    /// Pauses or resumes `instance`'s alerts.
+    pub fn set_paused(&self, instance: &str, paused: bool) -> anyhow::Result<()> {
         self.conn.execute(
-            "UPDATE overlay_alerts SET state = 'queued' WHERE id = ?1 AND state = 'sent'",
-            params![id],
+            "UPDATE overlay_instances SET alerts_paused = ?2 WHERE id = ?1",
+            params![instance, paused],
         )?;
         Ok(())
     }
 
-    pub fn end(
-        &self,
-        id: i64,
-        ending: Ending,
-        reason: Option<&str>,
-        now: Timestamp,
-    ) -> anyhow::Result<()> {
-        let state = match ending {
-            Ending::Done => "done",
-            Ending::Skipped => "skipped",
-            Ending::Unanswered => "unanswered",
-        };
+    /// Drops everything due for `instance` and not yet started: nothing
+    /// due at or before `now` alerts, and its waiting shows go.
+    pub fn clear(&self, instance: &str, now: Timestamp) -> anyhow::Result<()> {
         self.conn.execute(
-            "UPDATE overlay_alerts SET state = ?2, ended_at = ?3, reason = ?4
-             WHERE id = ?1 AND state IN ('queued', 'sent', 'handled')",
-            params![id, state, secs(now), reason],
-        )?;
-        Ok(())
-    }
-
-    /// Ends every waiting alert of `instance` (the streamer cleared the
-    /// queue). Returns how many.
-    pub fn clear(&self, instance: &str, now: Timestamp) -> anyhow::Result<u32> {
-        Ok(self.conn.execute(
-            "UPDATE overlay_alerts SET state = 'skipped', ended_at = ?2, reason = 'cleared'
-             WHERE instance = ?1 AND state IN ('queued', 'sent')",
+            "UPDATE overlay_instances SET cleared_at = ?2 WHERE id = ?1",
             params![instance, secs(now)],
-        )? as u32)
-    }
-
-    fn set(
-        &self,
-        id: i64,
-        state: &str,
-        from: &[&str],
-        column: &str,
-        now: Timestamp,
-    ) -> anyhow::Result<()> {
-        let from = from
-            .iter()
-            .map(|state| format!("'{state}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        )?;
         self.conn.execute(
-            &format!(
-                "UPDATE overlay_alerts SET state = ?2, {column} = ?3
-                 WHERE id = ?1 AND state IN ({from})"
-            ),
-            params![id, state, secs(now)],
+            "DELETE FROM overlay_commands WHERE instance = ?1 AND issued_at <= ?2",
+            params![instance, secs(now)],
         )?;
         Ok(())
     }
 }
 
-/// A stored cheer with its `id`, its feed position.
-fn with_id(seq: i64, cheer: &str) -> anyhow::Result<Value> {
-    let mut cheer: Value = serde_json::from_str(cheer).context("a stored cheer")?;
-    cheer["id"] = Value::String(format!("c_{seq}"));
-    Ok(cheer)
+fn parse(cheer: &str) -> anyhow::Result<Value> {
+    serde_json::from_str(cheer).context("a stored cheer")
 }

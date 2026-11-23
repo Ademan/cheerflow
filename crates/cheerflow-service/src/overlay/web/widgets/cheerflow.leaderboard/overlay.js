@@ -7,18 +7,13 @@ const defaults = {
 const cf = Cheerflow.overlay({ defaults });
 const board = document.getElementById("board");
 const title = document.getElementById("title");
-// Every cheer since the period could start, by id (the feed may resend).
+// Each cheer's latest version, by id.
 const cheers = new Map();
 let subscribedFrom = null;
 
 const start = () => Cheerflow.periodStart(cf.settings.period, {
   timezone: cf.hello && cf.hello.timezone, weekStart: Number(cf.settings.week_start), since: cf.settings.since,
 });
-
-const value = (cheer, by) => {
-  if (by === "sats") return Number(cheer.sats) || 0;
-  return cheer.local ? Number(cheer.local.value) || 0 : null;
-};
 
 const render = () => {
   const s = cf.settings;
@@ -27,22 +22,31 @@ const render = () => {
   document.documentElement.style.setProperty("--accent", s.accent_color);
   Cheerflow.text(title, s.title);
   const from = start();
+  const now = cf.now();
   const donors = new Map();
   let currency = null;
   // Without a currency set (or before any rate), rank by sats.
   const by = s.rank_by === "sats" || ![...cheers.values()].some((c) => c.local) ? "sats" : "local";
   for (const cheer of cheers.values()) {
-    if (cheer.at < from) continue;
-    if (cheer.kind === "below_min" && !s.include_below_min) continue;
-    // Without an amount in my currency (no rate then), it can't be added up.
-    const amount = value(cheer, by);
-    if (amount === null) continue;
-    if (cheer.local) currency = cheer.local.currency;
+    // Listed once paid in full, or expired short but at least the minimum
+    // (browser-source.md §5.3); below the minimum only if the settings say.
+    const state = Cheerflow.cheerState(cheer, now);
+    if (state === "pending" || (state === "below_min" && !s.include_below_min)) continue;
+    let total = 0;
+    let counted = false;
+    for (const payment of cheer.payments) {
+      if (!payment.counted || payment.at < from) continue;
+      counted = true;
+      if (by === "sats") total += Number(payment.sats) || 0;
+      // Without an amount in my currency (no rate then), it can't be added up.
+      else if (payment.local) { total += Number(payment.local.value) || 0; currency = payment.local.currency; }
+    }
+    if (!counted) continue;
     const donor = donors.get(cheer.donor) || { total: 0, name: null, at: 0 };
-    donor.total += amount;
+    donor.total += total;
     // The latest name the donor used, for paid cheers only.
-    const name = cheer.kind !== "below_min" && (cheer.name || "").trim();
-    if (name && cheer.at >= donor.at) { donor.name = name; donor.at = cheer.at; }
+    const name = state !== "below_min" && (cheer.name || "").trim();
+    if (name && cheer.requested_at >= donor.at) { donor.name = name; donor.at = cheer.requested_at; }
     donors.set(cheer.donor, donor);
   }
   const top = [...donors.values()].sort((a, b) => b.total - a.total)
@@ -77,5 +81,5 @@ const subscribe = () => {
 };
 
 cf.onSettings(() => { subscribe(); render(); });
-// Periods roll over: "today" becomes tomorrow.
-setInterval(render, 60 * 1000);
+// Periods roll over, and cheers expire.
+setInterval(render, 30 * 1000);

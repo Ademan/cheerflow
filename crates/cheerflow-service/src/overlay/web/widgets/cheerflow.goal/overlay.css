@@ -6,3 +6,8 @@ body { font-family: system-ui, sans-serif; color: var(--text, #fff); font-size: 
 #title { margin: 0; font-size: inherit; font-weight: inherit; }
 #track { height: 0.9em; border-radius: 0.45em; background: var(--track, #00000080); overflow: hidden; }
 #bar { height: 100%; width: 0; background: var(--bar, #f7931a); transition: width 0.8s ease-out; }
+#goal { position: relative; }
+#celebration { position: absolute; inset: 0; display: grid; place-items: center; font-weight: 800;
+  color: var(--bar, #f7931a); opacity: 0; transform: scale(0.8);
+  transition: opacity 0.4s ease-out, transform 0.4s ease-out; }
+#celebration.visible { opacity: 1; transform: scale(1); }

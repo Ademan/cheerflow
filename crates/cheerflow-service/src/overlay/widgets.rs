@@ -75,8 +75,6 @@ pub struct Manifest {
     pub settings_page: Option<String>,
     pub feeds: Vec<String>,
     pub size: Option<(u32, u32)>,
-    /// Seconds before the server stops waiting for an alert to end.
-    pub alert_timeout: u64,
     /// The settings a new instance starts with.
     pub defaults: Value,
     /// Origins the widget may load images, sounds and fonts from
@@ -115,7 +113,6 @@ impl Manifest {
                 })
                 .unwrap_or_default(),
             size,
-            alert_timeout: value["alert_timeout"].as_u64().unwrap_or(60).clamp(1, 600),
             defaults: match &value["defaults"] {
                 Value::Object(_) => value["defaults"].clone(),
                 _ => Value::Object(Default::default()),

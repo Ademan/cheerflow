@@ -1,8 +1,8 @@
 {
   "id": "cheerflow.recent",
   "name": "Recent cheers",
-  "version": "0.1.0",
-  "protocol": 1,
+  "version": "0.2.0",
+  "protocol": 2,
   "overlay": "overlay.html",
   "settings_page": "settings.html",
   "feeds": ["cheers"],

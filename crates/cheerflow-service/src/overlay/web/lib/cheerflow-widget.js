@@ -4,8 +4,9 @@
 //
 //   const cf = Cheerflow.overlay({ defaults: { ... } });
 //   cf.onSettings((settings) => ...);
-//   cf.onAlert(async (alert) => { ...show it...; });   // handled and done for you
-//   cf.subscribe({ since: 0 }, (cheer) => ...);        // history, then live cheers
+//   cf.onAlert(async (alert, settings, control) => { ...show it... });  // by the rules
+//   cf.subscribe({ since: 0 }, (cheer) => ...);        // each cheer's latest versions
+//   if (cf.due(key, seq, at)) { cf.shown(key, seq, at); ...celebrate... }
 //
 //   const page = await Cheerflow.settingsPage({ defaults: { ... } });
 //   page.settings; await page.save(next); await page.upload(file); page.testAlert({...});
@@ -299,14 +300,27 @@
     /// For an overlay page (OBS).
     overlay(options = {}) {
       checkScheme();
-      const state = { hello: null, settings: merge(options.defaults, {}), status: null };
-      const alertHandlers = [];
-      const queue = [];
-      let showing = false;
-      const shown = new Set();
+      const state = {
+        hello: null, settings: merge(options.defaults, {}), status: null,
+        // The service's clock less this page's, in seconds (§5.4.1).
+        offset: 0,
+        // When this page connected, by the service's clock: what falls due
+        // after it is live, before it is caught up (§5.4.2).
+        connectedAt: null,
+        // The shown record from `hello`, and what this page showed itself:
+        // key → highest seq.
+        record: new Map(),
+        mine: new Map(),
+        alerts: { paused: false, cleared_at: null },
+      };
+      const now = () => Date.now() / 1000 + state.offset;
+      const inObs = () => !!(state.hello && state.hello.in_obs && !state.hello.preview);
 
       on("hello", (message) => {
         state.hello = message;
+        state.offset = Number(message.server_time) - Date.now() / 1000;
+        state.connectedAt = Number(message.server_time);
+        state.record = new Map(Object.entries(message.shown || {}).map(([key, v]) => [key, v.seq]));
         state.settings = merge(options.defaults, message.settings);
         emit("cf_settings", state.settings);
       });
@@ -314,64 +328,169 @@
         state.settings = merge(options.defaults, message.settings);
         emit("cf_settings", state.settings);
       });
+      on("status", (message) => {
+        state.status = message;
+        if (message.server_time) state.offset = Number(message.server_time) - Date.now() / 1000;
+        if (message.alerts) state.alerts = message.alerts;
+        emit("cf_alert_state", state.alerts);
+      });
 
+      const recorded = (key, seq) => Math.max(state.record.get(key) ?? -Infinity, state.mine.get(key) ?? -Infinity) >= seq;
+
+      /// Whether this page should show an occurrence (key, seq, at; §5.4.2):
+      /// live, always; catching up, only in OBS, within the alert age and
+      /// not already shown. Never one this page showed, nor one the
+      /// streamer cleared.
+      const due = (key, seq, at) => {
+        if (state.connectedAt === null || recorded(key, seq)) return false;
+        const cleared = state.alerts.cleared_at;
+        if (cleared !== null && cleared !== undefined && at <= cleared) return false;
+        if (at >= state.connectedAt) return true;
+        const age = Number(state.hello.alert_age) || 3600;
+        return inObs() && now() - at < age;
+      };
+      /// The page is starting to show it: recorded, in OBS, so a reload
+      /// doesn't show it again.
+      const shown = (key, seq, at, cheer = null) => {
+        state.mine.set(key, Math.max(state.mine.get(key) ?? -Infinity, seq));
+        if (inObs()) post({ type: "shown", key, seq, at, cheer });
+      };
+
+      // Cheers, by id, each its latest version.
+      const cheerListeners = [];
+      const cheers = new Map();
+      let subscribedSince = null;
+      let cursor = null;
+      const ask = () => {
+        if (subscribedSince === null) return;
+        post({ type: "subscribe", since: cursor === null ? subscribedSince : null, cursor, limit: 1000 });
+      };
+      const take = (cheer) => {
+        const known = cheers.get(cheer.id);
+        if (known && known.version >= cheer.version) return;
+        cheers.set(cheer.id, cheer);
+        for (const fn of cheerListeners) fn(cheer);
+      };
+      on("cheers", (message) => {
+        for (const cheer of message.cheers) take(cheer);
+        cursor = message.cursor;
+        if (message.more) ask();
+      });
+      on("cheer", (message) => { take(message.cheer); cursor = message.cursor; });
+      // Ask again on every (re)connection, from where it got to.
+      on("hello", ask);
+      const subscribe = (since, fn) => {
+        if (fn) cheerListeners.push(fn);
+        for (const cheer of cheers.values()) if (fn) fn(cheer);
+        if (subscribedSince === null || since < subscribedSince) {
+          subscribedSince = since;
+          cursor = null;
+          if (state.hello) ask();
+        }
+      };
+
+      // The alert queue: what's due, one at a time (§5.4.4).
+      let alertHandler = null;
+      const queue = [];
+      const queued = new Set();
+      let current = null;
+      const rulesSettings = () => ({
+        short_cheers: !!state.settings.short_cheers,
+        replays: state.settings.replays !== false,
+        cooldown: Number(state.settings.cooldown ?? 60),
+      });
+      const enqueue = (item) => {
+        if (queued.has(item.key)) return;
+        queued.add(item.key);
+        queue.push(item);
+        next();
+      };
+      const evaluate = (cheer) => {
+        if (!alertHandler || !state.hello) return;
+        const age = Number(state.hello.alert_age) || 3600;
+        const { due: occurrences } = alertsDue(cheer, rulesSettings(), age, now());
+        for (const o of occurrences) {
+          if (due(o.key, o.seq, o.at)) enqueue({ ...o, kind: o.kind, cheer, amount: o });
+        }
+      };
       const next = async () => {
-        if (showing || queue.length === 0 || alertHandlers.length === 0) return;
-        const alert = queue.shift();
-        showing = true;
-        let skipped = null;
-        const control = { skip: (reason) => { skipped = reason || "widget"; } };
+        if (current || !alertHandler || state.alerts.paused) return;
+        const item = queue.shift();
+        if (!item) return;
+        queued.delete(item.key);
+        // Cleared while it waited.
+        const cleared = state.alerts.cleared_at;
+        if (!item.test && cleared !== null && cleared !== undefined && item.at <= cleared) return next();
+        let skip;
+        const skipped = new Promise((resolve) => { skip = resolve; });
+        const control = {
+          skipped,
+          /// Waits `ms`, or less if the streamer skips.
+          wait: (ms) => Promise.race([new Promise((r) => setTimeout(r, ms)), skipped]),
+        };
+        current = { item, skip };
+        if (!item.test) shown(item.key, item.seq, item.at, item.cheer.id);
         try {
-          // Asked before showing anything, so a skip costs nothing.
-          if (alertHandlers[0].accepts && !alertHandlers[0].accepts(alert, state.settings)) {
-            skipped = "widget";
-          } else {
-            post({ type: "alert_started", id: alert.id });
-            await alertHandlers[0].show(alert, state.settings, control);
-          }
+          await alertHandler({
+            kind: item.kind, cheer: item.cheer, test: !!item.test,
+            amount: { sats: item.amount.sats, credited: item.amount.credited, local: item.amount.local },
+          }, state.settings, control);
         } catch (error) {
           console.error("Cheerflow alert failed", error);
         }
-        post(skipped ? { type: "alert_skipped", id: alert.id, reason: skipped }
-          : { type: "alert_done", id: alert.id });
-        showing = false;
+        current = null;
         next();
       };
-      on("alert", (message) => {
-        // A resend of one already taken in this page's life.
-        if (shown.has(message.id)) return;
-        shown.add(message.id);
-        queue.push(message);
-        next();
+      on("cf_alert_state", () => next());
+      on("command", ({ command }) => {
+        if (!command || !alertHandler) return;
+        if (command.kind === "skip") {
+          if (current) current.skip();
+        } else if (command.kind === "test" && command.cheer) {
+          const c = command.cheer;
+          enqueue({ key: command.id, kind: "test", test: true, seq: 0, at: command.issued_at, cheer: c,
+            amount: { sats: c.sats, credited: c.credited, local: c.local } });
+        } else if (command.kind === "show" && command.cheer) {
+          const key = `cmd/${command.id.replace(/^k_/, "")}`;
+          if (!due(key, command.seq, command.issued_at)) return;
+          const c = command.cheer;
+          enqueue({ key, kind: "show", seq: command.seq, at: command.issued_at, cheer: c,
+            amount: { sats: c.sats, credited: c.credited, local: c.local } });
+        }
       });
+      // Shows waiting from before this page connected.
+      on("hello", (message) => {
+        for (const command of message.commands || []) emit("command", { command });
+      });
+      // Things fall due with time too (an expiry, a top-up group closing).
+      setInterval(() => { for (const cheer of cheers.values()) evaluate(cheer); }, 1000);
 
       const api = {
         get settings() { return state.settings; },
         get hello() { return state.hello; },
+        /// The service's time now, in Unix seconds.
+        now,
+        due,
+        shown,
         onSettings(fn) { on("cf_settings", fn); if (state.hello) fn(state.settings); },
         onStatus(fn) { on("status", fn); },
         onObs(fn) { on("obs", fn); },
-        /// `show(alert, settings, control)` returns a promise that settles
-        /// when the alert is over; `accepts(alert, settings)`, optional,
-        /// says whether to show it at all.
-        onAlert(show, accepts) { alertHandlers.push({ show, accepts }); next(); },
-        /// History from `since` (Unix seconds) or after `cursor`, then live
-        /// cheers; `fn` gets each cheer once, by id.
-        subscribe(query, fn) {
-          const seen = new Set();
-          const deliver = (cheer) => { if (!seen.has(cheer.id)) { seen.add(cheer.id); fn(cheer); } };
-          let cursor = query.cursor || null;
-          const ask = () => post({ type: "subscribe", since: query.since ?? null, cursor, limit: 1000 });
-          on("cheers", (message) => {
-            for (const cheer of message.cheers) deliver(cheer);
-            cursor = message.cursor;
-            if (message.more) post({ type: "subscribe", since: query.since ?? null, cursor, limit: 1000 });
-          });
-          on("cheer", (message) => { deliver(message.cheer); cursor = message.cursor; });
-          // Ask again on every (re)connection, from where it got to.
-          on("hello", ask);
-          if (state.hello) ask();
+        /// Shows alerts by the rules (§5.4.1), the streamer's shows and
+        /// tests, one at a time, recorded as they start: `show(alert,
+        /// settings, control)` returns a promise that settles when it's
+        /// over; `control.wait(ms)` ends early if the streamer skips. An
+        /// alert is { kind ("alert", "short", "replay", "show", "test"),
+        /// cheer, amount: { sats, credited, local }, test }.
+        onAlert(show) {
+          alertHandler = show;
+          subscribe(Math.floor(now()) - ((state.hello && Number(state.hello.alert_age)) || 3600) - 86400, evaluate);
+          on("hello", () => { for (const cheer of cheers.values()) evaluate(cheer); });
+          next();
         },
+        /// History from `since` (Unix seconds, by the latest payment), then
+        /// live versions; `fn` gets each cheer's newer versions as they
+        /// come. Keep the latest by `id`.
+        subscribe(query, fn) { subscribe(query.since ?? 0, fn); },
         sendVisibility(visible) { post({ type: "visibility", visible: !!visible }); },
       };
       post({ type: "ready" });

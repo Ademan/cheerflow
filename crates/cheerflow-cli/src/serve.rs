@@ -429,13 +429,6 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
                     Event::Streaming { started, .. } => {
                         println!("OBS {} streaming.", if started { "started" } else { "stopped" })
                     }
-                    Event::Unanswered { instance, cheer: Some(cheer) } => println!(
-                        "overlay: {instance} didn't start the alert for {cheer} in time, so it \
-                         wasn't shown; `replay {instance} {cheer}` to try again."
-                    ),
-                    Event::Unanswered { instance, cheer: None } => {
-                        println!("overlay: {instance} didn't start the test alert in time.")
-                    }
                     Event::Failed(error) => println!("overlay: {error}"),
                 }
             }
@@ -631,9 +624,8 @@ fn print_report(report: &Report) {
         }
         Report::Flushed(flushed) => println!("[{now}] replies: {flushed:?}"),
         Report::Fed(fed) => println!(
-            "[{now}] overlay feed: {} new cheers, {} credits skipped",
-            fed.entries.len(),
-            fed.skipped
+            "[{now}] overlay feed: {} cheers changed",
+            fed.versions.len()
         ),
         Report::Delivered(delivered) => {
             println!("[{now}] donations: {delivered:?}");

@@ -208,24 +208,43 @@ pub async fn command(overlay: &Overlay, datadir: &Path, line: &str) -> Option<an
             );
             Ok(())
         })(),
-        ["replay", wanted, cheer] => {
+        // browser-source.md §5.4.3: shown like any alert, whatever the
+        // rules made of the cheer.
+        ["show", cheer] => {
             async {
-                let instance = find(&instances, wanted)?;
-                let seq = cheer
-                    .trim_start_matches("c_")
-                    .parse()
-                    .context("a cheer id, e.g. c_12")?;
-                overlay.replay(&instance.id, seq).await?;
-                println!("Replaying {cheer} on {}", instance.name);
+                let asked = overlay.show_everywhere(cheer).await?;
+                println!("Showing {cheer} on {asked} alert overlays");
                 Ok(())
             }
             .await
         }
-        ["clear", wanted] => (|| {
-            let instance = find(&instances, wanted)?;
-            println!("Cleared {} waiting alerts", overlay.clear(&instance.id)?);
-            Ok(())
-        })(),
+        ["show", wanted, cheer] => {
+            async {
+                let instance = find(&instances, wanted)?;
+                overlay.show(&instance.id, cheer).await?;
+                println!("Showing {cheer} on {}", instance.name);
+                Ok(())
+            }
+            .await
+        }
+        ["skip", wanted] => {
+            async {
+                let instance = find(&instances, wanted)?;
+                overlay.skip(&instance.id).await?;
+                println!("Skipped the alert showing on {}", instance.name);
+                Ok(())
+            }
+            .await
+        }
+        ["clear", wanted] => {
+            async {
+                let instance = find(&instances, wanted)?;
+                overlay.clear(&instance.id).await?;
+                println!("Cleared the alerts waiting on {}", instance.name);
+                Ok(())
+            }
+            .await
+        }
         [verb @ ("hold" | "release"), wanted] => {
             async {
                 let instance = find(&instances, wanted)?;
@@ -255,16 +274,13 @@ async fn summary(overlay: &Overlay) -> anyhow::Result<()> {
             1 => "open in OBS".to_owned(),
             n => format!("open in {n} places"),
         };
-        let mut queued = if s.alerts {
-            format!(", {} alerts waiting", s.queued)
+        let held = if s.alerts && s.paused {
+            ", alerts held"
         } else {
-            String::new()
+            ""
         };
-        if s.unanswered > 0 {
-            queued += &format!(", {} not started in time in the last day", s.unanswered);
-        }
         println!(
-            "{}  {} ({}): {open}{queued}\n  {}",
+            "{}  {} ({}): {open}{held}\n  {}",
             s.instance.id, s.instance.name, s.instance.widget, s.url
         );
     }
@@ -272,5 +288,5 @@ async fn summary(overlay: &Overlay) -> anyhow::Result<()> {
 }
 
 /// The help line for the overlay's commands.
-pub const HELP: &str = "overlay | test <instance> | settings <instance> | replay <instance> <cheer> | \
-                        clear <instance> | hold <instance> | release <instance>";
+pub const HELP: &str = "overlay | test <instance> | settings <instance> | show [<instance>] <cheer> | \
+                        skip <instance> | clear <instance> | hold <instance> | release <instance>";
