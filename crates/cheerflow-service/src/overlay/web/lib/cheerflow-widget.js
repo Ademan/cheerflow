@@ -12,8 +12,151 @@
 //
 // Names and messages are whatever viewers typed: insert them as text
 // (Cheerflow.text), never as HTML.
+//
+// The alert rules (browser-source.md §5.4.1) are here too, and run under
+// Node for their tests (tests/alert-rules.test.js): the same cases as the
+// service's own implementation (overlay::rules), so the two can't drift.
 "use strict";
 (() => {
+  // A top-up group closes once this long passes with no further payment.
+  const GROUP_WINDOW = 20;
+
+  // The sum of amounts in one currency, exactly, with as many places as
+  // the most precise; null if any is missing or they differ in currency.
+  const sumMoney = (amounts) => {
+    let currency = null;
+    let places = 0;
+    const parts = [];
+    for (const amount of amounts) {
+      if (!amount) return null;
+      if (currency === null) currency = amount.currency;
+      if (amount.currency !== currency) return null;
+      const [whole, fraction = ""] = String(amount.value).split(".");
+      places = Math.max(places, fraction.length);
+      parts.push([whole, fraction]);
+    }
+    if (currency === null) return null;
+    let total = 0n;
+    for (const [whole, fraction] of parts) total += BigInt(whole + fraction.padEnd(places, "0"));
+    const text = total.toString().padStart(places + 1, "0");
+    const value = places === 0 ? text : `${text.slice(0, -places)}.${text.slice(-places)}`;
+    return { value, currency };
+  };
+
+  const counted = (cheer) => cheer.payments.filter((p) => p.counted).reduce((sum, p) => sum + p.sats, 0);
+
+  // Where a cheer stands at `now` (the service's time, Unix seconds):
+  // "pending", "complete", "short" or "below_min".
+  const cheerState = (cheer, now) => {
+    const total = counted(cheer);
+    if (total >= cheer.invoiced_sats && total >= cheer.min_sats && total > 0) return "complete";
+    if (now < cheer.expires_at) return "pending";
+    if (total >= cheer.min_sats && total > 0) return "short";
+    return "below_min";
+  };
+
+  // The alerts due for a cheer by `now` (rules 1, 2, 4 and 5), oldest
+  // first, each an occurrence: { key, kind ("alert", "short", "replay"),
+  // seq, at, cheer, sats, credited, local }; and `next`, the next time
+  // something could fall due without a new payment, or null. A pure
+  // function of its arguments, so every page decides the same way.
+  // `settings`: { short_cheers, replays, cooldown }.
+  const alertsDue = (cheer, settings, alertAge, now) => {
+    const deadline = cheer.requested_at + alertAge;
+    const list = cheer.payments.map((p, index) => [index, p]).filter(([, p]) => p.counted)
+      .sort((a, b) => a[1].seq - b[1].seq);
+    const min = cheer.min_sats;
+    const due = [];
+    let next = null;
+    const wake = (at) => { if (at < deadline) next = next === null ? at : Math.min(next, at); };
+    const occurrence = (key, kind, seq, at, payments) => ({
+      key: `${cheer.id}/${key}`, kind, seq, at, cheer: cheer.id,
+      sats: payments.reduce((sum, p) => sum + p.sats, 0),
+      credited: sumMoney(payments.map((p) => p.credited)),
+      local: sumMoney(payments.map((p) => p.local)),
+    });
+
+    // Rule 1: the payment at which the total first reaches the invoiced
+    // amount (and min).
+    let total = 0;
+    let completion = null;
+    for (let n = 0; n < list.length; n++) {
+      total += list[n][1].sats;
+      if (total >= cheer.invoiced_sats && total >= min && total > 0) { completion = n; break; }
+    }
+    // Rule 2: short at expiry, if allowed.
+    let short = null;
+    if (settings.short_cheers) {
+      if (now >= cheer.expires_at) {
+        const before = list.map((_, n) => n).filter((n) => list[n][1].at <= cheer.expires_at);
+        const paid = before.reduce((sum, n) => sum + list[n][1].sats, 0);
+        if (paid > 0 && paid >= min && paid < cheer.invoiced_sats) short = { last: before[before.length - 1], before };
+      } else if (completion === null) {
+        wake(cheer.expires_at);
+      }
+    }
+    // The first alert. A short cheer was short at expiry, so if it was
+    // completed at all, that was later, by a late payment: short comes first.
+    let first = null;
+    if (short) first = { kind: "short", last: short.last, at: cheer.expires_at, covered: short.before };
+    else if (completion !== null) {
+      first = { kind: "alert", last: completion, at: list[completion][1].at,
+        covered: list.slice(0, completion + 1).map((_, n) => n) };
+    }
+    if (!first) return { due, next };
+    if (first.at >= deadline) return { due, next: null };
+    due.push(occurrence("alert", first.kind, list[first.last][1].seq, first.at,
+      first.covered.map((n) => list[n][1])));
+
+    // Rule 4: top-ups, before expiry, in groups.
+    const firstSeq = list[first.last][1].seq;
+    const groups = [];
+    for (const entry of list) {
+      const p = entry[1];
+      if (p.seq <= firstSeq || p.at > cheer.expires_at) continue;
+      const group = groups[groups.length - 1];
+      if (group && p.at < group[group.length - 1][1].at + GROUP_WINDOW) group.push(entry);
+      else groups.push([entry]);
+    }
+    let previous = first.at;
+    for (const group of groups) {
+      const close = group[group.length - 1][1].at + GROUP_WINDOW;
+      if (close > now) { wake(close); break; }
+      const sats = group.reduce((sum, [, p]) => sum + p.sats, 0);
+      if (!settings.replays || sats < min || close - previous < settings.cooldown || close >= deadline) continue;
+      due.push(occurrence(`topup/${group[0][0]}`, "replay", group[group.length - 1][1].seq, close,
+        group.map(([, p]) => p)));
+      previous = close;
+    }
+    return { due, next };
+  };
+
+  // Where a goal's target was crossed: adding up payments in `seq` order,
+  // across `cheers`, from Unix time `from`, with `amountOf(payment, cheer)`
+  // (a number; 0 to leave one out), the payment at which the total first
+  // reaches `target`, as { seq, at, cheer }; null if it hasn't.
+  const crossing = (cheers, from, target, amountOf) => {
+    const payments = [];
+    for (const cheer of cheers) {
+      for (const payment of cheer.payments) {
+        if (payment.at >= from) payments.push([payment, cheer]);
+      }
+    }
+    payments.sort((a, b) => a[0].seq - b[0].seq);
+    let total = 0;
+    for (const [payment, cheer] of payments) {
+      total += Number(amountOf(payment, cheer)) || 0;
+      if (total >= target && target > 0) return { seq: payment.seq, at: payment.at, cheer: cheer.id };
+    }
+    return null;
+  };
+
+  const rules = { GROUP_WINDOW, sumMoney, cheerState, alertsDue, crossing };
+  if (typeof window === "undefined") {
+    module.exports = rules;
+    return;
+  }
+
   const listeners = {};
   const on = (type, fn) => { (listeners[type] = listeners[type] || []).push(fn); };
   const emit = (type, message) => { for (const fn of listeners[type] || []) fn(message); };
@@ -51,6 +194,8 @@
   };
 
   const Cheerflow = {
+    ...rules,
+
     /// Sets an element's text, safely.
     text(element, value) {
       element.textContent = value == null ? "" : String(value);

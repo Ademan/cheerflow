@@ -1,0 +1,1039 @@
+{
+ "about": "The alert rules' cases (browser-source.md \u00a75.4.1), run by overlay::rules's tests in Rust and by alert-rules.test.js against cheerflow-widget.js. Times are Unix seconds; `due` leaves out each occurrence's `cheer`, which is the cheer's id.",
+ "cases": [
+  {
+   "name": "pending: nothing due yet",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 1000,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1020,
+   "state": "pending",
+   "due": [],
+   "next": null
+  },
+  {
+   "name": "split VTXOs give one alert, at the last, for the whole amount",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 1000,
+      "counted": true,
+      "credited": {
+       "value": "1.00",
+       "currency": "USD"
+      },
+      "local": {
+       "value": "0.90",
+       "currency": "EUR"
+      }
+     },
+     {
+      "seq": 2,
+      "at": 1011,
+      "method": "ark",
+      "sats": 1000,
+      "counted": true,
+      "credited": {
+       "value": "1.00",
+       "currency": "USD"
+      },
+      "local": {
+       "value": "0.91",
+       "currency": "EUR"
+      }
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1020,
+   "state": "complete",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "alert",
+     "seq": 2,
+     "at": 1011,
+     "sats": 2000,
+     "credited": {
+      "value": "2.00",
+      "currency": "USD"
+     },
+     "local": {
+      "value": "1.81",
+      "currency": "EUR"
+     }
+    }
+   ],
+   "next": null
+  },
+  {
+   "name": "an overpayment is included",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 2500,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1020,
+   "state": "complete",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "alert",
+     "seq": 1,
+     "at": 1010,
+     "sats": 2500,
+     "credited": null,
+     "local": null
+    }
+   ],
+   "next": null
+  },
+  {
+   "name": "an amount missing from one payment leaves the sum out",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 1000,
+      "counted": true,
+      "local": {
+       "value": "0.90",
+       "currency": "EUR"
+      }
+     },
+     {
+      "seq": 2,
+      "at": 1011,
+      "method": "ark",
+      "sats": 1000,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1020,
+   "state": "complete",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "alert",
+     "seq": 2,
+     "at": 1011,
+     "sats": 2000,
+     "credited": null,
+     "local": null
+    }
+   ],
+   "next": null
+  },
+  {
+   "name": "uncounted payments don't count",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 1500,
+      "counted": false
+     },
+     {
+      "seq": 2,
+      "at": 1012,
+      "method": "ark",
+      "sats": 1000,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1020,
+   "state": "pending",
+   "due": [],
+   "next": null
+  },
+  {
+   "name": "short cheers off: a short cheer never alerts",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 1500,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1700,
+   "state": "short",
+   "due": [],
+   "next": null
+  },
+  {
+   "name": "short cheers allowed: it alerts at expiry, with what was paid",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 1500,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": true,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1700,
+   "state": "short",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "short",
+     "seq": 1,
+     "at": 1660,
+     "sats": 1500,
+     "credited": null,
+     "local": null
+    }
+   ],
+   "next": null
+  },
+  {
+   "name": "short cheers allowed: before expiry, wake at expiry",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 1500,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": true,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1100,
+   "state": "pending",
+   "due": [],
+   "next": 1660
+  },
+  {
+   "name": "below min after expiry never alerts",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 1000,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 500,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": true,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1700,
+   "state": "below_min",
+   "due": [],
+   "next": null
+  },
+  {
+   "name": "a late payment completes a pending cheer",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 1000,
+      "counted": true
+     },
+     {
+      "seq": 2,
+      "at": 1700,
+      "method": "ark",
+      "sats": 1000,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1710,
+   "state": "complete",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "alert",
+     "seq": 2,
+     "at": 1700,
+     "sats": 2000,
+     "credited": null,
+     "local": null
+    }
+   ],
+   "next": null
+  },
+  {
+   "name": "short at expiry comes before a late completion, and the late payment isn't a top-up",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 1000,
+      "counted": true
+     },
+     {
+      "seq": 2,
+      "at": 1700,
+      "method": "ark",
+      "sats": 1000,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": true,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1710,
+   "state": "complete",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "short",
+     "seq": 1,
+     "at": 1660,
+     "sats": 1000,
+     "credited": null,
+     "local": null
+    }
+   ],
+   "next": null
+  },
+  {
+   "name": "a top-up group replays once it closes, after the cooldown",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 2000,
+      "counted": true
+     },
+     {
+      "seq": 2,
+      "at": 1100,
+      "method": "ark",
+      "sats": 500,
+      "counted": true,
+      "local": {
+       "value": "0.45",
+       "currency": "EUR"
+      }
+     },
+     {
+      "seq": 3,
+      "at": 1105,
+      "method": "ark",
+      "sats": 300,
+      "counted": true,
+      "local": {
+       "value": "0.27",
+       "currency": "EUR"
+      }
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1200,
+   "state": "complete",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "alert",
+     "seq": 1,
+     "at": 1010,
+     "sats": 2000,
+     "credited": null,
+     "local": null
+    },
+    {
+     "key": "r_a/topup/1",
+     "kind": "replay",
+     "seq": 3,
+     "at": 1125,
+     "sats": 800,
+     "credited": null,
+     "local": {
+      "value": "0.72",
+      "currency": "EUR"
+     }
+    }
+   ],
+   "next": null
+  },
+  {
+   "name": "an open top-up group: wake when it closes",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 2000,
+      "counted": true
+     },
+     {
+      "seq": 2,
+      "at": 1100,
+      "method": "ark",
+      "sats": 500,
+      "counted": true
+     },
+     {
+      "seq": 3,
+      "at": 1105,
+      "method": "ark",
+      "sats": 300,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1110,
+   "state": "complete",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "alert",
+     "seq": 1,
+     "at": 1010,
+     "sats": 2000,
+     "credited": null,
+     "local": null
+    }
+   ],
+   "next": 1125
+  },
+  {
+   "name": "within the cooldown, no replay",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 2000,
+      "counted": true
+     },
+     {
+      "seq": 2,
+      "at": 1020,
+      "method": "ark",
+      "sats": 500,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1100,
+   "state": "complete",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "alert",
+     "seq": 1,
+     "at": 1010,
+     "sats": 2000,
+     "credited": null,
+     "local": null
+    }
+   ],
+   "next": null
+  },
+  {
+   "name": "a replay held back by the cooldown doesn't restart it",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 2000,
+      "counted": true
+     },
+     {
+      "seq": 2,
+      "at": 1020,
+      "method": "ark",
+      "sats": 500,
+      "counted": true
+     },
+     {
+      "seq": 3,
+      "at": 1060,
+      "method": "ark",
+      "sats": 500,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1200,
+   "state": "complete",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "alert",
+     "seq": 1,
+     "at": 1010,
+     "sats": 2000,
+     "credited": null,
+     "local": null
+    },
+    {
+     "key": "r_a/topup/2",
+     "kind": "replay",
+     "seq": 3,
+     "at": 1080,
+     "sats": 500,
+     "credited": null,
+     "local": null
+    }
+   ],
+   "next": null
+  },
+  {
+   "name": "a top-up group below min doesn't replay",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 1000,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 2000,
+      "counted": true
+     },
+     {
+      "seq": 2,
+      "at": 1100,
+      "method": "ark",
+      "sats": 500,
+      "counted": true
+     },
+     {
+      "seq": 3,
+      "at": 1200,
+      "method": "ark",
+      "sats": 1000,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1300,
+   "state": "complete",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "alert",
+     "seq": 1,
+     "at": 1010,
+     "sats": 2000,
+     "credited": null,
+     "local": null
+    },
+    {
+     "key": "r_a/topup/2",
+     "kind": "replay",
+     "seq": 3,
+     "at": 1220,
+     "sats": 1000,
+     "credited": null,
+     "local": null
+    }
+   ],
+   "next": null
+  },
+  {
+   "name": "replays off",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 2000,
+      "counted": true
+     },
+     {
+      "seq": 2,
+      "at": 1100,
+      "method": "ark",
+      "sats": 500,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": false,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1200,
+   "state": "complete",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "alert",
+     "seq": 1,
+     "at": 1010,
+     "sats": 2000,
+     "credited": null,
+     "local": null
+    }
+   ],
+   "next": null
+  },
+  {
+   "name": "top-ups after expiry never replay",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 2000,
+      "counted": true
+     },
+     {
+      "seq": 2,
+      "at": 1700,
+      "method": "ark",
+      "sats": 500,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1800,
+   "state": "complete",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "alert",
+     "seq": 1,
+     "at": 1010,
+     "sats": 2000,
+     "credited": null,
+     "local": null
+    }
+   ],
+   "next": null
+  },
+  {
+   "name": "past the alert age, nothing alerts",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 1000,
+      "counted": true
+     },
+     {
+      "seq": 2,
+      "at": 1700,
+      "method": "ark",
+      "sats": 1000,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 600,
+   "now": 1710,
+   "state": "complete",
+   "due": [],
+   "next": null
+  },
+  {
+   "name": "a top-up group closing past the alert age doesn't replay",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 2000,
+      "counted": true
+     },
+     {
+      "seq": 2,
+      "at": 1590,
+      "method": "ark",
+      "sats": 500,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 600,
+   "now": 1700,
+   "state": "complete",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "alert",
+     "seq": 1,
+     "at": 1010,
+     "sats": 2000,
+     "credited": null,
+     "local": null
+    }
+   ],
+   "next": null
+  },
+  {
+   "name": "a payment 20 s after the last starts a new group",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1010,
+      "method": "ark",
+      "sats": 2000,
+      "counted": true
+     },
+     {
+      "seq": 2,
+      "at": 1100,
+      "method": "ark",
+      "sats": 500,
+      "counted": true
+     },
+     {
+      "seq": 3,
+      "at": 1120,
+      "method": "ark",
+      "sats": 500,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1200,
+   "state": "complete",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "alert",
+     "seq": 1,
+     "at": 1010,
+     "sats": 2000,
+     "credited": null,
+     "local": null
+    },
+    {
+     "key": "r_a/topup/1",
+     "kind": "replay",
+     "seq": 2,
+     "at": 1120,
+     "sats": 500,
+     "credited": null,
+     "local": null
+    }
+   ],
+   "next": null
+  },
+  {
+   "name": "a group's key counts uncounted payments' positions",
+   "cheer": {
+    "id": "r_a",
+    "requested_at": 1000,
+    "expires_at": 1660,
+    "invoiced_sats": 2000,
+    "min_sats": 0,
+    "payments": [
+     {
+      "seq": 1,
+      "at": 1005,
+      "method": "ark",
+      "sats": 100,
+      "counted": false
+     },
+     {
+      "seq": 2,
+      "at": 1010,
+      "method": "ark",
+      "sats": 2000,
+      "counted": true
+     },
+     {
+      "seq": 3,
+      "at": 1100,
+      "method": "ark",
+      "sats": 500,
+      "counted": true
+     }
+    ]
+   },
+   "settings": {
+    "short_cheers": false,
+    "replays": true,
+    "cooldown": 60
+   },
+   "alert_age": 3600,
+   "now": 1200,
+   "state": "complete",
+   "due": [
+    {
+     "key": "r_a/alert",
+     "kind": "alert",
+     "seq": 2,
+     "at": 1010,
+     "sats": 2000,
+     "credited": null,
+     "local": null
+    },
+    {
+     "key": "r_a/topup/2",
+     "kind": "replay",
+     "seq": 3,
+     "at": 1120,
+     "sats": 500,
+     "credited": null,
+     "local": null
+    }
+   ],
+   "next": null
+  }
+ ]
+}

@@ -10,6 +10,7 @@
 pub mod assets;
 pub mod feed;
 pub mod instances;
+pub mod rules;
 pub mod server;
 pub mod store;
 pub mod widgets;
