@@ -69,6 +69,9 @@ pub enum Request {
     OverlaySettings(String),
     /// Send this overlay a test alert.
     TestAlert(String),
+    /// Show this cheer on every alert overlay, whatever the rules made of
+    /// it (`browser-source.md` §5.4.3).
+    ShowCheer(String),
     /// Act on the review queue (§3.17).
     Review(Action),
     /// Set the refresh thresholds, in sats as typed: when paused, while
@@ -553,6 +556,15 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                         Err(error) => format!("Couldn't send a test alert: {error:#}"),
                     };
                     let _ = updates.send(Update::OverlayNote { id, note });
+                }
+                Some(Request::ShowCheer(id)) => {
+                    let notice = match overlay.show_everywhere(&id).await {
+                        Ok(0) => "No alert overlay to show it on: add an alert box under Overlays for OBS.".to_owned(),
+                        Ok(1) => "Showing it on your alert overlay.".to_owned(),
+                        Ok(n) => format!("Showing it on your {n} alert overlays."),
+                        Err(error) => format!("Couldn't show the cheer: {error:#}"),
+                    };
+                    let _ = updates.send(Update::Notice(notice));
                 }
                 Some(Request::Review(action)) => review(action, &commands, updates).await,
                 Some(Request::SetRefresh(on_pause, while_accepting)) => {
@@ -1116,6 +1128,15 @@ mod tests {
             &mut updates,
             "the test alert's note",
             |u| matches!(u, Update::OverlayNote { id, .. } if *id == alert),
+        );
+        // Showing a cheer that isn't there says so.
+        requests
+            .send(Request::ShowCheer("r_nope".to_owned()))
+            .unwrap();
+        wait_for(
+            &mut updates,
+            "the show's notice",
+            |u| matches!(u, Update::Notice(note) if note.contains("no cheer r_nope")),
         );
         requests
             .send(Request::RemoveOverlay(recent.id.clone()))

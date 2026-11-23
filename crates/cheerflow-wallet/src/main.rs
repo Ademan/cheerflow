@@ -86,6 +86,7 @@ button.primary:hover { filter: brightness(1.08); }
 .cheers li { border-top: 1px solid var(--cf-border); padding: .5rem 0; }
 .cheers .amount { float: right; color: var(--cf-primary); font-weight: 700; font-variant-numeric: tabular-nums; }
 .cheers p { margin: .125rem 0 0; color: var(--cf-muted); }
+.cheers .show { margin-top: .25rem; font-size: .85em; }
 .settings label { display: block; font-size: .85rem; font-weight: 600; margin-top: 1rem; }
 .settings label:first-of-type { margin-top: .5rem; }
 .settings input, .settings select, .settings textarea { display: block; width: 100%; box-sizing: border-box; margin-top: .25rem; }
@@ -657,6 +658,16 @@ fn App() -> Element {
                             strong { "{cheer.name}" }
                             if !cheer.message.is_empty() {
                                 p { "{cheer.message}" }
+                            }
+                            // Whatever the rules made of it (browser-source.md §5.4.3).
+                            button {
+                                class: "show",
+                                disabled: !running,
+                                onclick: {
+                                    let (requests, id) = (requests.clone(), cheer.id.clone());
+                                    move |_| { let _ = requests.send(Request::ShowCheer(id.clone())); }
+                                },
+                                "Show on stream"
                             }
                         }
                     }
