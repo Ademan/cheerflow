@@ -16,6 +16,7 @@ use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use nostr_sdk::prelude::*;
 
+mod events;
 mod overlay;
 mod review;
 mod serve;
@@ -102,6 +103,9 @@ enum Command {
     /// Manage the overlay's widgets for OBS browser sources
     #[command(subcommand)]
     Overlay(overlay::Command),
+    /// Print the ledger's event log (the pilot's instrumentation) as JSON
+    /// lines
+    Events(events::Args),
 }
 
 #[derive(Clone, Copy)]
@@ -158,6 +162,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Serve(args) => serve::serve(&datadir, network, args).await,
         Command::StreamlabsConnect(args) => serve::connect(&datadir, args).await,
         Command::Overlay(command) => overlay::run(&datadir, command),
+        Command::Events(args) => events::run(&datadir, args),
     }
 }
 

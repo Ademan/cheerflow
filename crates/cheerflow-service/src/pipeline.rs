@@ -24,6 +24,7 @@ use nostr::nips::nip13;
 use nostr::types::{RelayUrl, Timestamp};
 
 use crate::credit;
+use crate::instrument::Admission;
 use crate::ledger::{Ledger, NewRequest};
 use crate::outbox;
 use crate::relay::Relays;
@@ -67,6 +68,11 @@ pub trait Rates {
     ) -> impl Future<Output = HashMap<Currency, Quote>> + Send;
     /// Every currency a quote can be had for now, without fetching.
     fn currencies(&self, now: Timestamp) -> impl Future<Output = Vec<Currency>> + Send;
+    /// The sources' failures since the last call, oldest first, for the
+    /// log.
+    fn take_failures(&self) -> impl Future<Output = Vec<cheerflow_rates::Failure>> + Send {
+        async { Vec::new() }
+    }
 }
 
 /// The oracle fetches on demand, so an idle service makes no calls.
@@ -86,6 +92,10 @@ where
             .await
             .into_iter()
             .collect()
+    }
+
+    async fn take_failures(&self) -> Vec<cheerflow_rates::Failure> {
+        cheerflow_rates::Oracle::take_failures(self).await
     }
 }
 
@@ -225,6 +235,11 @@ impl Pipeline {
         self.settings.streamer = name;
     }
 
+    /// The most unpaid, unexpired invoices at once.
+    pub fn cap(&self) -> u32 {
+        self.settings.cap
+    }
+
     pub fn is_paused(&self) -> bool {
         self.paused
     }
@@ -311,7 +326,7 @@ impl Pipeline {
 
         // 9. Admission: the cap and the proof-of-work tiers.
         let unpaid = ledger.unpaid_invoices(now)?;
-        match required_work(unpaid, self.settings.cap) {
+        let admission = match required_work(unpaid, self.settings.cap) {
             None => {
                 let reason = format!("{unpaid} unpaid invoices, at the cap");
                 return Ok(refuse.with(ErrorCode::Busy, &reason));
@@ -320,8 +335,12 @@ impl Pipeline {
                 let reason = format!("{unpaid} unpaid invoices need {required} bits, not {work}");
                 return Ok(refuse.with(ErrorCode::PowRequired(Some(required)), &reason));
             }
-            Some(_) => {}
-        }
+            Some(required) => Admission {
+                unpaid,
+                work,
+                required,
+            },
+        };
 
         // 10. Price.
         let quotes = Quotes::fetch(rates, request, endpoint, now).await;
@@ -430,6 +449,7 @@ impl Pipeline {
             relays: &endpoint.relays,
             min_sats: &min_sats,
             vtxo_limits: endpoint.vtxo_limits(),
+            admission,
         })?;
         Ok(Outcome::Invoiced(received.id))
     }
@@ -574,7 +594,7 @@ fn work(wrap: &Event) -> u8 {
 
 /// The work required with `unpaid` invoices out of `cap` (§3.13): none under
 /// half, 20 bits up to 80%, 24 bits over that, and `None` (busy) at the cap.
-fn required_work(unpaid: u32, cap: u32) -> Option<u8> {
+pub fn required_work(unpaid: u32, cap: u32) -> Option<u8> {
     let (unpaid, cap) = (u64::from(unpaid), u64::from(cap));
     if unpaid >= cap {
         None
@@ -967,13 +987,20 @@ mod tests {
 
         // Paused.
         fixture.pipeline.set_paused(true);
-        assert_eq!(
-            fixture
-                .handle(&wrap_request(&request, &fixture.service), &invoices)
-                .await,
-            Outcome::Dropped(Dropped::Paused)
-        );
+        let paused = fixture
+            .handle(&wrap_request(&request, &fixture.service), &invoices)
+            .await;
+        assert_eq!(paused, Outcome::Dropped(Dropped::Paused));
         assert!(invoices.calls.lock().unwrap().is_empty());
+
+        let mut tally = crate::instrument::Tally::default();
+        tally.count(&paused, NOW);
+        tally.count(&paused, NOW);
+        tally.count(&Outcome::Dropped(Dropped::Replayed), NOW);
+        assert_eq!(
+            tally.take().unwrap()["counts"],
+            serde_json::json!({ "dropped:paused": 2, "dropped:replayed": 1 })
+        );
     }
 
     #[tokio::test]
@@ -1104,14 +1131,44 @@ mod tests {
         }
         let invoices = FakeInvoices::new();
         let mut codes = Vec::new();
+        let mut tally = crate::instrument::Tally::default();
         // The cap is 4: two answered freely, then work is needed.
         for sats in 5_000..5_004 {
             let wrap = wrap_request(&fixture.request(btc(sats)), &fixture.service);
-            match fixture.handle(&wrap, &invoices).await {
+            let outcome = fixture.handle(&wrap, &invoices).await;
+            tally.count(&outcome, NOW);
+            match outcome {
                 Outcome::Invoiced(_) => codes.push(None),
                 outcome => codes.push(Some(refusal(&outcome).clone())),
             }
         }
+        // The log: the second was admitted with one unpaid, needing no
+        // work; the refusals are counted, with the latest reason.
+        let admission: String = fixture
+            .ledger
+            .conn
+            .query_row(
+                "SELECT detail FROM events WHERE kind = 'invoiced' ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let admission: serde_json::Value = serde_json::from_str(&admission).unwrap();
+        assert_eq!(
+            admission["admission"],
+            serde_json::json!({ "unpaid": 1, "work": 0, "required": 0 })
+        );
+        let counted = tally.take().unwrap();
+        assert_eq!(counted["since"], NOW.as_secs());
+        assert_eq!(
+            counted["counts"],
+            serde_json::json!({ "invoiced": 2, "refused:pow_required": 2 })
+        );
+        assert_eq!(
+            counted["reasons"]["refused:pow_required"],
+            "2 unpaid invoices need 20 bits, not 0"
+        );
+        assert!(tally.take().is_none());
         assert_eq!(
             codes,
             [

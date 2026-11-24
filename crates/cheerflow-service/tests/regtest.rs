@@ -194,6 +194,7 @@ fn record_request_to(
             relays: &[RelayUrl::parse(&stack()["REGTEST_RELAY_URL"]).unwrap()],
             min_sats: &[],
             vtxo_limits: VTXO_LIMITS,
+            admission: Default::default(),
         })
         .unwrap();
     received.id.to_hex()
@@ -1233,6 +1234,36 @@ async fn the_service_runs() {
         cents(&posts).abs_diff((counted + 5) / 10) <= rounding,
         "{counted} sats counted, {posts:?}"
     );
+
+    // The pilot's log (`cheerflow-wallet.md` §3.15).
+    let events = cheerflow_service::instrument::read_events(&ledger_path, 0, 0, &[]).unwrap();
+    let of = |kind: &str| -> Vec<&serde_json::Value> {
+        events
+            .iter()
+            .filter(|event| event.kind == kind)
+            .map(|event| &event.detail)
+            .collect()
+    };
+    assert_eq!(events[0].kind, "started");
+    assert_eq!(events.last().unwrap().kind, "stopped");
+    let levels = of("levels");
+    assert!(!levels.is_empty());
+    let keys = &levels[0]["keys"];
+    // The pool's two addresses at least, none used yet.
+    assert!(keys["revealed"].as_u64().unwrap() >= 2, "{keys}");
+    assert_eq!(keys["trailing_run"], keys["revealed"], "{keys}");
+    assert_eq!(levels[0]["pool"]["free"], 2);
+    assert_eq!(levels[0]["unpaid"], 0);
+    assert_eq!(of("accepting"), [&serde_json::json!({ "accepting": true })]);
+    assert_eq!(of("invoiced")[0]["admission"]["required"], 0);
+    let paid = of("payment");
+    assert!(!paid.is_empty());
+    assert!(paid.iter().all(|payment| payment["late"] == false
+        && (0..60).contains(&payment["after_invoice"].as_i64().unwrap())));
+    let admission = of("admission");
+    assert_eq!(admission.len(), 1);
+    assert_eq!(admission[0]["counts"], serde_json::json!({ "invoiced": 1 }));
+    assert!(of("failure").is_empty(), "{:?}", of("failure"));
 }
 
 /// The payer side, as the cheer page runs it (`cheerflow-payer`): the link

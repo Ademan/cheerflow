@@ -25,6 +25,7 @@ use serde_json::json;
 use crate::credit::{self, Tally};
 use crate::delivery::streamlabs::{self, Decision};
 use crate::delivery::{self, Undelivered};
+use crate::instrument::Admission;
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
 const SCHEMA_VERSION: i64 = 11;
@@ -617,6 +618,9 @@ pub struct IncomingMovement {
     pub id: u32,
     pub status: BarkStatus,
     pub received_on: Vec<ReceivedOn>,
+    /// When Bark created it, Unix seconds: when the wallet first saw the
+    /// payment.
+    pub created_at: Option<u64>,
     /// The movement as Bark gave it, JSON.
     pub json: String,
 }
@@ -694,6 +698,8 @@ pub struct NewRequest<'a> {
     pub min_sats: &'a [(Method, Sats)],
     /// The Ark VTXO limits of the endpoint the request named.
     pub vtxo_limits: VtxoLimits,
+    /// How it was admitted, for the log.
+    pub admission: Admission,
 }
 
 impl Ledger {
@@ -988,6 +994,7 @@ impl Ledger {
                     "sats": invoice.amount.get(),
                     "ark": key_indices,
                     "lightning": payment_hash,
+                    "admission": new.admission.to_json(),
                 })
                 .to_string(),
             ],
@@ -1350,22 +1357,36 @@ impl Ledger {
                 Some(_) => continue,
             };
             changed += 1;
+            let mut detail = json!({
+                "movement": movement.id,
+                "received_on": on,
+                "method": part.method.name(),
+                "sats": part.sats,
+                "status": status,
+                "destination": destination,
+                "bark_created_at": movement.created_at,
+            });
+            // Issue to payment (`cheerflow-wallet.md` §3.15), from when the
+            // wallet first saw it.
+            if let Some(destination) = destination {
+                let (invoiced_at, expires_at): (i64, i64) = tx.query_row(
+                    "SELECT i.created_at, i.expires_at
+                     FROM destinations d JOIN invoices i USING (request_id) WHERE d.id = ?1",
+                    params![destination],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let seen = movement
+                    .created_at
+                    .map_or(now, |created| (created as i64).min(now));
+                detail["invoiced_at"] = json!(invoiced_at);
+                detail["expires_at"] = json!(expires_at);
+                detail["after_invoice"] = json!(seen - invoiced_at);
+                detail["late"] = json!(seen > expires_at);
+            }
             tx.execute(
                 "INSERT INTO events (at, kind, request_id, detail)
                  VALUES (?1, 'payment', (SELECT request_id FROM destinations WHERE id = ?2), ?3)",
-                params![
-                    now,
-                    destination,
-                    json!({
-                        "movement": movement.id,
-                        "received_on": on,
-                        "method": part.method.name(),
-                        "sats": part.sats,
-                        "status": status,
-                        "destination": destination,
-                    })
-                    .to_string(),
-                ],
+                params![now, destination, detail.to_string()],
             )?;
             if let (BarkStatus::Successful, Some(destination)) = (movement.status, destination) {
                 settle(&tx, destination, now)?;
@@ -2365,6 +2386,7 @@ pub(crate) mod tests {
                 relays: &relays(),
                 min_sats: &[],
                 vtxo_limits: credit::DESIGNED,
+                admission: Admission::default(),
             })
             .unwrap();
 
@@ -2421,6 +2443,7 @@ pub(crate) mod tests {
                 relays: &relays(),
                 min_sats: &[],
                 vtxo_limits: credit::DESIGNED,
+                admission: Admission::default(),
             })
             .unwrap();
         let quote: Option<String> = ledger
@@ -2455,6 +2478,7 @@ pub(crate) mod tests {
                 relays: &relays(),
                 min_sats: &[],
                 vtxo_limits: credit::DESIGNED,
+                admission: Admission::default(),
             })
         };
 
@@ -2492,6 +2516,7 @@ pub(crate) mod tests {
                     relays: &relays(),
                     min_sats: &[],
                     vtxo_limits: credit::DESIGNED,
+                    admission: Admission::default(),
                 })
                 .is_err()
         );
@@ -2524,6 +2549,7 @@ pub(crate) mod tests {
                     relays: &relays(),
                     min_sats: &[],
                     vtxo_limits: credit::DESIGNED,
+                    admission: Admission::default(),
                 })
                 .is_err()
         );
@@ -2580,6 +2606,7 @@ pub(crate) mod tests {
                 relays: &relays(),
                 min_sats,
                 vtxo_limits,
+                admission: Admission::default(),
             })
             .unwrap();
         (received.id.to_hex(), payment_hash)
@@ -2593,6 +2620,7 @@ pub(crate) mod tests {
         IncomingMovement {
             id,
             status,
+            created_at: None,
             received_on: parts
                 .iter()
                 .enumerate()
@@ -3064,6 +3092,72 @@ pub(crate) mod tests {
             credited[0].credited,
             Some(Amount::parse("5.00", "USD").unwrap())
         );
+    }
+
+    /// The detail of the last event of `kind`.
+    fn last_event(ledger: &Ledger, kind: &str) -> serde_json::Value {
+        let detail: String = ledger
+            .conn
+            .query_row(
+                "SELECT detail FROM events WHERE kind = ?1 ORDER BY id DESC LIMIT 1",
+                params![kind],
+                |row| row.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&detail).unwrap()
+    }
+
+    #[test]
+    fn payments_log_the_time_from_their_invoice() {
+        // The invoice is created at NOW + 1 and expires at NOW + 600.
+        let temp = TempLedger::new("timing-on-time");
+        let mut ledger = with_pool(&temp);
+        invoiced(&mut ledger);
+        let admission = &last_event(&ledger, "invoiced")["admission"];
+        assert_eq!(admission["unpaid"], 0);
+        // Without Bark's time, when the ledger recorded it.
+        let paid = movement(
+            1,
+            BarkStatus::Pending,
+            &[(Method::Ark, Some("tark-3"), 4762)],
+        );
+        ledger
+            .record_movement(&paid, Timestamp::from_secs(NOW + 30))
+            .unwrap();
+        let detail = last_event(&ledger, "payment");
+        assert_eq!(detail["invoiced_at"], NOW + 1);
+        assert_eq!(detail["expires_at"], NOW + 600);
+        assert_eq!(detail["after_invoice"], 29);
+        assert_eq!(detail["late"], false);
+
+        // Bark saw it after the invoice expired, while the ledger was down.
+        let temp = TempLedger::new("timing-late");
+        let mut ledger = with_pool(&temp);
+        invoiced(&mut ledger);
+        let later = Timestamp::from_secs(NOW + 3600);
+        ledger.expire(later, 60).unwrap();
+        let late = IncomingMovement {
+            created_at: Some(NOW + 3500),
+            ..movement(
+                1,
+                BarkStatus::Successful,
+                &[(Method::Ark, Some("tark-3"), 4762)],
+            )
+        };
+        ledger.record_movement(&late, later).unwrap();
+        let detail = last_event(&ledger, "payment");
+        assert_eq!(detail["bark_created_at"], NOW + 3500);
+        assert_eq!(detail["after_invoice"], 3499);
+        assert_eq!(detail["late"], true);
+
+        // A payment to nothing of ours has no timing.
+        let stray = movement(
+            2,
+            BarkStatus::Successful,
+            &[(Method::Ark, Some("tark-99"), 1)],
+        );
+        ledger.record_movement(&stray, later).unwrap();
+        assert_eq!(last_event(&ledger, "payment").get("after_invoice"), None);
     }
 
     #[test]
@@ -4120,7 +4214,10 @@ pub(crate) mod tests {
         assert!(store.add_show("big", "r_nope", LATER).is_err());
         let show = store.add_show("big", &id, LATER).unwrap();
         assert_eq!(show.cheer["id"], id.as_str());
-        assert_eq!(store.shows("big", LATER, 3600).unwrap(), std::slice::from_ref(&show));
+        assert_eq!(
+            store.shows("big", LATER, 3600).unwrap(),
+            std::slice::from_ref(&show)
+        );
         // Gone once past the alert age.
         let later = Timestamp::from_secs(LATER.as_secs() + 3601);
         assert!(store.shows("big", later, 3600).unwrap().is_empty());

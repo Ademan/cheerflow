@@ -16,12 +16,13 @@ use cheerflow_proto::endpoint::Endpoint;
 
 use crate::endpoints::{self, EndpointSettings, PublishTo};
 use crate::host;
+use crate::instrument::{Failures, KeyUse, LevelsLog, Tally};
 use crate::ledger::{Credit, Ledger};
 use crate::outbox::{self, Flushed};
 use crate::overlay::Feeder;
 use crate::overlay::feed::Prepared;
 use crate::overlay::server::Status as OverlayStatus;
-use crate::pipeline::{Outcome, Pipeline, Rates};
+use crate::pipeline::{self, Outcome, Pipeline, Rates};
 use crate::pool::{self, PoolSize};
 use crate::reconcile;
 use crate::refresh::{self, OutOfRound, Thresholds};
@@ -30,6 +31,7 @@ use crate::review::{self, Then};
 use crate::sink::{self, Delivered, Delivery, Sink};
 use crate::startup::Service;
 use crate::user_value::UserValue;
+use serde_json::json;
 
 /// How often the ledger is reconciled with Bark, the pool topped up and
 /// unsent replies retried, besides when Bark reports a movement.
@@ -216,7 +218,21 @@ pub async fn run(
         last_status: Timestamp::from_secs(0),
         in_review: HashSet::new(),
         out_of_round: OutOfRound::default(),
+        tally: Tally::default(),
+        failures: Failures::default(),
+        key_use: KeyUse::default(),
+        levels: LevelsLog::default(),
     };
+    runner.log(
+        "started",
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "relays": runner.pipeline.relays().iter().map(|relay| relay.as_str()).collect::<Vec<_>>(),
+            "accepting": !runner.pipeline.is_paused(),
+        }),
+    );
+    // The levels as the service starts.
+    runner.instrument().await;
     runner.publish_status().await;
     runner.flush().await;
     runner.deliver().await;
@@ -244,14 +260,17 @@ pub async fn run(
             _ = maintenance.tick() => {
                 runner.maintain().await;
                 runner.refresh().await;
+                runner.instrument().await;
             }
             command = commands.recv() => match command {
                 Some(Command::Accept) => {
                     runner.pipeline.set_paused(false);
+                    runner.log("accepting", json!({ "accepting": true }));
                     runner.publish_status().await;
                 }
                 Some(Command::Pause) => {
                     runner.pipeline.set_paused(true);
+                    runner.log("accepting", json!({ "accepting": false }));
                     runner.publish_status().await;
                     // The end of a stream: refresh what came in out of round.
                     runner.refresh().await;
@@ -297,6 +316,8 @@ pub async fn run(
                 Some(Command::Shutdown) | None => {
                     runner.pipeline.set_paused(true);
                     runner.publish_status().await;
+                    runner.log_admission();
+                    runner.log("stopped", json!({}));
                     break;
                 }
             },
@@ -327,6 +348,12 @@ struct Runner<R, S> {
     in_review: HashSet<String>,
     /// Which VTXOs came out of round, as found so far.
     out_of_round: OutOfRound,
+    /// What became of wraps since the last `admission` row.
+    tally: Tally,
+    failures: Failures,
+    /// Which key each VTXO was paid to, for the `levels` row.
+    key_use: KeyUse,
+    levels: LevelsLog,
 }
 
 impl<R: Rates, S: Sink> Runner<R, S> {
@@ -356,6 +383,7 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             }
             Outcome::Dropped(_) => {}
         }
+        self.tally.count(&outcome, now);
         self.report(Report::Handled(outcome));
         if let Some(error) = failure {
             self.fail("error reply", error);
@@ -432,10 +460,13 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             self.relays.pause(now).await
         };
         match published {
-            Ok(published) => self.report(Report::Status {
-                accepting,
-                published,
-            }),
+            Ok(published) => {
+                self.failures.succeeded("status");
+                self.report(Report::Status {
+                    accepting,
+                    published,
+                })
+            }
             Err(error) => self.fail("status", error),
         }
     }
@@ -448,6 +479,9 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             Timestamp::now(),
         )
         .await;
+        if flushed.is_ok() {
+            self.failures.succeeded("outbox");
+        }
         match flushed {
             Ok(flushed) if flushed == Flushed::default() => {}
             Ok(flushed) => self.report(Report::Flushed(flushed)),
@@ -457,7 +491,11 @@ impl<R: Rates, S: Sink> Runner<R, S> {
 
     async fn reconcile(&mut self) {
         let Service { wallet, ledger } = &mut self.service;
-        match reconcile::pass(wallet, ledger, Timestamp::now()).await {
+        let passed = reconcile::pass(wallet, ledger, Timestamp::now()).await;
+        if passed.is_ok() {
+            self.failures.succeeded("reconcile");
+        }
+        match passed {
             Ok(credits) if credits.is_empty() => {}
             Ok(credits) => {
                 self.report(Report::Credited(credits));
@@ -480,6 +518,9 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             Timestamp::now(),
         )
         .await;
+        if delivered.is_ok() {
+            self.failures.succeeded("delivery");
+        }
         match delivered {
             Ok(delivered) if delivered.is_empty() => {}
             Ok(delivered) => self.report(Report::Delivered(delivered)),
@@ -538,6 +579,9 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             )
         }
         .await;
+        if fed.is_ok() {
+            self.failures.succeeded("overlay feed");
+        }
         match fed {
             Ok(prepared) if prepared == Prepared::default() => {}
             Ok(prepared) => {
@@ -552,8 +596,9 @@ impl<R: Rates, S: Sink> Runner<R, S> {
 
     async fn top_up(&mut self) {
         let Service { wallet, ledger } = &mut self.service;
-        if let Err(error) = pool::top_up(wallet, ledger, self.pool_size, Timestamp::now()).await {
-            self.fail("pool", error);
+        match pool::top_up(wallet, ledger, self.pool_size, Timestamp::now()).await {
+            Ok(_) => self.failures.succeeded("pool"),
+            Err(error) => self.fail("pool", error),
         }
     }
 
@@ -570,7 +615,10 @@ impl<R: Rates, S: Sink> Runner<R, S> {
         }
         .await;
         let (mut refreshing, vtxos) = match found {
-            Ok(found) => found,
+            Ok(found) => {
+                self.failures.succeeded("refresh");
+                found
+            }
             Err(error) => return self.fail("refresh", error),
         };
         let waiting = refresh::total(&vtxos);
@@ -606,9 +654,73 @@ impl<R: Rates, S: Sink> Runner<R, S> {
     }
 
     fn fail(&self, task: &'static str, error: anyhow::Error) {
-        self.report(Report::Failed {
-            task,
-            error: format!("{error:#}"),
+        let error = format!("{error:#}");
+        if let Some(detail) = self.failures.note(task, &error, Timestamp::now()) {
+            self.log("failure", detail);
+        }
+        self.report(Report::Failed { task, error });
+    }
+
+    /// Appends a row to the ledger's `events` (`instrument`). Best effort:
+    /// the log never stops the loop.
+    fn log(&self, kind: &str, detail: serde_json::Value) {
+        let _ = self
+            .service
+            .ledger
+            .log_event(kind, None, &detail, Timestamp::now());
+    }
+
+    /// Writes what became of wraps since the last `admission` row.
+    fn log_admission(&mut self) {
+        if let Some(detail) = self.tally.take() {
+            self.log("admission", detail);
+        }
+    }
+
+    /// The instrumentation that runs at each maintenance
+    /// (`cheerflow-wallet.md` §3.15): wraps counted, rate sources' failures,
+    /// and the levels when due.
+    async fn instrument(&mut self) {
+        self.log_admission();
+        for failure in self.rates.take_failures().await {
+            self.log(
+                "rate_failure",
+                json!({ "source": failure.source, "at": failure.at, "error": failure.error }),
+            );
+        }
+        let now = Timestamp::now();
+        if !self.levels.due(now) {
+            return;
+        }
+        let pool = match self.service.ledger.pool_levels() {
+            Ok(pool) => json!({
+                "free": pool.free,
+                "assigned": pool.assigned,
+                "retired": pool.retired,
+                "highest_index": pool.highest_index,
+            }),
+            Err(error) => json!({ "error": format!("{error:#}") }),
+        };
+        let keys = match self.key_use.runs(&self.service.wallet).await {
+            Ok(runs) => runs.to_json(),
+            Err(error) => json!({ "error": format!("{error:#}") }),
+        };
+        let (unpaid, required) = match self.service.ledger.unpaid_invoices(now) {
+            Ok(unpaid) => (
+                json!(unpaid),
+                json!(pipeline::required_work(unpaid, self.pipeline.cap())),
+            ),
+            Err(error) => (json!({ "error": format!("{error:#}") }), json!(null)),
+        };
+        let levels = json!({
+            "pool": pool,
+            "keys": keys,
+            "unpaid": unpaid,
+            "cap": self.pipeline.cap(),
+            "required_work": required,
         });
+        if self.levels.changed(&levels, now) {
+            self.log("levels", levels);
+        }
     }
 }

@@ -200,6 +200,7 @@ fn incoming(
         id: movement.id.0,
         status,
         received_on,
+        created_at: u64::try_from(movement.time.created_at.timestamp()).ok(),
         json: serde_json::to_string(movement)?,
     }))
 }
