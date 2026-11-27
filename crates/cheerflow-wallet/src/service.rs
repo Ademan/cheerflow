@@ -32,7 +32,7 @@ use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::{LEDGER_FILE, Service};
 use cheerflow_service::streamlabs::{self, Account, Streamlabs};
 use cheerflow_service::user_value::{
-    AlertCreatedAt, RefreshOnPause, RefreshWhileAccepting, WordsSavedAt,
+    AlertCreatedAt, BalanceFirst, BalanceUnit, RefreshOnPause, RefreshWhileAccepting, WordsSavedAt,
 };
 use cheerflow_service::wallet::{self, Setup};
 use nostr::key::Keys;
@@ -85,6 +85,8 @@ pub enum Request {
     HideWords,
     /// The streamer says they saved the recovery words.
     BackedUp,
+    /// Show the balance in this unit first, from now on.
+    SetBalanceFirst(BalanceUnit),
     /// Publish `paused`, stop, and answer once stopped. A std channel, so
     /// the UI thread can wait on it with a timeout outside any Dioxus task
     /// (those stop while the window is hidden).
@@ -294,6 +296,9 @@ async fn run_session(
     let _ = updates.send(Update::Settings(Form::from_settings(&settings)));
     let thresholds = Thresholds::read(&service.ledger)?;
     let _ = updates.send(Update::Thresholds(thresholds));
+    let _ = updates.send(Update::BalanceFirst(
+        service.ledger.user_value(BalanceFirst)?,
+    ));
     options.risk.lock().unwrap().lower = thresholds.on_pause;
     let _ = updates.send(Update::Relays(
         settings
@@ -616,6 +621,13 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                         Err(error) => Update::Notice(format!("Couldn't save that: {error:#}")),
                     });
                 }
+                Some(Request::SetBalanceFirst(unit)) => {
+                    let saved = run::set_user_value(&commands, BalanceFirst, unit).await;
+                    let _ = updates.send(match saved {
+                        Ok(()) => Update::BalanceFirst(unit),
+                        Err(error) => Update::Notice(format!("Couldn't save that: {error:#}")),
+                    });
+                }
                 Some(Request::Shutdown(done)) => break Exit::Quit(Some(done)),
                 // The window is gone.
                 None => break Exit::Quit(None),
@@ -920,7 +932,7 @@ async fn send_balance(
         return;
     }
     match answer.await {
-        Ok(Ok(balance)) => {
+        Ok(Ok(run::WalletBalance { balance, quote })) => {
             risk.lock().unwrap().claiming = balance.claimable_lightning_receive.to_sat();
             let _ = updates.send(Update::Balance(Balance {
                 spendable: balance.spendable.to_sat(),
@@ -933,6 +945,7 @@ async fn send_balance(
                     + balance.pending_offboard)
                     .to_sat(),
                 exiting: balance.pending_exit.to_sat(),
+                local: quote.map(|quote| (quote.currency, quote.rate)),
             }));
         }
         Ok(Err(error)) => {
@@ -1206,6 +1219,14 @@ mod tests {
             matches!(u, Update::Words(Some(_)))
         });
         assert!(matches!(words, Update::Words(Some(words)) if words.len() == 12));
+        // The balance's unit is saved.
+        requests
+            .send(Request::SetBalanceFirst(BalanceUnit::Sats))
+            .unwrap();
+        wait_for(&mut updates, "sats first", |u| {
+            *u == Update::BalanceFirst(BalanceUnit::Sats)
+        });
+
         requests.send(Request::BackedUp).unwrap();
         wait_for(&mut updates, "backed up", |u| *u == Update::BackedUp(true));
 

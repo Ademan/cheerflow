@@ -1,11 +1,15 @@
 //! What the window shows, made from what the service reports. Kept apart
 //! from the Dioxus code so it's tested natively.
 
+use cheerflow_proto::amount::Rate;
+use cheerflow_proto::currency::Currency;
+use cheerflow_service::delivery;
 use cheerflow_service::overlay::server::Event as OverlayEvent;
 use cheerflow_service::pipeline::{Dropped, Outcome};
 use cheerflow_service::refresh::Thresholds;
 use cheerflow_service::review::{Candidate, Item};
 use cheerflow_service::run::Report;
+use cheerflow_service::user_value::BalanceUnit;
 use nostr::types::Timestamp;
 use serde_json::Value;
 
@@ -85,6 +89,8 @@ pub struct Balance {
     pub sending: u64,
     /// Exits committed on-chain, not yet claimed.
     pub exiting: u64,
+    /// The streamer's currency and its rate (per BTC), when there's one.
+    pub local: Option<(Currency, Rate)>,
 }
 
 impl Balance {
@@ -100,13 +106,48 @@ impl Balance {
             + self.exiting
     }
 
-    /// The breakdown under the headline, or nothing when it's all
-    /// spendable. Spendable comes first, even at 0; the rest only when not 0.
-    pub fn parts(&self) -> Vec<String> {
+    /// The headline: everything, in `first` if there's a rate for it, else
+    /// in sats.
+    pub fn headline(&self, first: BalanceUnit) -> String {
+        match self.in_local(first) {
+            Some(local) => format!("about {}", fiat(self.total(), local)),
+            None => format!("{} sats", group(self.total())),
+        }
+    }
+
+    /// The headline in the other unit, when there's a rate.
+    pub fn other(&self, first: BalanceUnit) -> Option<String> {
+        let local = self.local?;
+        Some(match first {
+            BalanceUnit::Local => format!("{} sats", group(self.total())),
+            BalanceUnit::Sats => format!("about {}", fiat(self.total(), local)),
+        })
+    }
+
+    /// The button that switches the headline's unit, and the unit it
+    /// switches to; none without a rate.
+    pub fn switch(&self, first: BalanceUnit) -> Option<(String, BalanceUnit)> {
+        let (currency, _) = self.local?;
+        Some(match first {
+            BalanceUnit::Local => ("Show in sats".to_owned(), BalanceUnit::Sats),
+            BalanceUnit::Sats => (format!("Show in {}", currency.code()), BalanceUnit::Local),
+        })
+    }
+
+    /// The breakdown under the headline, in the headline's unit, or nothing
+    /// when it's all spendable. Spendable comes first, even at 0; the rest
+    /// only when not 0. Each part is rounded on its own, so in a currency
+    /// they may not add up to the headline exactly.
+    pub fn parts(&self, first: BalanceUnit) -> Vec<String> {
         if self.total() == self.spendable {
             return Vec::new();
         }
-        let mut parts = vec![format!("{} immediately spendable", group(self.spendable))];
+        let local = self.in_local(first);
+        let figure = |sats: u64| match local {
+            Some(local) => fiat(sats, local),
+            None => group(sats),
+        };
+        let mut parts = vec![format!("{} immediately spendable", figure(self.spendable))];
         for (sats, what) in [
             (self.refreshing, "refreshing"),
             (self.incoming, "arriving by Lightning"),
@@ -116,10 +157,33 @@ impl Balance {
             (self.exiting, "being withdrawn on-chain"),
         ] {
             if sats > 0 {
-                parts.push(format!("{} {what}", group(sats)));
+                parts.push(format!("{} {what}", figure(sats)));
             }
         }
         parts
+    }
+
+    /// The rate to show amounts with: `first` is the currency, and there's
+    /// a rate that converts the total.
+    fn in_local(&self, first: BalanceUnit) -> Option<(Currency, Rate)> {
+        let (currency, rate) = self.local?;
+        (first == BalanceUnit::Local && delivery::convert(self.total(), rate, currency).is_some())
+            .then_some((currency, rate))
+    }
+}
+
+/// `sats` in a currency: `15.20 USD`, with thousands separators. Parts
+/// never exceed the total, which [`Balance::in_local`] checked converts.
+fn fiat(sats: u64, (currency, rate): (Currency, Rate)) -> String {
+    let minor = delivery::convert(sats, rate, currency).unwrap_or_default();
+    let value = delivery::format_minor(minor, currency);
+    let (integer, fraction) = value
+        .split_once('.')
+        .map_or((value.as_str(), None), |(i, f)| (i, Some(f)));
+    let integer = group(integer.parse().unwrap_or_default());
+    match fraction {
+        Some(fraction) => format!("{integer}.{fraction} {}", currency.code()),
+        None => format!("{integer} {}", currency.code()),
     }
 }
 
@@ -229,6 +293,8 @@ pub struct State {
     /// The cheer link, once the endpoint is published.
     pub link: Option<String>,
     pub balance: Option<Balance>,
+    /// Which unit the balance shows first.
+    pub balance_first: BalanceUnit,
     /// Newest first.
     pub cheers: Vec<Cheer>,
     /// What happened that the streamer should know, newest first.
@@ -304,6 +370,7 @@ pub enum Update {
         refreshing: u64,
     },
     Thresholds(Thresholds),
+    BalanceFirst(BalanceUnit),
     RefreshSaving(Saving),
     Candidates(Vec<Candidate>),
     ReviewNote(String),
@@ -357,6 +424,7 @@ impl State {
                 refreshing,
             } => self.out_of_round = Some((waiting, refreshing)),
             Update::Thresholds(thresholds) => self.thresholds = Some(thresholds),
+            Update::BalanceFirst(unit) => self.balance_first = unit,
             Update::RefreshSaving(saving) => self.refresh_saving = Some(saving),
             Update::Candidates(candidates) => self.candidates = Some(candidates),
             Update::ReviewNote(note) => self.review_note = Some(note),
@@ -542,7 +610,7 @@ mod tests {
             ..Balance::default()
         };
         assert_eq!(before.total(), 21_000);
-        assert!(before.parts().is_empty());
+        assert!(before.parts(BalanceUnit::Sats).is_empty());
 
         // The round has the whole balance: the headline doesn't move.
         let during = Balance {
@@ -552,7 +620,7 @@ mod tests {
         };
         assert_eq!(during.total(), 21_000);
         assert_eq!(
-            during.parts(),
+            during.parts(BalanceUnit::Sats),
             ["0 immediately spendable", "21,000 refreshing"]
         );
     }
@@ -567,10 +635,11 @@ mod tests {
             boarding: 5_000,
             sending: 6_000,
             exiting: 7_000,
+            local: None,
         };
         assert_eq!(balance.total(), 28_000);
         assert_eq!(
-            balance.parts(),
+            balance.parts(BalanceUnit::Local),
             [
                 "1,000 immediately spendable",
                 "2,000 refreshing",
@@ -588,9 +657,79 @@ mod tests {
             ..Balance::default()
         };
         assert_eq!(
-            lightning.parts(),
+            lightning.parts(BalanceUnit::Sats),
             ["500 immediately spendable", "2,100 arriving by Lightning"]
         );
+    }
+
+    fn usd(rate: &str) -> Option<(Currency, Rate)> {
+        Some((
+            Currency::from_code("USD").unwrap(),
+            Rate::parse(rate).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn shows_the_balance_in_the_streamers_currency() {
+        let balance = Balance {
+            spendable: 10_000_000,
+            refreshing: 11_000_000,
+            local: usd("72345.67"),
+            ..Balance::default()
+        };
+        assert_eq!(balance.headline(BalanceUnit::Local), "about 15,192.59 USD");
+        assert_eq!(
+            balance.other(BalanceUnit::Local).as_deref(),
+            Some("21,000,000 sats")
+        );
+        assert_eq!(
+            balance.parts(BalanceUnit::Local),
+            [
+                "7,234.57 USD immediately spendable",
+                "7,958.02 USD refreshing"
+            ]
+        );
+        assert_eq!(
+            balance.switch(BalanceUnit::Local),
+            Some(("Show in sats".to_owned(), BalanceUnit::Sats))
+        );
+
+        // Switched: sats first, the currency under it.
+        assert_eq!(balance.headline(BalanceUnit::Sats), "21,000,000 sats");
+        assert_eq!(
+            balance.other(BalanceUnit::Sats).as_deref(),
+            Some("about 15,192.59 USD")
+        );
+        assert_eq!(
+            balance.parts(BalanceUnit::Sats),
+            ["10,000,000 immediately spendable", "11,000,000 refreshing"]
+        );
+        assert_eq!(
+            balance.switch(BalanceUnit::Sats),
+            Some(("Show in USD".to_owned(), BalanceUnit::Local))
+        );
+    }
+
+    #[test]
+    fn without_a_rate_the_balance_is_in_sats() {
+        let balance = Balance {
+            spendable: 21_000,
+            ..Balance::default()
+        };
+        assert_eq!(balance.headline(BalanceUnit::Local), "21,000 sats");
+        assert_eq!(balance.other(BalanceUnit::Local), None);
+        assert_eq!(balance.switch(BalanceUnit::Local), None);
+        // A currency without minor units.
+        let yen = Balance {
+            spendable: 100_000,
+            local: Some((
+                Currency::from_code("JPY").unwrap(),
+                Rate::parse("15000000").unwrap(),
+            )),
+            ..Balance::default()
+        };
+        assert_eq!(yen.headline(BalanceUnit::Local), "about 15,000 JPY");
+        assert_eq!(yen.headline(BalanceUnit::Sats), "100,000 sats");
     }
 
     #[test]

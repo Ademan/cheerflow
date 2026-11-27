@@ -13,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use cheerflow_proto::endpoint::Endpoint;
+use cheerflow_proto::reply::Quote;
 
 use crate::endpoints::{self, EndpointSettings, PublishTo};
 use crate::host;
@@ -68,8 +69,9 @@ pub enum Command {
     /// Read or write a [`UserValue`]; made by [`user_value`] and
     /// [`set_user_value`].
     UserValue(UserValueRequest),
-    /// Answer with the wallet's balance.
-    Balance(oneshot::Sender<anyhow::Result<bark::Balance>>),
+    /// Answer with the wallet's balance, and a quote for it in the
+    /// streamer's currency.
+    Balance(oneshot::Sender<anyhow::Result<WalletBalance>>),
     /// Act on the review queue (`cheerflow-wallet.md` §3.17), answering on
     /// the channel.
     Review(
@@ -94,6 +96,15 @@ pub struct NewSettings {
     pub endpoint: Event,
     /// The name for invoice memos: `settings.name`, or the derived one.
     pub streamer: String,
+}
+
+/// [`Command::Balance`]'s answer.
+#[derive(Debug)]
+pub struct WalletBalance {
+    pub balance: bark::Balance,
+    /// For the streamer's currency, if they have one, the balance isn't 0
+    /// and a rate could be had: cached while not stale, else fetched.
+    pub quote: Option<Quote>,
 }
 
 /// A typed read or write of a [`UserValue`], run on the loop's ledger. Only
@@ -295,7 +306,7 @@ pub async fn run(
                     let _ = reply.send(runner.apply_settings(*new).await);
                 }
                 Some(Command::Balance(reply)) => {
-                    let _ = reply.send(runner.service.wallet.balance().await);
+                    let _ = reply.send(runner.balance().await);
                 }
                 Some(Command::Review(action, reply)) => {
                     let answer = runner.service.ledger.review(
@@ -414,6 +425,23 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             feeder.settings.currency = new.settings.currency;
         }
         Ok(rejected)
+    }
+
+    /// [`Command::Balance`]. The window asks every 30 s, so a rate is
+    /// fetched for it only once the last one is stale.
+    async fn balance(&mut self) -> anyhow::Result<WalletBalance> {
+        let balance = self.service.wallet.balance().await?;
+        let now = Timestamp::now();
+        let quote = match self.delivery.settings.currency {
+            Some(currency) if balance.total().to_sat() > 0 => {
+                match self.rates.cached(currency, now).await {
+                    Some(quote) => Some(quote),
+                    None => self.rates.quotes(&[currency], now).await.remove(&currency),
+                }
+            }
+            _ => None,
+        };
+        Ok(WalletBalance { balance, quote })
     }
 
     /// [`Command::Publish`].

@@ -45,7 +45,21 @@ pub struct RefreshOnPause;
 /// [`crate::refresh::WHILE_ACCEPTING`] unless set.
 pub struct RefreshWhileAccepting;
 
+/// Which unit the balance shows first: [`BalanceUnit::Local`] (the
+/// streamer's currency) unless set.
+pub struct BalanceFirst;
+
+/// A unit for the balance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BalanceUnit {
+    /// The streamer's currency, when there's a rate for it.
+    #[default]
+    Local,
+    Sats,
+}
+
 impl sealed::Sealed for WordsSavedAt {}
+impl sealed::Sealed for BalanceFirst {}
 impl sealed::Sealed for AlertCreatedAt {}
 impl sealed::Sealed for RefreshOnPause {}
 impl sealed::Sealed for RefreshWhileAccepting {}
@@ -72,6 +86,34 @@ impl UserValue for RefreshWhileAccepting {
 
     fn write(ledger: &mut Ledger, value: &Self::Value) -> anyhow::Result<()> {
         write_setting(ledger, "refresh_while_accepting_sats", *value)
+    }
+}
+
+impl UserValue for BalanceFirst {
+    type Value = BalanceUnit;
+
+    fn read(ledger: &Ledger) -> anyhow::Result<Self::Value> {
+        let unit: Option<String> =
+            ledger
+                .conn
+                .query_row("SELECT balance_first FROM app_settings", [], |row| {
+                    row.get(0)
+                })?;
+        Ok(match unit.as_deref() {
+            Some("sats") => BalanceUnit::Sats,
+            _ => BalanceUnit::Local,
+        })
+    }
+
+    fn write(ledger: &mut Ledger, value: &Self::Value) -> anyhow::Result<()> {
+        let unit = match value {
+            BalanceUnit::Local => "local",
+            BalanceUnit::Sats => "sats",
+        };
+        ledger
+            .conn
+            .execute("UPDATE app_settings SET balance_first = ?1", params![unit])?;
+        Ok(())
     }
 }
 
@@ -180,6 +222,23 @@ mod tests {
         assert_eq!(ledger.user_value(AlertCreatedAt).unwrap(), None);
         ledger.set_user_value(WordsSavedAt, None).unwrap();
         assert_eq!(ledger.user_value(WordsSavedAt).unwrap(), None);
+    }
+
+    #[test]
+    fn the_balance_shows_the_local_currency_first_until_set() {
+        let temp = TempLedger::new("balance-first");
+        let mut ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        assert_eq!(ledger.user_value(BalanceFirst).unwrap(), BalanceUnit::Local);
+        ledger
+            .set_user_value(BalanceFirst, BalanceUnit::Sats)
+            .unwrap();
+        drop(ledger);
+        let mut ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        assert_eq!(ledger.user_value(BalanceFirst).unwrap(), BalanceUnit::Sats);
+        ledger
+            .set_user_value(BalanceFirst, BalanceUnit::Local)
+            .unwrap();
+        assert_eq!(ledger.user_value(BalanceFirst).unwrap(), BalanceUnit::Local);
     }
 
     #[test]

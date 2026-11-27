@@ -73,9 +73,21 @@ pub trait Rates {
     fn take_failures(&self) -> impl Future<Output = Vec<cheerflow_rates::Failure>> + Send {
         async { Vec::new() }
     }
+    /// The quote for `currency` from rates already fetched, if one isn't
+    /// stale, without fetching.
+    fn cached(
+        &self,
+        currency: Currency,
+        now: Timestamp,
+    ) -> impl Future<Output = Option<Quote>> + Send {
+        let _ = (currency, now);
+        async { None }
+    }
 }
 
-/// The oracle fetches on demand, so an idle service makes no calls.
+/// The oracle fetches on demand: for requests, new payments, and the
+/// balance in the streamer's currency (at most once a rate goes stale, and
+/// only for a balance that isn't 0).
 impl<F> Rates for cheerflow_rates::Oracle<F>
 where
     F: cheerflow_rates::Fetch + Sync,
@@ -96,6 +108,10 @@ where
 
     async fn take_failures(&self) -> Vec<cheerflow_rates::Failure> {
         cheerflow_rates::Oracle::take_failures(self).await
+    }
+
+    async fn cached(&self, currency: Currency, now: Timestamp) -> Option<Quote> {
+        cheerflow_rates::Oracle::cached(self, currency, now.as_secs()).await
     }
 }
 

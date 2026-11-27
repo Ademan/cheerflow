@@ -101,6 +101,13 @@ impl<F: Fetch> Oracle<F> {
             .collect()
     }
 
+    /// The quote for `currency` from rates already fetched, if any isn't
+    /// stale, without fetching.
+    pub async fn cached(&self, currency: Currency, now: u64) -> Option<Quote> {
+        let state = self.state.lock().await;
+        self.combine(&state, currency, now)
+    }
+
     /// Every currency a quote could be had for now without fetching: those
     /// with a rate that isn't stale.
     pub async fn currencies(&self, now: u64) -> BTreeSet<Currency> {
@@ -344,6 +351,30 @@ mod tests {
         assert_eq!(quote.sources, "median:coinbase,bitstamp,yadio");
         oracle.quote(usd(), 1_060).await.unwrap();
         assert_eq!(fake.asked().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn reads_the_cache_without_fetching() {
+        let fake = Fake::default();
+        fake.answer(COINBASE, &coinbase("70000"));
+        fake.answer(BITSTAMP_USD, &bitstamp("70000"));
+        fake.answer(YADIO, &yadio("70000"));
+        let oracle = oracle(&fake);
+        assert_eq!(oracle.cached(usd(), 1_000).await, None);
+        assert!(fake.asked().is_empty());
+        oracle.quote(usd(), 1_000).await.unwrap();
+        fake.asked();
+        // Past fresh, still not fetched; marked as cached.
+        let quote = oracle.cached(usd(), 1_299).await.unwrap();
+        assert!(fake.asked().is_empty());
+        assert_eq!(quote.rate.to_value_string(), "70000");
+        assert_eq!(
+            quote.sources,
+            "median:coinbase(cached),bitstamp(cached),yadio(cached)"
+        );
+        // Stale: nothing.
+        assert_eq!(oracle.cached(usd(), 1_300).await, None);
+        assert!(fake.asked().is_empty());
     }
 
     #[tokio::test]

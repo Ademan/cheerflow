@@ -631,15 +631,28 @@ fn App() -> Element {
             if let Some(balance) = current.balance {
                 section { class: "card",
                     div { class: "label", "Balance" }
-                    // All of it, so a refresh doesn't change it (E17).
-                    div { class: "balance", "{group(balance.total())} sats" }
-                    if !balance.parts().is_empty() {
-                        div { class: "muted", {balance.parts().join(", ")} }
+                    // All of it, so a refresh doesn't change it (E17), in
+                    // the unit the streamer chose, then in the other.
+                    div { class: "balance", {balance.headline(current.balance_first)} }
+                    if let Some(other) = balance.other(current.balance_first) {
+                        div { class: "muted", "{other}" }
+                    }
+                    if !balance.parts(current.balance_first).is_empty() {
+                        div { class: "muted", {balance.parts(current.balance_first).join(", ")} }
                     }
                     // Out of round, but spendable. Above the lower
                     // threshold, the status strip says more.
                     if let Some((waiting, 0)) = current.out_of_round && waiting > 0 {
                         div { class: "muted", "{group(waiting)} sats of what's spendable wait for a refresh" }
+                    }
+                    if let Some((label, unit)) = balance.switch(current.balance_first) {
+                        div { class: "controls",
+                            button {
+                                disabled: !running,
+                                onclick: { let requests = requests.clone(); move |_| { let _ = requests.send(Request::SetBalanceFirst(unit)); } },
+                                "{label}"
+                            }
+                        }
                     }
                 }
             }

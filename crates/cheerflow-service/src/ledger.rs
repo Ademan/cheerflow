@@ -28,7 +28,7 @@ use crate::delivery::{self, Undelivered};
 use crate::instrument::Admission;
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -515,6 +515,13 @@ CREATE TABLE overlay_commands (
 CREATE INDEX overlay_commands_instance ON overlay_commands (instance, issued_at);
 ";
 
+/// Schema version 12: which unit the balance shows first
+/// ([`crate::user_value::BalanceFirst`]). NULL is the default, the
+/// streamer's currency.
+const BALANCE_FIRST: &str = "
+ALTER TABLE app_settings ADD COLUMN balance_first TEXT CHECK (balance_first IN ('local', 'sats'));
+";
+
 /// How long a connection waits for another (the overlay's) to finish
 /// writing before giving up.
 pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -739,6 +746,7 @@ impl Ledger {
                 tx.execute_batch(APP_SETUP)?;
                 tx.execute_batch(APP_SETTINGS)?;
                 tx.execute_batch(CHEERS_ON_STREAM)?;
+                tx.execute_batch(BALANCE_FIRST)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -783,7 +791,10 @@ impl Ledger {
                         }
                         tx.execute_batch(OVERLAY_INSTANCES)?;
                     }
-                    tx.execute_batch(CHEERS_ON_STREAM)?;
+                    if version < 11 {
+                        tx.execute_batch(CHEERS_ON_STREAM)?;
+                    }
+                    tx.execute_batch(BALANCE_FIRST)?;
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
                 }
@@ -3331,12 +3342,44 @@ pub(crate) mod tests {
         )
     }
 
-    /// Undoes schema version 11: the overlay as version 10 left it.
+    /// Undoes schema version 12.
+    const UNDO_BALANCE_FIRST: &str = "ALTER TABLE app_settings DROP COLUMN balance_first;";
+
+    #[test]
+    fn migrates_a_version_11_ledger() {
+        let temp = TempLedger::new("migrate-11");
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        add_instance(&ledger, "kept");
+        ledger
+            .conn
+            .execute_batch(&format!(
+                "{UNDO_BALANCE_FIRST}
+                 UPDATE app_settings SET refresh_on_pause_sats = 20000;
+                 PRAGMA user_version = 11;"
+            ))
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        // Everything stays; the new setting is the default.
+        assert_eq!(count(&ledger, "overlay_instances"), 1);
+        let (on_pause, first): (i64, Option<String>) = ledger
+            .conn
+            .query_row(
+                "SELECT refresh_on_pause_sats, balance_first FROM app_settings",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((on_pause, first), (20_000, None));
+    }
+
+    /// Undoes schema versions 12 and 11: the overlay as version 10 left it.
     fn undo_cheers(ledger: &Ledger) {
         ledger
             .conn
             .execute_batch(&format!(
-                "DROP TABLE overlay_commands; DROP TABLE overlay_shown; DROP TABLE overlay_cheers;
+                "{UNDO_BALANCE_FIRST}
+                 DROP TABLE overlay_commands; DROP TABLE overlay_shown; DROP TABLE overlay_cheers;
                  DROP TABLE overlay_instances; {OVERLAY} {OVERLAY_INSTANCES}"
             ))
             .unwrap();
