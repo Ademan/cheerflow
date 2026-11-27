@@ -55,7 +55,8 @@ const DEFAULT_REGTEST_ENV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ta
 /// variables they use.
 const STYLE: &str = "
 body { margin: 0; font-family: var(--cf-font); background: var(--cf-bg); color: var(--cf-text); line-height: 1.5; }
-main { padding: 1.25rem; max-width: 40rem; }
+html { scrollbar-gutter: stable; }
+main { padding: 1.25rem; max-width: 40rem; margin: 0 auto; }
 header { display: flex; align-items: center; gap: .75rem; }
 h1 { font-size: 1.4rem; letter-spacing: -.03em; margin: 0; }
 h2 { font-size: 1rem; margin: 1.5rem 0 .5rem; }
