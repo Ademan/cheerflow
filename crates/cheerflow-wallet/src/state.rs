@@ -89,8 +89,9 @@ pub struct Balance {
     pub sending: u64,
     /// Exits committed on-chain, not yet claimed.
     pub exiting: u64,
-    /// The streamer's currency and its rate (per BTC), when there's one.
-    pub local: Option<(Currency, Rate)>,
+    /// The streamer's currency, if any, and its rate (per BTC) when one
+    /// could be had. A balance of 0 needs no rate.
+    pub local: Option<(Currency, Option<Rate>)>,
 }
 
 impl Balance {
@@ -106,28 +107,30 @@ impl Balance {
             + self.exiting
     }
 
-    /// The headline: everything, in `first` if there's a rate for it, else
-    /// in sats.
+    /// The headline: everything, in `first` if it can be shown in it, else
+    /// in sats. "about" unless it's 0.
     pub fn headline(&self, first: BalanceUnit) -> String {
         match self.in_local(first) {
-            Some(local) => format!("about {}", fiat(self.total(), local)),
-            None => format!("{} sats", group(self.total())),
+            true => self.about(self.total()).unwrap_or_default(),
+            false => format!("{} sats", group(self.total())),
         }
     }
 
-    /// The headline in the other unit, when there's a rate.
+    /// The headline in the other unit, when it can be shown in both.
     pub fn other(&self, first: BalanceUnit) -> Option<String> {
-        let local = self.local?;
-        Some(match first {
-            BalanceUnit::Local => format!("{} sats", group(self.total())),
-            BalanceUnit::Sats => format!("about {}", fiat(self.total(), local)),
-        })
+        match first {
+            BalanceUnit::Local => self
+                .in_local(first)
+                .then(|| format!("{} sats", group(self.total()))),
+            BalanceUnit::Sats => self.about(self.total()),
+        }
     }
 
     /// The button that switches the headline's unit, and the unit it
-    /// switches to; none without a rate.
+    /// switches to; none unless it can be shown in both.
     pub fn switch(&self, first: BalanceUnit) -> Option<(String, BalanceUnit)> {
         let (currency, _) = self.local?;
+        self.fiat(self.total())?;
         Some(match first {
             BalanceUnit::Local => ("Show in sats".to_owned(), BalanceUnit::Sats),
             BalanceUnit::Sats => (format!("Show in {}", currency.code()), BalanceUnit::Local),
@@ -143,9 +146,10 @@ impl Balance {
             return Vec::new();
         }
         let local = self.in_local(first);
+        // Parts never exceed the total, which converts.
         let figure = |sats: u64| match local {
-            Some(local) => fiat(sats, local),
-            None => group(sats),
+            true => self.fiat(sats).unwrap_or_default(),
+            false => group(sats),
         };
         let mut parts = vec![format!("{} immediately spendable", figure(self.spendable))];
         for (sats, what) in [
@@ -163,27 +167,39 @@ impl Balance {
         parts
     }
 
-    /// The rate to show amounts with: `first` is the currency, and there's
-    /// a rate that converts the total.
-    fn in_local(&self, first: BalanceUnit) -> Option<(Currency, Rate)> {
-        let (currency, rate) = self.local?;
-        (first == BalanceUnit::Local && delivery::convert(self.total(), rate, currency).is_some())
-            .then_some((currency, rate))
+    /// Whether the headline is in the streamer's currency: it comes
+    /// `first`, and the total can be shown in it.
+    fn in_local(&self, first: BalanceUnit) -> bool {
+        first == BalanceUnit::Local && self.fiat(self.total()).is_some()
     }
-}
 
-/// `sats` in a currency: `15.20 USD`, with thousands separators. Parts
-/// never exceed the total, which [`Balance::in_local`] checked converts.
-fn fiat(sats: u64, (currency, rate): (Currency, Rate)) -> String {
-    let minor = delivery::convert(sats, rate, currency).unwrap_or_default();
-    let value = delivery::format_minor(minor, currency);
-    let (integer, fraction) = value
-        .split_once('.')
-        .map_or((value.as_str(), None), |(i, f)| (i, Some(f)));
-    let integer = group(integer.parse().unwrap_or_default());
-    match fraction {
-        Some(fraction) => format!("{integer}.{fraction} {}", currency.code()),
-        None => format!("{integer} {}", currency.code()),
+    /// `sats` in the streamer's currency, prefixed "about" unless 0.
+    fn about(&self, sats: u64) -> Option<String> {
+        let fiat = self.fiat(sats)?;
+        Some(if sats == 0 {
+            fiat
+        } else {
+            format!("about {fiat}")
+        })
+    }
+
+    /// `sats` in the streamer's currency: `15.20 USD`, with thousands
+    /// separators. 0 needs no rate; anything else does.
+    fn fiat(&self, sats: u64) -> Option<String> {
+        let (currency, rate) = self.local?;
+        let minor = match sats {
+            0 => 0,
+            _ => delivery::convert(sats, rate?, currency)?,
+        };
+        let value = delivery::format_minor(minor, currency);
+        let (integer, fraction) = value
+            .split_once('.')
+            .map_or((value.as_str(), None), |(i, f)| (i, Some(f)));
+        let integer = group(integer.parse().unwrap_or_default());
+        Some(match fraction {
+            Some(fraction) => format!("{integer}.{fraction} {}", currency.code()),
+            None => format!("{integer} {}", currency.code()),
+        })
     }
 }
 
@@ -662,11 +678,9 @@ mod tests {
         );
     }
 
-    fn usd(rate: &str) -> Option<(Currency, Rate)> {
-        Some((
-            Currency::from_code("USD").unwrap(),
-            Rate::parse(rate).unwrap(),
-        ))
+    fn usd(rate: Option<&str>) -> Option<(Currency, Option<Rate>)> {
+        let rate = rate.map(|rate| Rate::parse(rate).unwrap());
+        Some((Currency::from_code("USD").unwrap(), rate))
     }
 
     #[test]
@@ -674,7 +688,7 @@ mod tests {
         let balance = Balance {
             spendable: 10_000_000,
             refreshing: 11_000_000,
-            local: usd("72345.67"),
+            local: usd(Some("72345.67")),
             ..Balance::default()
         };
         assert_eq!(balance.headline(BalanceUnit::Local), "about 15,192.59 USD");
@@ -712,24 +726,48 @@ mod tests {
 
     #[test]
     fn without_a_rate_the_balance_is_in_sats() {
-        let balance = Balance {
-            spendable: 21_000,
-            ..Balance::default()
-        };
-        assert_eq!(balance.headline(BalanceUnit::Local), "21,000 sats");
-        assert_eq!(balance.other(BalanceUnit::Local), None);
-        assert_eq!(balance.switch(BalanceUnit::Local), None);
+        for local in [None, usd(None)] {
+            let balance = Balance {
+                spendable: 21_000,
+                local,
+                ..Balance::default()
+            };
+            assert_eq!(balance.headline(BalanceUnit::Local), "21,000 sats");
+            assert_eq!(balance.other(BalanceUnit::Local), None);
+            assert_eq!(balance.other(BalanceUnit::Sats), None);
+            assert_eq!(balance.switch(BalanceUnit::Local), None);
+        }
         // A currency without minor units.
         let yen = Balance {
             spendable: 100_000,
             local: Some((
                 Currency::from_code("JPY").unwrap(),
-                Rate::parse("15000000").unwrap(),
+                Some(Rate::parse("15000000").unwrap()),
             )),
             ..Balance::default()
         };
         assert_eq!(yen.headline(BalanceUnit::Local), "about 15,000 JPY");
         assert_eq!(yen.headline(BalanceUnit::Sats), "100,000 sats");
+    }
+
+    #[test]
+    fn zero_is_shown_in_the_currency_without_a_rate() {
+        let empty = Balance {
+            local: usd(None),
+            ..Balance::default()
+        };
+        assert_eq!(empty.headline(BalanceUnit::Local), "0.00 USD");
+        assert_eq!(empty.other(BalanceUnit::Local).as_deref(), Some("0 sats"));
+        assert_eq!(empty.headline(BalanceUnit::Sats), "0 sats");
+        assert_eq!(empty.other(BalanceUnit::Sats).as_deref(), Some("0.00 USD"));
+        assert_eq!(
+            empty.switch(BalanceUnit::Local),
+            Some(("Show in sats".to_owned(), BalanceUnit::Sats))
+        );
+        // Bitcoin only: sats.
+        let bitcoin = Balance::default();
+        assert_eq!(bitcoin.headline(BalanceUnit::Local), "0 sats");
+        assert_eq!(bitcoin.switch(BalanceUnit::Local), None);
     }
 
     #[test]

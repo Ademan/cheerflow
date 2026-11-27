@@ -12,6 +12,7 @@ use nostr_sdk::prelude::StreamExt;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
+use cheerflow_proto::currency::Currency;
 use cheerflow_proto::endpoint::Endpoint;
 use cheerflow_proto::reply::Quote;
 
@@ -102,8 +103,10 @@ pub struct NewSettings {
 #[derive(Debug)]
 pub struct WalletBalance {
     pub balance: bark::Balance,
-    /// For the streamer's currency, if they have one, the balance isn't 0
-    /// and a rate could be had: cached while not stale, else fetched.
+    /// The streamer's currency; `None` for bitcoin only.
+    pub currency: Option<Currency>,
+    /// For that currency, if the balance isn't 0 and a rate could be had:
+    /// cached while not stale, else fetched.
     pub quote: Option<Quote>,
 }
 
@@ -432,7 +435,8 @@ impl<R: Rates, S: Sink> Runner<R, S> {
     async fn balance(&mut self) -> anyhow::Result<WalletBalance> {
         let balance = self.service.wallet.balance().await?;
         let now = Timestamp::now();
-        let quote = match self.delivery.settings.currency {
+        let currency = self.delivery.settings.currency;
+        let quote = match currency {
             Some(currency) if balance.total().to_sat() > 0 => {
                 match self.rates.cached(currency, now).await {
                     Some(quote) => Some(quote),
@@ -441,7 +445,11 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             }
             _ => None,
         };
-        Ok(WalletBalance { balance, quote })
+        Ok(WalletBalance {
+            balance,
+            currency,
+            quote,
+        })
     }
 
     /// [`Command::Publish`].

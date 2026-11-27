@@ -932,7 +932,11 @@ async fn send_balance(
         return;
     }
     match answer.await {
-        Ok(Ok(run::WalletBalance { balance, quote })) => {
+        Ok(Ok(run::WalletBalance {
+            balance,
+            currency,
+            quote,
+        })) => {
             risk.lock().unwrap().claiming = balance.claimable_lightning_receive.to_sat();
             let _ = updates.send(Update::Balance(Balance {
                 spendable: balance.spendable.to_sat(),
@@ -945,7 +949,12 @@ async fn send_balance(
                     + balance.pending_offboard)
                     .to_sat(),
                 exiting: balance.pending_exit.to_sat(),
-                local: quote.map(|quote| (quote.currency, quote.rate)),
+                local: currency.map(|currency| {
+                    let rate = quote
+                        .filter(|quote| quote.currency == currency)
+                        .map(|quote| quote.rate);
+                    (currency, rate)
+                }),
             }));
         }
         Ok(Err(error)) => {
