@@ -631,13 +631,15 @@ fn App() -> Element {
             if let Some(balance) = current.balance {
                 section { class: "card",
                     div { class: "label", "Balance" }
-                    div { class: "balance", "{group(balance.spendable)} sats" }
-                    if balance.incoming > 0 {
-                        div { class: "muted", "{group(balance.incoming)} sats arriving" }
+                    // All of it, so a refresh doesn't change it (E17).
+                    div { class: "balance", "{group(balance.total())} sats" }
+                    if !balance.parts().is_empty() {
+                        div { class: "muted", {balance.parts().join(", ")} }
                     }
-                    // Above the lower threshold, the status strip says more.
+                    // Out of round, but spendable. Above the lower
+                    // threshold, the status strip says more.
                     if let Some((waiting, 0)) = current.out_of_round && waiting > 0 {
-                        div { class: "muted", "{group(waiting)} sats of it wait for a refresh" }
+                        div { class: "muted", "{group(waiting)} sats of what's spendable wait for a refresh" }
                     }
                 }
             }

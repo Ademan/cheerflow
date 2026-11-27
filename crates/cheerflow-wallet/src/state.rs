@@ -67,13 +67,60 @@ pub fn group(n: u64) -> String {
     grouped
 }
 
-/// The wallet's balance, in sats.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The wallet's balance, in sats: Bark's fields, which never overlap, so
+/// each sat is in exactly one of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Balance {
     /// What can be spent now.
     pub spendable: u64,
+    /// Inputs to a round that hasn't completed: a refresh under way.
+    pub refreshing: u64,
     /// Lightning payments received but not yet claimed.
     pub incoming: u64,
+    /// Expired, or too deep to send, until refreshed.
+    pub needs_refresh: u64,
+    /// Boards waiting for confirmations.
+    pub boarding: u64,
+    /// Outgoing payments and offboards not yet complete.
+    pub sending: u64,
+    /// Exits committed on-chain, not yet claimed.
+    pub exiting: u64,
+}
+
+impl Balance {
+    /// Everything the wallet holds: the headline, so moving funds doesn't
+    /// change it (`phase-e-findings.md` E17).
+    pub fn total(&self) -> u64 {
+        self.spendable
+            + self.refreshing
+            + self.incoming
+            + self.needs_refresh
+            + self.boarding
+            + self.sending
+            + self.exiting
+    }
+
+    /// The breakdown under the headline, or nothing when it's all
+    /// spendable. Spendable comes first, even at 0; the rest only when not 0.
+    pub fn parts(&self) -> Vec<String> {
+        if self.total() == self.spendable {
+            return Vec::new();
+        }
+        let mut parts = vec![format!("{} immediately spendable", group(self.spendable))];
+        for (sats, what) in [
+            (self.refreshing, "refreshing"),
+            (self.incoming, "arriving by Lightning"),
+            (self.needs_refresh, "to be refreshed before it can be sent"),
+            (self.boarding, "confirming on-chain"),
+            (self.sending, "being sent"),
+            (self.exiting, "being withdrawn on-chain"),
+        ] {
+            if sats > 0 {
+                parts.push(format!("{} {what}", group(sats)));
+            }
+        }
+        parts
+    }
 }
 
 /// Something that happened, for Activity. Repeats are grouped into one,
@@ -486,6 +533,64 @@ mod tests {
         assert_eq!(group(999), "999");
         assert_eq!(group(1_000), "1,000");
         assert_eq!(group(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_balance() {
+        let before = Balance {
+            spendable: 21_000,
+            ..Balance::default()
+        };
+        assert_eq!(before.total(), 21_000);
+        assert!(before.parts().is_empty());
+
+        // The round has the whole balance: the headline doesn't move.
+        let during = Balance {
+            spendable: 0,
+            refreshing: 21_000,
+            ..Balance::default()
+        };
+        assert_eq!(during.total(), 21_000);
+        assert_eq!(
+            during.parts(),
+            ["0 immediately spendable", "21,000 refreshing"]
+        );
+    }
+
+    #[test]
+    fn breaks_down_every_part() {
+        let balance = Balance {
+            spendable: 1_000,
+            refreshing: 2_000,
+            incoming: 3_000,
+            needs_refresh: 4_000,
+            boarding: 5_000,
+            sending: 6_000,
+            exiting: 7_000,
+        };
+        assert_eq!(balance.total(), 28_000);
+        assert_eq!(
+            balance.parts(),
+            [
+                "1,000 immediately spendable",
+                "2,000 refreshing",
+                "3,000 arriving by Lightning",
+                "4,000 to be refreshed before it can be sent",
+                "5,000 confirming on-chain",
+                "6,000 being sent",
+                "7,000 being withdrawn on-chain",
+            ]
+        );
+        // Parts at 0 are left out.
+        let lightning = Balance {
+            spendable: 500,
+            incoming: 2_100,
+            ..Balance::default()
+        };
+        assert_eq!(
+            lightning.parts(),
+            ["500 immediately spendable", "2,100 arriving by Lightning"]
+        );
     }
 
     #[test]

@@ -924,7 +924,15 @@ async fn send_balance(
             risk.lock().unwrap().claiming = balance.claimable_lightning_receive.to_sat();
             let _ = updates.send(Update::Balance(Balance {
                 spendable: balance.spendable.to_sat(),
+                refreshing: balance.pending_in_round.to_sat(),
                 incoming: balance.claimable_lightning_receive.to_sat(),
+                needs_refresh: balance.needs_refresh.to_sat(),
+                boarding: balance.pending_board.to_sat(),
+                sending: (balance.pending_arkoor_send
+                    + balance.pending_lightning_send
+                    + balance.pending_offboard)
+                    .to_sat(),
+                exiting: balance.pending_exit.to_sat(),
             }));
         }
         Ok(Err(error)) => {
