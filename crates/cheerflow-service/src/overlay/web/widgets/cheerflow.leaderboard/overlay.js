@@ -24,9 +24,8 @@ const render = () => {
   const from = start();
   const now = cf.now();
   const donors = new Map();
-  let currency = null;
-  // Without a currency set (or before any rate), rank by sats.
-  const by = s.rank_by === "sats" || ![...cheers.values()].some((c) => c.local) ? "sats" : "local";
+  // In the streamer's currency; by sats if set so, or with no currency set.
+  const currency = Cheerflow.totalIn(s.rank_by, cf.streamer);
   for (const cheer of cheers.values()) {
     // Listed once paid in full, or expired short but at least the minimum
     // (browser-source.md §5.3); below the minimum only if the settings say.
@@ -37,9 +36,10 @@ const render = () => {
     for (const payment of cheer.payments) {
       if (!payment.counted || payment.at < from) continue;
       counted = true;
-      if (by === "sats") total += Number(payment.sats) || 0;
-      // Without an amount in my currency (no rate then), it can't be added up.
-      else if (payment.local) { total += Number(payment.local.value) || 0; currency = payment.local.currency; }
+      if (!currency) total += Number(payment.sats) || 0;
+      // Without an amount in my currency (no rate then, or another currency
+      // then), it can't be added up.
+      else if (payment.local && payment.local.currency === currency.code) total += Number(payment.local.value) || 0;
     }
     if (!counted) continue;
     const donor = donors.get(cheer.donor) || { total: 0, name: null, at: 0 };
@@ -51,14 +51,7 @@ const render = () => {
   }
   const top = [...donors.values()].sort((a, b) => b.total - a.total)
     .slice(0, Math.max(1, Number(s.count) || 5));
-  const format = (total) => {
-    if (by === "sats" || !currency) return `${Math.round(total).toLocaleString()} sats`;
-    try {
-      return new Intl.NumberFormat(undefined, { style: "currency", currency }).format(total);
-    } catch {
-      return `${total.toFixed(2)} ${currency}`;
-    }
-  };
+  const format = (total) => Cheerflow.formatTotal(total, currency);
   board.replaceChildren(...top.map((donor) => {
     const item = document.createElement("li");
     const name = document.createElement("span");
@@ -81,5 +74,6 @@ const subscribe = () => {
 };
 
 cf.onSettings(() => { subscribe(); render(); });
+cf.onStreamer(() => render());
 // Periods roll over, and cheers expire.
 setInterval(render, 30 * 1000);

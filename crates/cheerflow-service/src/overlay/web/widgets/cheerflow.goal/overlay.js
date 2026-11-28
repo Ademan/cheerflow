@@ -14,18 +14,17 @@ const start = () => Cheerflow.periodStart(cf.settings.period, {
   timezone: cf.hello && cf.hello.timezone, weekStart: Number(cf.settings.week_start), since: cf.settings.since,
 });
 
-// Without a currency set (or before any rate), count sats.
-const unit = () => (cf.settings.unit === "sats"
-  || ![...cheers.values()].some((c) => c.local) ? "sats" : "local");
-
-// What a payment adds: counted payments only, and below-min cheers only if
-// the settings say so (browser-source.md §5.3).
-const amountOf = (u) => (payment, cheer) => {
+// What a payment adds, in `currency` (null for sats): counted payments
+// only, and below-min cheers only if the settings say so
+// (browser-source.md §5.3).
+const amountOf = (currency) => (payment, cheer) => {
   if (!payment.counted) return 0;
   if (!cf.settings.include_below_min && Cheerflow.cheerState(cheer, cf.now()) === "below_min") return 0;
-  if (u === "sats") return Number(payment.sats) || 0;
-  // Without an amount in my currency (no rate then), it can't be added up.
-  return payment.local ? Number(payment.local.value) || 0 : 0;
+  if (!currency) return Number(payment.sats) || 0;
+  // Without an amount in my currency (no rate then, or another currency
+  // then), it can't be added up.
+  const local = payment.local;
+  return local && local.currency === currency.code ? Number(local.value) || 0 : 0;
 };
 
 const render = () => {
@@ -36,26 +35,19 @@ const render = () => {
   root.setProperty("--bar", s.bar_color);
   root.setProperty("--track", s.track_color);
   const from = start();
-  const u = unit();
-  const add = amountOf(u);
+  // In the streamer's currency, even with nothing counted yet; in sats if
+  // set so, or with no currency set.
+  const currency = Cheerflow.totalIn(s.unit, cf.streamer);
+  const add = amountOf(currency);
   let total = 0;
-  let currency = null;
   for (const cheer of cheers.values()) {
     for (const payment of cheer.payments) {
       if (payment.at < from) continue;
       total += add(payment, cheer);
-      if (payment.local) currency = payment.local.currency;
     }
   }
   const target = Math.max(0, Number(s.target) || 0);
-  const format = (n) => {
-    if (u === "sats" || !currency) return `${Math.round(n).toLocaleString()} sats`;
-    try {
-      return new Intl.NumberFormat(undefined, { style: "currency", currency }).format(n);
-    } catch {
-      return `${n.toFixed(2)} ${currency}`;
-    }
-  };
+  const format = (n) => Cheerflow.formatTotal(n, currency);
   Cheerflow.text(document.getElementById("title"), s.title);
   Cheerflow.text(document.getElementById("numbers"), `${format(total)} / ${format(target)}`);
   const share = target > 0 ? Math.min(1, total / target) : 0;
@@ -92,5 +84,6 @@ const subscribe = () => {
 };
 
 cf.onSettings(() => { subscribe(); render(); });
+cf.onStreamer(() => render());
 // Periods roll over, and cheers expire.
 setInterval(render, 30 * 1000);

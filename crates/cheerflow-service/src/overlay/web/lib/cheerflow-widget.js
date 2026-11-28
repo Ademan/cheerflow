@@ -249,6 +249,27 @@
       return `${Number(cheer.sats).toLocaleString()} sats`;
     },
 
+    /// A total for display: in `currency` ({ code, places }, as
+    /// `cf.streamer.currency`) with all its places, or in sats if null.
+    formatTotal(value, currency) {
+      if (!currency) return `${Math.round(value).toLocaleString()} sats`;
+      const places = Number(currency.places);
+      try {
+        return new Intl.NumberFormat(undefined, {
+          style: "currency", currency: currency.code, minimumFractionDigits: places, maximumFractionDigits: places,
+        }).format(value);
+      } catch {
+        return `${value.toFixed(places)} ${currency.code}`;
+      }
+    },
+
+    /// What a widget offering "my currency" or sats counts in: the
+    /// streamer's currency ({ code, places }), or null for sats, when it's
+    /// set to sats or the streamer has no currency.
+    totalIn(unit, streamer) {
+      return unit === "sats" ? null : (streamer && streamer.currency) || null;
+    },
+
     /// Fills `{name}`, `{amount}` and `{message}` in a template, as text.
     fill(template, values) {
       return String(template).replace(/\{(\w+)\}/g, (all, key) => (key in values ? values[key] : all));

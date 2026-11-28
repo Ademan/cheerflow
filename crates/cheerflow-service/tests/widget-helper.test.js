@@ -124,3 +124,16 @@ test("the streamer's currency, from hello and as it changes", async () => {
   assert.strictEqual(heard, null);
   assert.deepStrictEqual(cf.streamer, { currency: null });
 });
+
+test("totals are in the streamer's currency, even at zero", () => {
+  const usd = { currency: { code: "USD", places: 2 } };
+  assert.deepStrictEqual(Cheerflow.totalIn("local", usd), usd.currency);
+  assert.strictEqual(Cheerflow.totalIn("sats", usd), null);
+  assert.strictEqual(Cheerflow.totalIn("local", { currency: null }), null);
+  // The locale is the machine's; the places are the currency's.
+  assert.match(Cheerflow.formatTotal(0, usd.currency), /0\.00/);
+  assert.match(Cheerflow.formatTotal(3.5, usd.currency), /3\.50/);
+  assert.doesNotMatch(Cheerflow.formatTotal(1200, { code: "JPY", places: 0 }), /[.,]00/);
+  assert.match(Cheerflow.formatTotal(1.5, { code: "KWD", places: 3 }), /1\.500/);
+  assert.strictEqual(Cheerflow.formatTotal(3.5, null), `${(4).toLocaleString()} sats`);
+});
