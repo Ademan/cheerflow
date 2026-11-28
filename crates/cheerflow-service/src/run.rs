@@ -425,7 +425,7 @@ impl<R: Rates, S: Sink> Runner<R, S> {
         self.pipeline.set_streamer(new.streamer);
         self.delivery.settings.currency = new.settings.currency;
         if let Some(feeder) = &mut self.overlay {
-            feeder.settings.currency = new.settings.currency;
+            feeder.set_currency(new.settings.currency);
         }
         Ok(rejected)
     }

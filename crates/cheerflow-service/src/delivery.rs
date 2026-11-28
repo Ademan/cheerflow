@@ -172,7 +172,7 @@ pub fn identifier(salt: &[u8; 32], payer: &PublicKey) -> String {
 
 /// Decimal places for `currency`: its ISO 4217 minor units (2 if it has
 /// none).
-fn places(currency: Currency) -> u32 {
+pub(crate) fn places(currency: Currency) -> u32 {
     currency.minor_units().map_or(2, u32::from)
 }
 

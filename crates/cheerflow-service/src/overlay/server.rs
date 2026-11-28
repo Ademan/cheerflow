@@ -28,6 +28,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use bitcoin::hashes::{Hash, sha256};
+use cheerflow_proto::currency::Currency;
 use nostr::types::Timestamp;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -83,6 +84,14 @@ pub struct Status {
     pub accepting: bool,
 }
 
+/// The streamer's own settings that widgets need: sent to every page in
+/// `hello` and again, as a `streamer` message, when they change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Streamer {
+    /// The streamer's currency, if set: what "my currency" means.
+    pub currency: Option<Currency>,
+}
+
 /// What the overlay tells the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
@@ -109,6 +118,7 @@ struct Shared {
     settings_tokens: Mutex<HashMap<String, (String, Instant)>>,
     feed: watch::Receiver<i64>,
     status: watch::Receiver<Status>,
+    streamer: watch::Receiver<Streamer>,
     events: mpsc::Sender<Event>,
     next_page: Mutex<u64>,
     hosts: [String; 2],
@@ -116,11 +126,13 @@ struct Shared {
 
 impl Overlay {
     /// Binds `127.0.0.1:<port>` and starts serving. `feed` carries the
-    /// newest feed position; `status` whether the service accepts cheers.
+    /// newest feed position; `status` whether the service accepts cheers;
+    /// `streamer` the streamer's settings widgets need.
     pub async fn start(
         config: Config,
         feed: watch::Receiver<i64>,
         status: watch::Receiver<Status>,
+        streamer: watch::Receiver<Streamer>,
         events: mpsc::Sender<Event>,
     ) -> anyhow::Result<Overlay> {
         let listener = TcpListener::bind(("127.0.0.1", config.port))
@@ -142,6 +154,7 @@ impl Overlay {
             settings_tokens: Mutex::new(HashMap::new()),
             feed,
             status,
+            streamer,
             events,
             next_page: Mutex::new(0),
             hosts: [
@@ -717,6 +730,7 @@ async fn page(
         .context("no such widget")?;
     let mut status = shared.status.clone();
     let mut feed = shared.feed.clone();
+    let mut streamer = shared.streamer.clone();
     let mut hello = json!({
         "type": "hello",
         "protocol": PROTOCOL,
@@ -733,6 +747,7 @@ async fn page(
         "accepting": status.borrow_and_update().accepting,
         "preview_url": preview_url,
         "alert_age": shared.config.alert_age,
+        "streamer": streamer_value(*streamer.borrow_and_update()),
     });
     // A page that shows one-off things gets what it needs to catch up
     // (browser-source.md §5.4.2): the shown record, and for alerts the
@@ -828,6 +843,10 @@ async fn page(
                     None
                 };
                 send(&mut socket, &status_message(accepting, state)).await?;
+            }
+            Ok(()) = streamer.changed() => {
+                let value = streamer_value(*streamer.borrow_and_update());
+                send(&mut socket, &json!({ "type": "streamer", "streamer": value })).await?;
             }
             _ = ping.tick() => {
                 socket.send(Message::Ping(Bytes::new())).await?;
@@ -1205,6 +1224,15 @@ async fn run_hub(shared: Arc<Shared>, id: String, mut receiver: mpsc::Receiver<T
 
 /// A `status` message (`browser-source.md` §5.2); `alerts` for an alert
 /// page.
+/// The streamer's settings as pages get them: the currency with its
+/// decimal places, or null.
+fn streamer_value(streamer: Streamer) -> Value {
+    let currency = streamer.currency.map(
+        |currency| json!({ "code": currency.code(), "places": crate::delivery::places(currency) }),
+    );
+    json!({ "currency": currency })
+}
+
 fn status_message(accepting: bool, alerts: Option<AlertState>) -> Value {
     let mut message = json!({
         "type": "status",
@@ -1308,6 +1336,7 @@ mod tests {
         instance: Instance,
         feed: watch::Sender<i64>,
         status: watch::Sender<Status>,
+        streamer: watch::Sender<Streamer>,
         // Kept open, so the server can report.
         _events: mpsc::Receiver<Event>,
     }
@@ -1339,6 +1368,7 @@ mod tests {
             .unwrap();
         let (feed, feed_receiver) = watch::channel(0);
         let (status, status_receiver) = watch::channel(Status::default());
+        let (streamer, streamer_receiver) = watch::channel(Streamer::default());
         let (event_sender, events) = mpsc::channel(16);
         let config = Config {
             datadir: dir.clone(),
@@ -1346,15 +1376,22 @@ mod tests {
             port: 0,
             alert_age: 3600,
         };
-        let overlay = Overlay::start(config, feed_receiver, status_receiver, event_sender)
-            .await
-            .unwrap();
+        let overlay = Overlay::start(
+            config,
+            feed_receiver,
+            status_receiver,
+            streamer_receiver,
+            event_sender,
+        )
+        .await
+        .unwrap();
         Fixture {
             dir,
             overlay,
             instance,
             feed,
             status,
+            streamer,
             _events: events,
         }
     }
@@ -1724,6 +1761,37 @@ mod tests {
         // Accepting reaches pages of widgets with the status feed.
         f.status.send_replace(Status { accepting: true });
         assert_eq!(page.recv_type("status").await["accepting"], true);
+    }
+
+    #[tokio::test]
+    async fn every_page_gets_the_streamers_currency() {
+        let f = fixture("streamer").await;
+        let manifest = widgets::manifest("cheerflow.goal").unwrap().unwrap();
+        let goal = Instances::new(&f.dir)
+            .create("cheerflow.goal", "Goal", manifest.defaults)
+            .unwrap();
+        let origin = format!("http://{}", f.host());
+        let path = format!("/i/{}/{}/ws", goal.id, goal.token);
+        let mut page = Client::connect(f.overlay.addr, &f.host(), &path, &origin)
+            .await
+            .unwrap();
+        let hello = page.recv_type("hello").await;
+        assert_eq!(hello["streamer"], json!({ "currency": null }));
+        // Without the status feed, it still hears of a change.
+        let usd = json!({ "currency": { "code": "USD", "places": 2 } });
+        f.streamer.send_replace(Streamer {
+            currency: Currency::from_code("USD"),
+        });
+        assert_eq!(page.recv_type("streamer").await["streamer"], usd);
+        let mut later = Client::connect(f.overlay.addr, &f.host(), &path, &origin)
+            .await
+            .unwrap();
+        assert_eq!(later.recv_type("hello").await["streamer"], usd);
+        f.streamer.send_replace(Streamer {
+            currency: Currency::from_code("JPY"),
+        });
+        let jpy = later.recv_type("streamer").await;
+        assert_eq!(jpy["streamer"]["currency"]["places"], 0);
     }
 
     #[tokio::test]

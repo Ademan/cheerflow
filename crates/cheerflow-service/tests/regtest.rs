@@ -1035,7 +1035,7 @@ async fn the_service_runs() {
             salt: [5; 32],
         },
     };
-    let (feeder, mut feed, _) = cheerflow_service::overlay::Feeder::new(
+    let (feeder, receivers) = cheerflow_service::overlay::Feeder::new(
         Settings {
             currency: Some(cheerflow_proto::currency::Currency::from_code("USD").unwrap()),
             alert_age: ALERT_AGE,
@@ -1043,6 +1043,7 @@ async fn the_service_runs() {
         },
         0,
     );
+    let mut feed = receivers.feed;
     let running = tokio::spawn(run::run(
         service,
         service_keys.clone(),

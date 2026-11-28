@@ -341,7 +341,7 @@ pub async fn start_overlay(
 ) -> anyhow::Result<Overlays> {
     let ledger = datadir.join(LEDGER_FILE);
     let last = Store::open(&ledger)?.last_seq()?;
-    let (feeder, feed, status) = Feeder::new(settings, last);
+    let (feeder, receivers) = Feeder::new(settings, last);
     let (events, event_receiver) = mpsc::channel(32);
     let config = overlay_server::Config {
         datadir: datadir.to_owned(),
@@ -349,7 +349,14 @@ pub async fn start_overlay(
         port,
         alert_age: ALERT_AGE,
     };
-    let overlay = Overlay::start(config, feed, status, events).await?;
+    let overlay = Overlay::start(
+        config,
+        receivers.feed,
+        receivers.status,
+        receivers.streamer,
+        events,
+    )
+    .await?;
     Ok(Overlays {
         feeder,
         overlay,

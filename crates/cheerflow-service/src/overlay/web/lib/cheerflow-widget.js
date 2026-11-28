@@ -4,6 +4,7 @@
 //
 //   const cf = Cheerflow.overlay({ defaults: { ... } });
 //   cf.onSettings((settings) => ...);
+//   cf.onStreamer((streamer) => ...);                  // { currency: { code, places } | null }
 //   cf.onAlert(async (alert, settings, control) => { ...show it... });  // by the rules
 //   cf.subscribe({ since: 0 }, (cheer) => ...);        // each cheer's latest versions
 //   if (cf.due(key, seq, at)) { cf.shown(key, seq, at); ...celebrate... }
@@ -302,6 +303,8 @@
       checkScheme();
       const state = {
         hello: null, settings: merge(options.defaults, {}), status: null,
+        // The streamer's settings widgets need (§6.5): { currency }.
+        streamer: { currency: null },
         // The service's clock less this page's, in seconds (§5.4.1).
         offset: 0,
         // When this page connected, by the service's clock: what falls due
@@ -322,7 +325,13 @@
         state.connectedAt = Number(message.server_time);
         state.record = new Map(Object.entries(message.shown || {}).map(([key, v]) => [key, v.seq]));
         state.settings = merge(options.defaults, message.settings);
+        state.streamer = message.streamer || { currency: null };
+        emit("cf_streamer", state.streamer);
         emit("cf_settings", state.settings);
+      });
+      on("streamer", (message) => {
+        state.streamer = message.streamer || { currency: null };
+        emit("cf_streamer", state.streamer);
       });
       on("settings", (message) => {
         state.settings = merge(options.defaults, message.settings);
@@ -468,11 +477,15 @@
       const api = {
         get settings() { return state.settings; },
         get hello() { return state.hello; },
+        /// The streamer's settings widgets need: { currency: { code,
+        /// places } }, currency null if none is set.
+        get streamer() { return state.streamer; },
         /// The service's time now, in Unix seconds.
         now,
         due,
         shown,
         onSettings(fn) { on("cf_settings", fn); if (state.hello) fn(state.settings); },
+        onStreamer(fn) { on("cf_streamer", fn); if (state.hello) fn(state.streamer); },
         onStatus(fn) { on("status", fn); },
         onObs(fn) { on("obs", fn); },
         /// Shows alerts by the rules (§5.4.1), the streamer's shows and
@@ -505,6 +518,7 @@
         let pending = new Map();
         let counter = 0;
         const changeHandlers = [];
+        const streamerHandlers = [];
         const request = (message) => new Promise((ok, fail) => {
           const id = ++counter;
           pending.set(id, { ok, fail });
@@ -528,6 +542,8 @@
             get settings() { return merge(options.defaults, current.settings); },
             get revision() { return current.revision; },
             get hello() { return current; },
+            /// As for an overlay page: { currency: { code, places } | null }.
+            get streamer() { return current.streamer || { currency: null }; },
             previewUrl: message.preview_url,
             async save(settings) {
               const reply = await request({ type: "save", settings, revision: current.revision });
@@ -537,6 +553,7 @@
             async upload(file) { return (await request({ type: "upload", file })).asset; },
             async testAlert(sample = {}) { await request({ type: "test_alert", sample }); },
             onChange(fn) { changeHandlers.push(fn); },
+            onStreamer(fn) { streamerHandlers.push(fn); },
           };
           if (first) resolve(page);
         });
@@ -544,6 +561,11 @@
           if (!current) return;
           current = Object.assign({}, current, { settings: message.settings, revision: message.revision });
           for (const fn of changeHandlers) fn(merge(options.defaults, message.settings));
+        });
+        on("streamer", (message) => {
+          if (!current) return;
+          current = Object.assign({}, current, { streamer: message.streamer });
+          for (const fn of streamerHandlers) fn(current.streamer || { currency: null });
         });
         post({ type: "ready" });
       });

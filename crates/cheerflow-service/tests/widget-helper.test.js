@@ -107,3 +107,20 @@ test("live, catch-up, previews, shows and pause", async () => {
   assert.strictEqual(cf.due("goal/reached", 9, T0 + 12), true);
   assert.deepStrictEqual(shownPosts(), []);
 });
+
+test("the streamer's currency, from hello and as it changes", async () => {
+  const cf = Cheerflow.overlay({});
+  // The bus is the module's, and the test above left its overlay on it, so
+  // what's checked is the latest heard, not how often.
+  let heard;
+  cf.onStreamer((streamer) => { heard = streamer.currency && streamer.currency.code; });
+  assert.deepStrictEqual(cf.streamer, { currency: null });
+  deliver(hello({ streamer: { currency: { code: "USD", places: 2 } } }));
+  assert.strictEqual(heard, "USD");
+  assert.deepStrictEqual(cf.streamer.currency, { code: "USD", places: 2 });
+  deliver({ type: "streamer", streamer: { currency: { code: "JPY", places: 0 } } });
+  assert.strictEqual(heard, "JPY");
+  deliver({ type: "streamer", streamer: { currency: null } });
+  assert.strictEqual(heard, null);
+  assert.deepStrictEqual(cf.streamer, { currency: null });
+});
