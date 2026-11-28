@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
-# Checks a cheer page dx built for release, and puts its Content Security
-# Policy in it (`cheerflow-spa.md` §3.12), for the release build
-# (default.nix).
+# Finishes a cheer page dx built for release, for the release build
+# (default.nix): puts its Content Security Policy in it (`cheerflow-spa.md`
+# §3.12), drops dx's preload of its script, and checks it.
 #
-#   page policy  <network> <csp.txt>             # the policy, as one line
-#   page add-csp <page dir> <network> <csp.txt>  # insert it, then check
-#   page check   <page dir> <network> <csp.txt>  # check only
+#   page policy <network> <csp.txt>             # the policy, as one line
+#   page finish <page dir> <network> <csp.txt>  # edit the page, then check
+#   page check  <page dir> <network> <csp.txt>  # check only
 #
 # A static host may set no headers, so the policy goes in the page as a
 # <meta>, first in <head>, before anything it governs. Regtest's page also
 # reaches the stack's relay, over ws: on loopback.
 #
+# dx always preloads the page's script with <link rel="preload"
+# as="script">, but loads it as a module, which that preload doesn't match:
+# Firefox fetches it twice. The <script> is a few lines further on in a
+# page of about 1 kB, so the preload starts nothing sooner, and it goes.
+#
 # The check fails the build, rather than leaving a page that works but
 # isn't protected, or that won't load in a browser:
 #   - exactly one CSP <meta>, the first thing in <head>, and the network's
 #     policy;
+#   - no script preload;
 #   - no inline script, inline style, style attribute or event handler
 #     (the policy blocks them);
 #   - every asset the page names is there;
@@ -72,6 +78,8 @@ check_html() {
 	grep -q -i '<style' <<< "$html" && die "$page: an inline <style>, which the policy blocks"
 	grep -q -i -E '<[^>]+ style=' <<< "$html" && die "$page: a style attribute, which the policy blocks"
 	grep -q -i -E '<[^>]+ on[a-z]+=' <<< "$html" && die "$page: an event handler attribute, which the policy blocks"
+	grep -o -i '<link[^>]*>' <<< "$html" | grep -i 'preload' | grep -q -i 'as="\?script' \
+		&& die "$page: a script preload, which a module script doesn't use (fetched twice)"
 
 	local asset found=0
 	while read -r asset; do
@@ -129,10 +137,21 @@ check() {
 	echo "page: $1: ok ($2)" >&2
 }
 
-add_csp() {
+# dx's one script preload, exactly as dx 0.7.10 writes it; anything else
+# fails, so a dx that writes it differently is noticed.
+drop_preload() {
+	local page=$1
+	local link='<link rel="preload" as="script" href="[^"]*" crossorigin>'
+	[ "$(grep -o "$link" "$page" | wc -l)" -eq 1 ] \
+		|| die "$page: not exactly one script preload as dx 0.7.10 writes it"
+	sed -i "s|$link||" "$page"
+}
+
+finish() {
 	local dir=$1 network=$2 file=$3
 	local page=$dir/index.html
 	[ -f "$page" ] || die "$page: missing"
+	drop_preload "$page"
 	grep -q -i 'http-equiv="Content-Security-Policy"' "$page" && die "$page: already has a CSP <meta>"
 	[ "$(grep -c '<head>' "$page")" -eq 1 ] || die "$page: not exactly one line with <head>"
 	local tag
@@ -145,7 +164,7 @@ add_csp() {
 
 case "${1:-}" in
 	policy) [ $# -eq 3 ] || die "usage: page policy <network> <csp.txt>"; policy "$2" "$3" ;;
-	add-csp) [ $# -eq 4 ] || die "usage: page add-csp <page dir> <network> <csp.txt>"; add_csp "$2" "$3" "$4" ;;
+	finish) [ $# -eq 4 ] || die "usage: page finish <page dir> <network> <csp.txt>"; finish "$2" "$3" "$4" ;;
 	check) [ $# -eq 4 ] || die "usage: page check <page dir> <network> <csp.txt>"; check "$2" "$3" "$4" ;;
-	*) die "usage: page policy|add-csp|check …" ;;
+	*) die "usage: page policy|finish|check …" ;;
 esac

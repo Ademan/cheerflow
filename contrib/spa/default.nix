@@ -71,16 +71,17 @@ in pkgs.stdenv.mkDerivation {
 		runHook postBuild
 	'';
 
-	# Each page gets its network's CSP, first in <head>, and is checked
-	# (./page): the policy there once, nothing inline it would block, every
-	# asset and import present, and nothing the browser can't load. A page
-	# that fails the check fails the build.
+	# Each page gets its network's CSP, first in <head>, loses dx's script
+	# preload, and is checked (./page): the policy there once, no script
+	# preload, nothing inline it would block, every asset and import
+	# present, and nothing the browser can't load. A page that fails the
+	# check fails the build.
 	installPhase = ''
 		runHook preInstall
 		mkdir -p $out
 		for network in ${toString networks}; do
 			page="$TMPDIR/pages/$network"
-			bash ../../contrib/spa/page add-csp "$page" "$network" csp.txt
+			bash ../../contrib/spa/page finish "$page" "$network" csp.txt
 			cp -r "$page" "$out/$network"
 		done
 		(cd $out && find . -type f | LC_ALL=C sort | xargs sha256sum > $TMPDIR/SHA256SUMS)
