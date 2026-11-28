@@ -10,10 +10,11 @@
   <h1>Goal</h1>
   <form id="form">
     <label>Title <input name="title" type="text"></label>
-    <label>Target <input name="target" type="number" min="0" step="any"></label>
+    <label>Target <input name="target" type="number" min="0" step="1" aria-describedby="target-hint"></label>
     <label>In
-      <select name="unit"><option value="local">My currency</option><option value="sats">Sats</option></select>
+      <select name="unit" aria-describedby="target-hint"><option value="local">My currency</option><option value="sats">Sats</option></select>
     </label>
+    <p class="hint" id="target-hint"></p>
     <label>Counting
       <select name="period">
         <option value="day">Today</option>
