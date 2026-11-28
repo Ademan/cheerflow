@@ -1,30 +1,36 @@
 #!/usr/bin/env bash
-# The cheer page's Content Security Policy (`cheerflow-spa.md` §3.12), for
-# the release build (default.nix): put it in a page dx built, and check a
-# built page has it.
+# Checks a cheer page dx built for release, and puts its Content Security
+# Policy in it (`cheerflow-spa.md` §3.12), for the release build
+# (default.nix).
 #
-#   csp policy <network> <csp.txt>          # the policy, as one line
-#   csp add    <page dir> <network> <csp.txt>  # insert it, then check
-#   csp check  <page dir> <network> <csp.txt>  # check only
+#   page policy  <network> <csp.txt>             # the policy, as one line
+#   page add-csp <page dir> <network> <csp.txt>  # insert it, then check
+#   page check   <page dir> <network> <csp.txt>  # check only
 #
 # A static host may set no headers, so the policy goes in the page as a
 # <meta>, first in <head>, before anything it governs. Regtest's page also
 # reaches the stack's relay, over ws: on loopback.
 #
 # The check fails the build, rather than leaving a page that works but
-# isn't protected, or that the policy would break in the browser:
+# isn't protected, or that won't load in a browser:
 #   - exactly one CSP <meta>, the first thing in <head>, and the network's
 #     policy;
 #   - no inline script, inline style, style attribute or event handler
 #     (the policy blocks them);
-#   - every asset the page names is there.
+#   - every asset the page names is there;
+#   - every import in its JavaScript is a file that's there: no bare
+#     specifiers (a browser can't resolve them), no files left out;
+#   - its wasm imports only from JavaScript, nothing from "env": that's a
+#     C function the linker didn't find (secp256k1-sys built without a
+#     wasm C compiler), which no browser can supply. Needs wasm-dis
+#     (binaryen).
 #
 # dx is pinned (tools.nix), so its output changes only with a deliberate
-# upgrade: run `csp check` on the new output then too.
+# upgrade: run `page check` on the new output then too.
 
 set -euo pipefail
 
-die() { echo "csp: $*" >&2; exit 1; }
+die() { echo "page: $*" >&2; exit 1; }
 
 policy() {
 	local network=$1 file=$2
@@ -40,7 +46,7 @@ policy() {
 
 meta() { printf '<meta http-equiv="Content-Security-Policy" content="%s">' "$1"; }
 
-check() {
+check_html() {
 	local dir=$1 network=$2 file=$3
 	local page=$dir/index.html
 	[ -f "$page" ] || die "$page: missing"
@@ -74,10 +80,56 @@ check() {
 		[ -f "$dir/assets/$asset" ] || die "$page: names assets/$asset, which isn't there"
 	done < <(grep -o -E '/(\./)?assets/[^"]+' <<< "$html" | sed -E 's|^/(\./)?assets/||' | sort -u)
 	[ "$found" -gt 0 ] || die "$page: names no assets; the page wouldn't load"
-	echo "csp: $page: ok ($network)" >&2
 }
 
-add() {
+# Every module a script imports, statically or dynamically, is a file in
+# the page. `x.from("…")` and the like aren't imports.
+check_js() {
+	local dir=$1 js specifier target
+	for js in "$dir"/assets/*.js; do
+		[ -f "$js" ] || continue
+		while read -r specifier; do
+			[ -n "$specifier" ] || continue
+			case $specifier in
+				/*) target=$dir/${specifier#/} ;;
+				./* | ../*) target=$(dirname "$js")/$specifier ;;
+				*) die "$js: imports \"$specifier\", a bare specifier no browser can resolve" ;;
+			esac
+			[ -f "$target" ] || die "$js: imports $specifier, which isn't in the page"
+		done < <({ grep -o -E '(^|[^.[:alnum:]_$])(from|import)[[:space:]]*\(?[[:space:]]*["'\''][^"'\'']+["'\'']' "$js" || true; } \
+			| sed -E 's/^.*["'\'']([^"'\'']+)["'\'']$/\1/' | sort -u)
+	done
+}
+
+# A wasm module's imports are its JavaScript's: wasm-bindgen's glue
+# ("./<name>_bg.js", "wbg", "__wbindgen_placeholder__"). Anything else,
+# "env" above all, is something no browser will supply.
+check_wasm() {
+	local dir=$1 wasm module
+	command -v wasm-dis > /dev/null || die "wasm-dis (binaryen) isn't on PATH"
+	for wasm in "$dir"/assets/*.wasm; do
+		[ -f "$wasm" ] || continue
+		while read -r module; do
+			case $module in
+				./* | wbg | __wbindgen_placeholder__) ;;
+				*)
+					local names
+					names=$(wasm-dis "$wasm" | grep -o -E "\(import \"$module\" \"[^\"]+\"" | sed -E 's/.* "([^"]+)"$/\1/' | head -5 | paste -sd ' ')
+					die "$wasm: imports from \"$module\" ($names…), which no browser supplies"
+					;;
+			esac
+		done < <(wasm-dis "$wasm" | { grep -o -E '^ *\(import "[^"]+"' || true; } | sed -E 's/^ *\(import "([^"]+)"$/\1/' | sort -u)
+	done
+}
+
+check() {
+	check_html "$@"
+	check_js "$1"
+	check_wasm "$1"
+	echo "page: $1: ok ($2)" >&2
+}
+
+add_csp() {
 	local dir=$1 network=$2 file=$3
 	local page=$dir/index.html
 	[ -f "$page" ] || die "$page: missing"
@@ -92,8 +144,8 @@ add() {
 }
 
 case "${1:-}" in
-	policy) [ $# -eq 3 ] || die "usage: csp policy <network> <csp.txt>"; policy "$2" "$3" ;;
-	add) [ $# -eq 4 ] || die "usage: csp add <page dir> <network> <csp.txt>"; add "$2" "$3" "$4" ;;
-	check) [ $# -eq 4 ] || die "usage: csp check <page dir> <network> <csp.txt>"; check "$2" "$3" "$4" ;;
-	*) die "usage: csp policy|add|check …" ;;
+	policy) [ $# -eq 3 ] || die "usage: page policy <network> <csp.txt>"; policy "$2" "$3" ;;
+	add-csp) [ $# -eq 4 ] || die "usage: page add-csp <page dir> <network> <csp.txt>"; add_csp "$2" "$3" "$4" ;;
+	check) [ $# -eq 4 ] || die "usage: page check <page dir> <network> <csp.txt>"; check "$2" "$3" "$4" ;;
+	*) die "usage: page policy|add-csp|check …" ;;
 esac

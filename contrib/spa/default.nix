@@ -36,7 +36,13 @@ in pkgs.stdenv.mkDerivation {
 		tools.wasm-pack
 		tools.binaryen
 		tools.esbuild
+		tools.clang
+		tools.llvm
 	];
+
+	# libsecp256k1's C, for the page's wasm (tools.nix).
+	env.CC_wasm32_unknown_unknown = "${tools.clang}/bin/clang";
+	env.AR_wasm32_unknown_unknown = "${tools.llvm}/bin/llvm-ar";
 
 	buildPhase = ''
 		runHook preBuild
@@ -46,7 +52,17 @@ in pkgs.stdenv.mkDerivation {
 		export CHEERFLOW_SOURCE=${rev}
 		cd crates/cheerflow-spa
 		for network in ${toString networks}; do
-			CHEERFLOW_NETWORK=$network dx build --release --platform web
+			# dx reports some failures only in its log, and exits 0: when
+			# esbuild fails, it ships the JavaScript unbundled, missing the
+			# files it imports. Any ERROR in its log fails the build.
+			log="$TMPDIR/dx-$network.log"
+			CHEERFLOW_NETWORK=$network dx build --release --platform web 2>&1 | tee "$log"
+			[ "''${PIPESTATUS[0]}" -eq 0 ]
+			if grep -E -q '^ *[0-9.]+s +ERROR ' "$log"; then
+				echo "dx logged an error building the $network page:" >&2
+				grep -E '^ *[0-9.]+s +ERROR ' "$log" >&2
+				exit 1
+			fi
 			mkdir -p "$TMPDIR/pages"
 			cp -r ../../target/dx/cheerflow-spa/release/web/public "$TMPDIR/pages/$network"
 			# One build's assets mustn't linger into the next.
@@ -55,15 +71,16 @@ in pkgs.stdenv.mkDerivation {
 		runHook postBuild
 	'';
 
-	# Each page gets its network's CSP, first in <head> (./csp), and is
-	# checked: the policy there once, nothing inline it would block, every
-	# asset present. A page that fails the check fails the build.
+	# Each page gets its network's CSP, first in <head>, and is checked
+	# (./page): the policy there once, nothing inline it would block, every
+	# asset and import present, and nothing the browser can't load. A page
+	# that fails the check fails the build.
 	installPhase = ''
 		runHook preInstall
 		mkdir -p $out
 		for network in ${toString networks}; do
 			page="$TMPDIR/pages/$network"
-			bash ../../contrib/spa/csp add "$page" "$network" csp.txt
+			bash ../../contrib/spa/page add-csp "$page" "$network" csp.txt
 			cp -r "$page" "$out/$network"
 		done
 		(cd $out && find . -type f | LC_ALL=C sort | xargs sha256sum > $TMPDIR/SHA256SUMS)

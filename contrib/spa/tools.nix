@@ -12,6 +12,13 @@
 #
 # esbuild, which dx minifies JavaScript with, is nixpkgs' 0.27.2 (dx 0.7.10
 # downloads 0.27.3 when allowed to), as nixpkgs' own dx uses.
+#
+# clang and llvm-ar compile C for wasm32: secp256k1-sys builds libsecp256k1
+# from C. stdenv's gcc can't target wasm, and without them the linker leaves
+# libsecp256k1's functions as imports from "env", which no browser can
+# satisfy. clang is unwrapped: Nix's wrapper adds flags for the build
+# machine. Unwrapped, it still finds its own headers (its resource dir is
+# its `lib` output).
 let
 	nixpkgs = builtins.fetchTree {
 		type = "tarball";
@@ -55,4 +62,6 @@ let
 in {
 	inherit pkgs wasm-bindgen-cli dioxus-cli;
 	inherit (pkgs) rustc cargo lld wasm-pack binaryen esbuild;
+	clang = pkgs.llvmPackages.clang-unwrapped;
+	inherit (pkgs.llvmPackages) llvm;
 }
