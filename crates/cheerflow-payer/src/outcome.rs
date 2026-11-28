@@ -57,6 +57,15 @@ impl Outcome {
         self.status == Some(ReceiptStatus::Accepted)
     }
 
+    /// Whether `ack`, added to `before`, is what makes the cheer accepted:
+    /// when the page clears the form's message (`cheerflow-spa.md` §3.9).
+    pub fn accepts(before: &[Acknowledgement], ack: &Acknowledgement) -> bool {
+        let accepted = |acks: &[Acknowledgement]| Outcome::of(acks).is_some_and(|o| o.accepted());
+        let mut after = before.to_vec();
+        after.push(ack.clone());
+        !accepted(before) && accepted(&after)
+    }
+
     /// What is left to pay of `amount`, the invoiced amount.
     pub fn remaining(&self, amount: Sats) -> Sats {
         Sats::new(amount.get().saturating_sub(self.total.get())).expect("below the amount")
@@ -258,6 +267,19 @@ mod tests {
         assert_eq!(outcome.problems.len(), 1);
         assert_eq!(outcome.received(), 2_105);
         assert_eq!(outcome.total.get(), 2_100);
+    }
+
+    #[test]
+    fn only_the_first_acceptance_accepts() {
+        let short = ack(100, vec![ark(1_000, 1, true)], ReceiptStatus::BelowMin);
+        let full = ack(
+            200,
+            vec![ark(1_000, 1, true), ark(1_100, 2, true)],
+            ReceiptStatus::Accepted,
+        );
+        assert!(!Outcome::accepts(&[], &short));
+        assert!(Outcome::accepts(std::slice::from_ref(&short), &full));
+        assert!(!Outcome::accepts(&[short, full.clone()], &full));
     }
 
     #[test]

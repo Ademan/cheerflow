@@ -180,7 +180,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
             Ok(amount) => amount,
             Err(error) => return problem.set(Some(error.to_string())),
         };
-        let (name, message) = match form::check_text(&endpoint, &name.read(), &message.read()) {
+        let (name, text) = match form::check_text(&endpoint, &name.read(), &message.read()) {
             Ok(text) => text,
             Err(error) => return problem.set(Some(error.to_string())),
         };
@@ -224,7 +224,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
             let new = Draft {
                 amount,
                 name,
-                message,
+                message: text,
                 live_event,
             };
             draft.set(Some(new.clone()));
@@ -235,6 +235,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
                     acknowledgements,
                     progress,
                     history,
+                    message,
                 };
                 run(endpoint, event, new, clock, rates, signals).await;
             });
@@ -289,6 +290,7 @@ fn Cheer(link: Link, clock: Clock, resolved: Resolved) -> Element {
                 acknowledgements,
                 progress,
                 history,
+                message,
             };
             run(endpoint, event, again, clock, rates, signals).await;
         });
@@ -425,6 +427,8 @@ struct Signals {
     acknowledgements: Signal<Vec<Acknowledgement>>,
     progress: Signal<Option<Progress>>,
     history: Signal<History>,
+    /// The form's message, cleared once the cheer is accepted.
+    message: Signal<String>,
 }
 
 /// Sends the request, mining when the endpoint or the service asks, and
@@ -443,6 +447,7 @@ async fn run(
         mut acknowledgements,
         progress,
         history,
+        mut message,
     } = signals;
     let mut miner = WorkerMiner::new(progress);
     let mut bits = None;
@@ -519,7 +524,14 @@ async fn run(
                                 entry.add_acknowledgement(&ack);
                             }
                         });
+                        let accepts = Outcome::accepts(&acknowledgements.peek(), &ack);
                         acknowledgements.write().push(ack);
+                        // Paid in full: the message was this cheer's, so it
+                        // goes, and isn't sent twice by mistake. The name
+                        // and amount stay, for another (§3.9).
+                        if accepts {
+                            message.set(String::new());
+                        }
                     }
                 }
             }
