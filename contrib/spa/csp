@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# The cheer page's Content Security Policy (`cheerflow-spa.md` §3.12), for
+# the release build (default.nix): put it in a page dx built, and check a
+# built page has it.
+#
+#   csp policy <network> <csp.txt>          # the policy, as one line
+#   csp add    <page dir> <network> <csp.txt>  # insert it, then check
+#   csp check  <page dir> <network> <csp.txt>  # check only
+#
+# A static host may set no headers, so the policy goes in the page as a
+# <meta>, first in <head>, before anything it governs. Regtest's page also
+# reaches the stack's relay, over ws: on loopback.
+#
+# The check fails the build, rather than leaving a page that works but
+# isn't protected, or that the policy would break in the browser:
+#   - exactly one CSP <meta>, the first thing in <head>, and the network's
+#     policy;
+#   - no inline script, inline style, style attribute or event handler
+#     (the policy blocks them);
+#   - every asset the page names is there.
+#
+# dx is pinned (tools.nix), so its output changes only with a deliberate
+# upgrade: run `csp check` on the new output then too.
+
+set -euo pipefail
+
+die() { echo "csp: $*" >&2; exit 1; }
+
+policy() {
+	local network=$1 file=$2
+	[ -f "$file" ] || die "no policy file $file"
+	local lines
+	if [ "$network" = regtest ]; then
+		lines=$(sed '/^connect-src /s|$| ws://127.0.0.1:* ws://localhost:*|' "$file")
+	else
+		lines=$(cat "$file")
+	fi
+	printf '%s\n' "$lines" | paste -sd ';' | sed 's/;/; /g'
+}
+
+meta() { printf '<meta http-equiv="Content-Security-Policy" content="%s">' "$1"; }
+
+check() {
+	local dir=$1 network=$2 file=$3
+	local page=$dir/index.html
+	[ -f "$page" ] || die "$page: missing"
+	local expected
+	expected=$(meta "$(policy "$network" "$file")")
+	# One line, whitespace runs as one space, so tags split across lines
+	# still match.
+	local html
+	html=$(tr '\n\t' '  ' < "$page" | tr -s ' ')
+
+	local count
+	count=$({ grep -o -i 'http-equiv="Content-Security-Policy"' <<< "$html" || true; } | wc -l)
+	[ "$count" -eq 1 ] || die "$page: $count CSP <meta> tags, not 1"
+	grep -q -i '<head>' <<< "$html" || die "$page: no <head>"
+	local first
+	first=$(sed 's/^.*<[Hh][Ee][Aa][Dd]> *//' <<< "$html")
+	[ "${first:0:${#expected}}" = "$expected" ] \
+		|| die "$page: the first thing in <head> isn't the $network policy's <meta>"
+
+	if grep -o -i '<script[^>]*>' <<< "$html" | grep -q -i -v ' src='; then
+		die "$page: an inline <script>, which the policy blocks"
+	fi
+	grep -q -i '<style' <<< "$html" && die "$page: an inline <style>, which the policy blocks"
+	grep -q -i -E '<[^>]+ style=' <<< "$html" && die "$page: a style attribute, which the policy blocks"
+	grep -q -i -E '<[^>]+ on[a-z]+=' <<< "$html" && die "$page: an event handler attribute, which the policy blocks"
+
+	local asset found=0
+	while read -r asset; do
+		[ -n "$asset" ] || continue
+		found=$((found + 1))
+		[ -f "$dir/assets/$asset" ] || die "$page: names assets/$asset, which isn't there"
+	done < <(grep -o -E '/(\./)?assets/[^"]+' <<< "$html" | sed -E 's|^/(\./)?assets/||' | sort -u)
+	[ "$found" -gt 0 ] || die "$page: names no assets; the page wouldn't load"
+	echo "csp: $page: ok ($network)" >&2
+}
+
+add() {
+	local dir=$1 network=$2 file=$3
+	local page=$dir/index.html
+	[ -f "$page" ] || die "$page: missing"
+	grep -q -i 'http-equiv="Content-Security-Policy"' "$page" && die "$page: already has a CSP <meta>"
+	[ "$(grep -c '<head>' "$page")" -eq 1 ] || die "$page: not exactly one line with <head>"
+	local tag
+	tag=$(meta "$(policy "$network" "$file")")
+	# The policy has no | or &, which sed would treat specially.
+	case $tag in *'|'* | *'&'*) die "the policy has | or &";; esac
+	sed -i "s|<head>|<head>\n        $tag|" "$page"
+	check "$dir" "$network" "$file"
+}
+
+case "${1:-}" in
+	policy) [ $# -eq 3 ] || die "usage: csp policy <network> <csp.txt>"; policy "$2" "$3" ;;
+	add) [ $# -eq 4 ] || die "usage: csp add <page dir> <network> <csp.txt>"; add "$2" "$3" "$4" ;;
+	check) [ $# -eq 4 ] || die "usage: csp check <page dir> <network> <csp.txt>"; check "$2" "$3" "$4" ;;
+	*) die "usage: csp policy|add|check …" ;;
+esac

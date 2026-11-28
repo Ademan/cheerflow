@@ -55,22 +55,15 @@ in pkgs.stdenv.mkDerivation {
 		runHook postBuild
 	'';
 
-	# The CSP goes in each page's <head>, first, as a <meta>: a static host
-	# may set no headers. Regtest's page also reaches the stack's relay, over
-	# ws: on loopback.
+	# Each page gets its network's CSP, first in <head> (./csp), and is
+	# checked: the policy there once, nothing inline it would block, every
+	# asset present. A page that fails the check fails the build.
 	installPhase = ''
 		runHook preInstall
 		mkdir -p $out
 		for network in ${toString networks}; do
-			if [ "$network" = regtest ]; then
-				policy=$(sed '/^connect-src /s|$| ws://127.0.0.1:* ws://localhost:*|' csp.txt)
-			else
-				policy=$(cat csp.txt)
-			fi
-			policy=$(printf '%s\n' "$policy" | paste -sd ';' | sed 's/;/; /g')
 			page="$TMPDIR/pages/$network"
-			grep -q '<head>' "$page/index.html"
-			sed -i "s|<head>|<head>\n        <meta http-equiv=\"Content-Security-Policy\" content=\"$policy\">|" "$page/index.html"
+			bash ../../contrib/spa/csp add "$page" "$network" csp.txt
 			cp -r "$page" "$out/$network"
 		done
 		(cd $out && find . -type f | LC_ALL=C sort | xargs sha256sum > $TMPDIR/SHA256SUMS)
