@@ -330,3 +330,164 @@ async fn restore_needs_keys_derived_after_the_backup() {
     eprintln!("restored, keys stored before the first sync: {received} sat");
     assert_eq!(received, 21_000);
 }
+
+/// The journal the proposal adds (§3b): the full encoding of every VTXO the
+/// wallet holds as spendable, appended as it appears. Kept in memory here; a
+/// file in the backup folder in the service.
+#[derive(Default)]
+struct Journal {
+    seen: std::collections::HashSet<ark::VtxoId>,
+    entries: Vec<Vec<u8>>,
+}
+
+impl Journal {
+    /// Appends the wallet's spendable VTXOs it hasn't seen, read from the
+    /// wallet's database with a connection of its own, as the service would.
+    async fn record(&mut self, wallet: &Wallet, db: &SqliteClient) {
+        use ark::encode::ProtocolEncoding;
+        for vtxo in wallet.spendable_vtxos().await.unwrap() {
+            let id = vtxo.vtxo.id();
+            if self.seen.insert(id) {
+                let full = db.get_full_vtxo(id).await.unwrap().unwrap();
+                self.entries.push(full.serialize());
+            }
+        }
+    }
+
+    fn vtxos(&self) -> Vec<ark::Vtxo<ark::vtxo::Full>> {
+        use ark::encode::ProtocolEncoding;
+        self.entries
+            .iter()
+            .map(|bytes| ark::Vtxo::deserialize(bytes).unwrap())
+            .collect()
+    }
+}
+
+/// The proposal's restore (§3b): a snapshot, then every journalled VTXO
+/// imported in the state the server reports, then the snapshot's spendable
+/// VTXOs asked about, then a sync. Everything the live wallet held after the
+/// snapshot comes back: an Ark payment to a key derived after it, a Lightning
+/// claim, an arkoor send's change and a refresh's outputs.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn restore_with_journal_gets_everything_back() {
+    let dir = TempDir::new("restore-journal");
+    let mnemonic = bip39::Mnemonic::generate(12).unwrap();
+    let live = dir.0.join("live");
+    let wallet = open(&live, &mnemonic, true).await;
+    let reader = SqliteClient::open(live.join("db.sqlite")).unwrap();
+    let mut journal = Journal::default();
+
+    let early = wallet.new_address().await.unwrap().to_string();
+    pay_ark(&early, 10_000);
+    assert_eq!(sync_until(&wallet, 10_000, 30).await, 10_000);
+    let snapshot = dir.0.join("backup.sqlite");
+    backup(&live, &snapshot);
+    journal.record(&wallet, &reader).await;
+
+    let (later, index) = wallet.new_address_with_index().await.unwrap();
+    eprintln!("live: paying key {index}, derived after the backup");
+    pay_ark(&later.to_string(), 21_000);
+    assert_eq!(sync_until(&wallet, 31_000, 30).await, 31_000);
+    journal.record(&wallet, &reader).await;
+
+    let invoice = wallet
+        .bolt11_invoice(
+            Amount::from_sat(30_000),
+            Some("journal test".to_owned()),
+            None,
+        )
+        .await
+        .unwrap()
+        .to_string();
+    let paying = std::thread::spawn(move || {
+        let _turn = PAYER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        script(&["pay-invoice", &invoice])
+            .stdout(Stdio::null())
+            .status()
+            .unwrap()
+    });
+    assert_eq!(sync_until(&wallet, 61_000, 60).await, 61_000);
+    assert!(paying.join().unwrap().success());
+    journal.record(&wallet, &reader).await;
+
+    wallet
+        .send_arkoor_payment(&payer_address(), Amount::from_sat(5_000))
+        .await
+        .unwrap();
+    let after_send = spendable(&wallet).await;
+    eprintln!("live: {after_send} sat after sending 5000");
+    journal.record(&wallet, &reader).await;
+
+    let vtxos = wallet.spendable_vtxos().await.unwrap();
+    let refreshing = {
+        let wallet = wallet.clone();
+        tokio::spawn(async move { wallet.refresh_vtxos(vtxos).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !refreshing.is_finished() {
+        assert!(Instant::now() < deadline, "the refresh didn't join a round");
+        script(&["round"]).stdout(Stdio::null()).status().unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    refreshing.await.unwrap().unwrap();
+    script(&["mine", "6"])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    let live_end = sync_until(&wallet, after_send, 60).await;
+    journal.record(&wallet, &reader).await;
+    let live_ids: std::collections::HashSet<_> = wallet
+        .spendable_vtxos()
+        .await
+        .unwrap()
+        .iter()
+        .map(|vtxo| vtxo.vtxo.id())
+        .collect();
+    eprintln!(
+        "live: {live_end} sat in {} VTXOs; the journal has {} entries, {} bytes ({:?})",
+        live_ids.len(),
+        journal.entries.len(),
+        journal.entries.iter().map(Vec::len).sum::<usize>(),
+        journal.entries.iter().map(Vec::len).collect::<Vec<_>>()
+    );
+    let (_, live_next) = wallet.peek_next_keypair().await.unwrap();
+    drop(wallet);
+
+    let restored_dir = dir.0.join("restored");
+    restore(&snapshot, &restored_dir);
+    let restored = open(&restored_dir, &mnemonic, false).await;
+    let imported = restored
+        .import_vtxos(&journal.vtxos(), bark::ImportVtxoArgs::default())
+        .await
+        .unwrap();
+    eprintln!(
+        "restored: imported or already held {} VTXOs",
+        imported.len()
+    );
+    for vtxo in restored.spendable_vtxos().await.unwrap() {
+        restored
+            .trust_and_adopt_server_vtxo_status(vtxo.vtxo.id())
+            .await
+            .unwrap();
+    }
+    let found = sync_until(&restored, live_end, 30).await;
+    let restored_ids: std::collections::HashSet<_> = restored
+        .spendable_vtxos()
+        .await
+        .unwrap()
+        .iter()
+        .map(|vtxo| vtxo.vtxo.id())
+        .collect();
+    eprintln!("restored with the journal: {found} sat");
+    assert_eq!(found, live_end);
+    assert_eq!(restored_ids, live_ids, "the same VTXOs as the live wallet");
+
+    // The import stored the keys of the VTXOs it found, and those below
+    // them, so the next key is past every key that holds funds. Keys the live
+    // wallet derived and nothing was paid to may be issued again.
+    let (_, next) = restored.peek_next_keypair().await.unwrap();
+    eprintln!("restored: the next key is {next}; the live wallet's was {live_next}");
+}
