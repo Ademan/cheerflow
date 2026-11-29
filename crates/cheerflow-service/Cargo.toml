@@ -12,6 +12,7 @@ ark-lib = { workspace = true }
 bark-wallet = { workspace = true, features = ["onchain-bdk"] }
 bip39 = { workspace = true }
 bitcoin = { workspace = true }
+chacha20-poly1305 = { workspace = true }
 dirs = { workspace = true }
 lightning-invoice = { workspace = true }
 nostr = { workspace = true }
@@ -19,6 +20,7 @@ nostr-sdk = { workspace = true }
 reqwest = { workspace = true }
 rusqlite = { workspace = true }
 serde_json = { workspace = true }
+tar = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time", "net", "io-util"] }
 
 [dev-dependencies]

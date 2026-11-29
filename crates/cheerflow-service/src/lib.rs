@@ -1,3 +1,4 @@
+pub mod backup;
 pub mod credit;
 pub mod delivery;
 pub mod endpoints;

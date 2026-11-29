@@ -1,7 +1,7 @@
 //! Keys derived from the wallet's seed (`cheerflow-wallet.md` §3.1, item
-//! 2): the service key, the Streamlabs identifier salt and, in the pilot's
-//! default mode, the streamer's identity key. The paths are tentative, to
-//! revisit before any real funds.
+//! 2): the service key, the Streamlabs identifier salt, the backup key and,
+//! in the pilot's default mode, the streamer's identity key. The paths are
+//! tentative, to revisit before any real funds.
 
 use bitcoin::Network;
 use bitcoin::bip32::{ChildNumber, Xpriv};
@@ -15,6 +15,7 @@ pub const PURPOSE: u32 = 151_837_836;
 /// The role level under an account.
 const SERVICE_ROLE: u32 = 0;
 const SALT_ROLE: u32 = 2;
+const BACKUP_ROLE: u32 = 3;
 
 /// NIP-06's path prefix: `m/44'/1237'`.
 const NIP06_PURPOSE: u32 = 44;
@@ -28,6 +29,9 @@ pub struct Derived {
     /// The private key at `m / P' / coin' / account' / 2'`, used only as a
     /// salt.
     pub salt: [u8; 32],
+    /// The private key at `m / P' / coin' / account' / 3'`, the key backups
+    /// are encrypted with ([`crate::backup`]).
+    pub backup: [u8; 32],
     /// NIP-06's `m/44'/1237'/account'/0/0`, for a streamer with no Nostr
     /// identity of their own yet.
     pub identity: Keys,
@@ -54,6 +58,7 @@ pub fn derive(
 
     let service = at(&[&base[..], &[hardened(SERVICE_ROLE)?, hardened(rotation)?]].concat())?;
     let salt = at(&[&base[..], &[hardened(SALT_ROLE)?]].concat())?;
+    let backup = at(&[&base[..], &[hardened(BACKUP_ROLE)?]].concat())?;
     let identity = at(&[
         hardened(NIP06_PURPOSE)?,
         hardened(NIP06_COIN)?,
@@ -64,6 +69,7 @@ pub fn derive(
     Ok(Derived {
         service: keys(service)?,
         salt,
+        backup,
         identity: keys(identity)?,
     })
 }
@@ -124,10 +130,25 @@ mod tests {
 
         let derived = derive(&m, Network::Signet, 0, 0).unwrap();
         assert_ne!(derived.salt, derived.service.secret_key().secret_bytes());
+        assert_ne!(derived.backup, derived.salt);
+        assert_ne!(derived.backup, derived.service.secret_key().secret_bytes());
         // The salt doesn't depend on the rotation.
         assert_eq!(
             derived.salt,
             derive(&m, Network::Signet, 0, 1).unwrap().salt
+        );
+        // Nor does the backup key, but the account and network do.
+        assert_eq!(
+            derived.backup,
+            derive(&m, Network::Signet, 0, 1).unwrap().backup
+        );
+        assert_ne!(
+            derived.backup,
+            derive(&m, Network::Signet, 1, 0).unwrap().backup
+        );
+        assert_ne!(
+            derived.backup,
+            derive(&m, Network::Bitcoin, 0, 0).unwrap().backup
         );
         assert_ne!(derived.identity.public_key(), signet);
     }
