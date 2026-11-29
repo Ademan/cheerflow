@@ -491,3 +491,314 @@ async fn restore_with_journal_gets_everything_back() {
     let (_, next) = restored.peek_next_keypair().await.unwrap();
     eprintln!("restored: the next key is {next}; the live wallet's was {live_next}");
 }
+
+// Restoring the service: the ledger from a backup, Bark from the words.
+
+/// A BTC request for `sats` in `ledger`, answered with `ark` or `bolt11`, as
+/// the service records one. Returns the request id.
+fn record_request(
+    ledger: &mut cheerflow_service::ledger::Ledger,
+    sats: u64,
+    ark: Option<String>,
+    bolt11: Option<cheerflow_proto::reply::Bolt11>,
+) -> String {
+    use cheerflow_proto::amount::{Amount as RequestAmount, Sats};
+    use cheerflow_proto::reply::{ArkDestination, Invoice, Reply};
+    use cheerflow_proto::request::{ReceivedRequest, Request};
+    use nostr::event::Kind;
+    use nostr::key::Keys;
+    use nostr::nips::nip01::Coordinate;
+    use nostr::types::{RelayUrl, Timestamp};
+
+    let request = Request {
+        payer: Keys::generate().public_key(),
+        created_at: Timestamp::now(),
+        service: Keys::generate().public_key(),
+        endpoint: Coordinate::new(Kind::from_u16(32842), Keys::generate().public_key())
+            .identifier("main"),
+        reply_key: Keys::generate().public_key(),
+        amount: RequestAmount::Btc(Sats::new(sats).unwrap()),
+        name: None,
+        live_event: None,
+        message: String::new(),
+    };
+    let rumor = request.to_rumor();
+    let received = ReceivedRequest {
+        id: rumor.compute_id(),
+        request,
+    };
+    let invoice = Invoice {
+        amount: Sats::new(sats).unwrap(),
+        bolt11,
+        ark: ark
+            .into_iter()
+            .map(|address| ArkDestination {
+                address,
+                label: None,
+            })
+            .collect(),
+        quotes: Vec::new(),
+        expiration: Timestamp::from_secs(Timestamp::now().as_secs() + 600),
+    };
+    let reply = Reply::invoice(&received.reply_target(), Timestamp::now(), invoice);
+    ledger
+        .record_request(&cheerflow_service::ledger::NewRequest {
+            received: &received,
+            rumor: &rumor.as_json(),
+            received_at: Timestamp::now(),
+            reply: &reply,
+            relays: &[RelayUrl::parse(&stack()["REGTEST_RELAY_URL"]).unwrap()],
+            min_sats: &[],
+            vtxo_limits: cheerflow_service::credit::VTXO_LIMITS,
+            admission: Default::default(),
+        })
+        .unwrap();
+    received.id.to_hex()
+}
+
+/// A request's state and its credited sats, from the ledger file.
+fn request_state(ledger: &Path, request_id: &str) -> (String, i64) {
+    let conn = rusqlite::Connection::open(ledger).unwrap();
+    conn.query_row(
+        "SELECT r.state, coalesce((SELECT sum(sats) FROM credits c
+                                   WHERE c.request_id = r.request_id), 0)
+         FROM requests r WHERE r.request_id = ?1",
+        [request_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
+/// What the service does each pass, as far as payments go: sync, record
+/// payments, credit. Until `request_id` is credited `sats`, or `secs` pass;
+/// what it ended at.
+async fn serve_until(
+    service: &mut cheerflow_service::startup::Service,
+    ledger: &Path,
+    request_id: &str,
+    sats: i64,
+    secs: u64,
+) -> (String, i64) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        service.wallet.sync().await;
+        cheerflow_service::reconcile::pass(
+            &service.wallet,
+            &mut service.ledger,
+            nostr::types::Timestamp::now(),
+        )
+        .await
+        .unwrap();
+        service
+            .ledger
+            .credit(nostr::types::Timestamp::now())
+            .unwrap();
+        let now = request_state(ledger, request_id);
+        if now.1 == sats || Instant::now() > deadline {
+            return now;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// A Lightning invoice from `wallet` for a request, and a thread paying it
+/// from the stack's payer.
+async fn lightning_cheer(
+    wallet: &Wallet,
+    sats: u64,
+) -> (
+    cheerflow_proto::reply::Bolt11,
+    std::thread::JoinHandle<std::process::ExitStatus>,
+) {
+    let invoice = wallet
+        .bolt11_invoice(
+            Amount::from_sat(sats),
+            Some("restore test".to_owned()),
+            None,
+        )
+        .await
+        .unwrap()
+        .to_string();
+    let bolt11 = cheerflow_proto::reply::Bolt11::parse(&invoice).unwrap();
+    let paying = std::thread::spawn(move || {
+        let _turn = PAYER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        script(&["pay-invoice", &invoice])
+            .stdout(Stdio::null())
+            .status()
+            .unwrap()
+    });
+    (bolt11, paying)
+}
+
+/// The restore proposed in place of a Bark snapshot: the ledger from its
+/// backup, the words, and a new Bark database recovered from the words.
+/// Funds all come back, the backed-up cheers stay credited, and cheers made
+/// after the restore, by Ark and by Lightning, are credited, though the new
+/// Bark database gives them movement ids the ledger has seen (E28). Bark's
+/// keys must first be stored up to the pool's highest, or the pool's top-up
+/// fails on a key it holds already.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn restore_ledger_and_recover_bark_from_words() {
+    use cheerflow_service::pool::PoolSize;
+    use cheerflow_service::startup::{self, LEDGER_FILE};
+    use cheerflow_service::wallet::{self, Setup};
+
+    let dir = TempDir::new("restore-service");
+    let setup = Setup {
+        network: Network::Regtest,
+        config: config(),
+    };
+    let service_key = nostr::key::Keys::generate().public_key();
+    let size = PoolSize::new(2, 2, 250).unwrap();
+
+    let live = dir.0.join("live");
+    let live_ledger = live.join(LEDGER_FILE);
+    drop(wallet::create_with(&live, &setup).await.unwrap());
+    let (mut service, _) = startup::start(&live, &setup, service_key, size)
+        .await
+        .unwrap();
+
+    let address = service.ledger.free_address().unwrap().unwrap().address;
+    let by_ark = record_request(&mut service.ledger, 21_000, Some(address.clone()), None);
+    pay_ark(&address, 21_000);
+    assert_eq!(
+        serve_until(&mut service, &live_ledger, &by_ark, 21_000, 30).await,
+        ("paid".to_owned(), 21_000)
+    );
+    let (bolt11, paying) = lightning_cheer(&service.wallet, 30_000).await;
+    let by_lightning = record_request(&mut service.ledger, 30_000, None, Some(bolt11));
+    assert_eq!(
+        serve_until(&mut service, &live_ledger, &by_lightning, 30_000, 60).await,
+        ("paid".to_owned(), 30_000)
+    );
+    assert!(paying.join().unwrap().success());
+    cheerflow_service::pool::top_up(
+        &service.wallet,
+        &mut service.ledger,
+        size,
+        nostr::types::Timestamp::now(),
+    )
+    .await
+    .unwrap();
+
+    // A cheer asked for before the backup and paid after it.
+    let address = service.ledger.free_address().unwrap().unwrap().address;
+    let after_backup = record_request(&mut service.ledger, 15_000, Some(address.clone()), None);
+    let ledger_backup = dir.0.join("ledger-backup.sqlite3");
+    backup_file(&live_ledger, &ledger_backup);
+    pay_ark(&address, 15_000);
+    assert_eq!(
+        serve_until(&mut service, &live_ledger, &after_backup, 15_000, 30).await,
+        ("paid".to_owned(), 15_000)
+    );
+    let live_sats = spendable(&service.wallet).await;
+    let (_, live_next) = service.wallet.peek_next_keypair().await.unwrap();
+    eprintln!("live: {live_sats} sat; next key {live_next}");
+    service.wallet.stop_daemon_wait().await.unwrap();
+    drop(service);
+
+    // The restore: the words and the ledger backup, then Bark from the words.
+    let restored = dir.0.join("restored");
+    let restored_ledger = restored.join(LEDGER_FILE);
+    std::fs::create_dir_all(&restored).unwrap();
+    std::fs::copy(&ledger_backup, &restored_ledger).unwrap();
+    let mnemonic = wallet::mnemonic(&live).unwrap();
+    {
+        let recovered = open(&restored, &mnemonic, true).await;
+        let found = sync_until(&recovered, live_sats, 30).await;
+        let (_, next) = recovered.peek_next_keypair().await.unwrap();
+        let movements = recovered.history().await.unwrap().len();
+        eprintln!("recovered from the words: {found} sat; next key {next}; {movements} movements");
+        assert_eq!(found, live_sats, "every sat comes back");
+
+        // The ledger's pool records every key it handed out; Bark has
+        // stored only those up to its highest VTXO. Store the rest, so the
+        // pool's addresses are Bark's and Bark's next key is past them.
+        let pooled: u32 = rusqlite::Connection::open(&restored_ledger)
+            .unwrap()
+            .query_row("SELECT max(key_index) FROM address_pool", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        while recovered.peek_next_keypair().await.unwrap().1 <= pooled {
+            recovered.derive_store_next_keypair().await.unwrap();
+        }
+        let (_, next) = recovered.peek_next_keypair().await.unwrap();
+        eprintln!("restored: keys stored up to the pool's {pooled}; next key {next}");
+    }
+    std::fs::write(restored.join("mnemonic"), mnemonic.to_string()).unwrap();
+    let (mut service, repairs) = startup::start(&restored, &setup, service_key, size)
+        .await
+        .unwrap();
+    eprintln!(
+        "restored service: {} receives cancelled, {} addresses pooled",
+        repairs.cancels.cancelled, repairs.pooled
+    );
+
+    for (name, id, sats) in [
+        ("ark", &by_ark, 21_000),
+        ("lightning", &by_lightning, 30_000),
+    ] {
+        assert_eq!(
+            request_state(&restored_ledger, id),
+            ("paid".to_owned(), sats),
+            "the backed-up {name} cheer"
+        );
+    }
+    let lost = serve_until(&mut service, &restored_ledger, &after_backup, 15_000, 15).await;
+    eprintln!("restored: the cheer paid after the backup is {lost:?}");
+    // Its funds are back, but Bark's recovery makes no movement for it: to be
+    // flagged, not credited (phase-e-findings.md E28, problem 3).
+    assert_eq!(lost, ("open".to_owned(), 0));
+
+    let address = service.ledger.free_address().unwrap().unwrap();
+    eprintln!(
+        "restored: a new Ark cheer to pooled key {}",
+        address.key_index
+    );
+    let new_ark = record_request(
+        &mut service.ledger,
+        12_000,
+        Some(address.address.clone()),
+        None,
+    );
+    pay_ark(&address.address, 12_000);
+    let new_ark_state = serve_until(&mut service, &restored_ledger, &new_ark, 12_000, 30).await;
+    eprintln!("restored: the new Ark cheer is {new_ark_state:?}");
+
+    let (bolt11, paying) = lightning_cheer(&service.wallet, 8_000).await;
+    let new_lightning = record_request(&mut service.ledger, 8_000, None, Some(bolt11));
+    let new_lightning_state =
+        serve_until(&mut service, &restored_ledger, &new_lightning, 8_000, 60).await;
+    assert!(paying.join().unwrap().success());
+    eprintln!("restored: the new Lightning cheer is {new_lightning_state:?}");
+    let restored_sats = spendable(&service.wallet).await;
+    eprintln!("restored: {restored_sats} sat");
+    service.wallet.stop_daemon_wait().await.unwrap();
+
+    assert_eq!(
+        restored_sats,
+        live_sats + 12_000 + 8_000,
+        "the new cheers' funds"
+    );
+    assert_eq!(
+        new_ark_state,
+        ("paid".to_owned(), 12_000),
+        "the new Ark cheer"
+    );
+    assert_eq!(
+        new_lightning_state,
+        ("paid".to_owned(), 8_000),
+        "the new Lightning cheer"
+    );
+}
+
+/// A backup of any SQLite file, as [`backup`] takes one of Bark's.
+fn backup_file(from: &Path, to: &Path) {
+    let conn = rusqlite::Connection::open(from).unwrap();
+    conn.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+        .unwrap();
+}
