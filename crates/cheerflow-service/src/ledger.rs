@@ -1427,7 +1427,15 @@ impl Ledger {
                     }
                     if stored != "pending" {
                         anomaly("final_status_changed", Some(*payment))?;
-                        continue;
+                        // A late success is still a success: Bark finishes a
+                        // receive as successful only once its VTXOs are
+                        // stored. Any other change leaves the payment as it
+                        // was, credited or not.
+                        let late_success = status == "successful"
+                            && matches!(stored.as_str(), "failed" | "cancelled");
+                        if !late_success {
+                            continue;
+                        }
                     }
                     tx.execute(
                         "UPDATE payments SET bark_status = ?2, updated_at = ?3, movement = ?4
@@ -3059,7 +3067,8 @@ pub(crate) mod tests {
         assert_eq!(status, "pending", "not moved by another movement");
     }
 
-    /// A final status never changes: a different one is an anomaly.
+    /// A final status never changes, except to a late success: that is
+    /// credited, and both are anomalies.
     #[test]
     fn a_final_status_changing_is_an_anomaly() {
         let temp = TempLedger::new("final-changes");
@@ -3071,16 +3080,31 @@ pub(crate) mod tests {
             &[(Method::Lightning, Some(&hash), 4762)],
         );
         assert_eq!(ledger.record_movement(&failed, LATER).unwrap(), 1);
+        assert!(ledger.credit(LATER).unwrap().is_empty());
         let succeeded = movement(
             1,
             BarkStatus::Successful,
             &[(Method::Lightning, Some(&hash), 4762)],
         );
-        assert_eq!(ledger.record_movement(&succeeded, LATER).unwrap(), 0);
+        assert_eq!(ledger.record_movement(&succeeded, LATER).unwrap(), 1);
         assert_eq!(ledger.record_movement(&succeeded, LATER).unwrap(), 0);
         assert_eq!(anomalies(&ledger), ["final_status_changed"]);
-        assert_eq!(request_state(&ledger, &request_id), "open");
-        assert!(ledger.credit(LATER).unwrap().is_empty());
+        assert_eq!(request_state(&ledger, &request_id), "paid");
+        assert_eq!(ledger.credit(LATER).unwrap().len(), 1);
+
+        let cancelled = movement(
+            1,
+            BarkStatus::Cancelled,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        assert_eq!(ledger.record_movement(&cancelled, LATER).unwrap(), 0);
+        assert_eq!(ledger.record_movement(&cancelled, LATER).unwrap(), 0);
+        assert_eq!(
+            anomalies(&ledger),
+            ["final_status_changed", "final_status_changed"]
+        );
+        assert_eq!(request_state(&ledger, &request_id), "paid");
+        assert!(ledger.credit(LATER).unwrap().is_empty(), "credited once");
     }
 
     /// A part with no ids, or only some of whose VTXOs are known, is an
