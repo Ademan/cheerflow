@@ -306,7 +306,7 @@ fn kept(times: &[u64], now: u64) -> Vec<bool> {
 }
 
 /// `YYYYMMDDTHHMMSSZ`.
-fn utc(at: u64) -> String {
+pub(crate) fn utc(at: u64) -> String {
     let (year, month, day) = civil(at / DAY);
     let secs = at % DAY;
     format!(

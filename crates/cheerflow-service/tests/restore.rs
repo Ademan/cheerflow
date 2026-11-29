@@ -802,3 +802,142 @@ fn backup_file(from: &Path, to: &Path) {
     conn.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
         .unwrap();
 }
+
+/// The restore as the app runs it (`restore-proposal.md` §2, §2a), from a
+/// backup the service's own backups took. Other words are refused before
+/// anything is written, and a recovery that can't reach the server leaves
+/// nothing behind. Prepared and installed at first launch, then started:
+/// the backed-up cheer stays paid, and a cheer paid between the recovery
+/// and the start, to a key the backup's pool handed out, is credited. A
+/// wallet that has received is never replaced; one that hasn't is, and is
+/// kept.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn restores_from_a_backup_file() {
+    use cheerflow_service::backup::BackupKey;
+    use cheerflow_service::backups::Backups;
+    use cheerflow_service::host::{ACCOUNT, ROTATION};
+    use cheerflow_service::keys;
+    use cheerflow_service::ledger::BackupWhy;
+    use cheerflow_service::pool::PoolSize;
+    use cheerflow_service::restore::{self, Failed};
+    use cheerflow_service::startup::{self, LEDGER_FILE};
+    use cheerflow_service::wallet::{self, Setup};
+
+    let dir = TempDir::new("restore-file");
+    let setup = Setup {
+        network: Network::Regtest,
+        config: config(),
+    };
+    let size = PoolSize::new(2, 2, 250).unwrap();
+
+    // The live wallet: an Ark cheer, credited; another asked for and not yet
+    // paid; then a backup.
+    let live = dir.0.join("live");
+    let live_ledger = live.join(LEDGER_FILE);
+    drop(wallet::create_with(&live, &setup).await.unwrap());
+    let mnemonic = wallet::mnemonic(&live).unwrap();
+    let derived = keys::derive(&mnemonic, Network::Regtest, ACCOUNT, ROTATION).unwrap();
+    let service_key = derived.service.public_key();
+    let (mut service, _) = startup::start(&live, &setup, service_key, size)
+        .await
+        .unwrap();
+    let address = service.ledger.free_address().unwrap().unwrap().address;
+    let cheer = record_request(&mut service.ledger, 21_000, Some(address.clone()), None);
+    pay_ark(&address, 21_000);
+    assert_eq!(
+        serve_until(&mut service, &live_ledger, &cheer, 21_000, 30).await,
+        ("paid".to_owned(), 21_000)
+    );
+    let late = service.ledger.free_address().unwrap().unwrap().address;
+    let late_cheer = record_request(&mut service.ledger, 12_000, Some(late.clone()), None);
+    let mut backups = Backups::new(
+        &live,
+        BackupKey::new(derived.backup),
+        Network::Regtest,
+        &service.ledger,
+    )
+    .unwrap();
+    let now = nostr::types::Timestamp::now().as_secs();
+    let file = backups
+        .take(&service.ledger, BackupWhy::Quit, now)
+        .unwrap()
+        .files
+        .remove(0);
+    let live_sats = spendable(&service.wallet).await;
+    service.wallet.stop_daemon_wait().await.unwrap();
+    // It has received, so it may never be replaced.
+    let refused = restore::check_replaceable(&service).await.unwrap();
+    assert!(refused.is_err(), "{refused:?}");
+    drop(service);
+
+    let fresh = dir.0.join("fresh");
+    let restoring = restore::restoring_dir(&fresh).unwrap();
+    let other = bip39::Mnemonic::generate(12).unwrap();
+    let wrong = restore::prepare(&fresh, &setup, &other, &file).await;
+    assert!(matches!(wrong, Err(Failed::Backup(_))), "{wrong:?}");
+    assert!(!restoring.exists());
+    let unreachable = Setup {
+        network: Network::Regtest,
+        config: Config {
+            server_address: "http://127.0.0.1:9".to_owned(),
+            ..config()
+        },
+    };
+    let offline = restore::prepare(&fresh, &unreachable, &mnemonic, &file).await;
+    assert!(matches!(offline, Err(Failed::Recovery(_))), "{offline:?}");
+    assert!(!restoring.exists());
+
+    let prepared = restore::prepare(&fresh, &setup, &mnemonic, &file)
+        .await
+        .unwrap();
+    eprintln!("prepared: {prepared:?}");
+    assert!(prepared.recovery.complete(), "{:?}", prepared.recovery);
+    assert_eq!(prepared.recovery.recovered_sats, live_sats);
+    assert!(prepared.keys_stored_to.is_some());
+    // Paid after the recovery, before the service starts.
+    pay_ark(&late, 12_000);
+    assert_eq!(restore::install(&fresh, None).unwrap().replaced, None);
+    let fresh_ledger = fresh.join(LEDGER_FILE);
+    let (mut restored, _) = startup::start(&fresh, &setup, service_key, size)
+        .await
+        .unwrap();
+    assert_eq!(
+        request_state(&fresh_ledger, &cheer),
+        ("paid".to_owned(), 21_000)
+    );
+    assert_eq!(
+        serve_until(&mut restored, &fresh_ledger, &late_cheer, 12_000, 30).await,
+        ("paid".to_owned(), 12_000)
+    );
+    restored.wallet.stop_daemon_wait().await.unwrap();
+    drop(restored);
+
+    // A wallet that has never received anything is replaced, and kept.
+    let empty = dir.0.join("empty");
+    drop(wallet::create_with(&empty, &setup).await.unwrap());
+    let empty_words = wallet::mnemonic(&empty).unwrap();
+    let empty_key = keys::derive(&empty_words, Network::Regtest, ACCOUNT, ROTATION)
+        .unwrap()
+        .service
+        .public_key();
+    let (service, _) = startup::start(&empty, &setup, empty_key, size)
+        .await
+        .unwrap();
+    let prepared = restore::prepare(&empty, &setup, &mnemonic, &file)
+        .await
+        .unwrap();
+    assert!(prepared.recovery.complete(), "{:?}", prepared.recovery);
+    service.wallet.stop_daemon_wait().await.unwrap();
+    let replaceable = restore::check_replaceable(&service)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(service);
+    let replaced = restore::install(&empty, Some(replaceable))
+        .unwrap()
+        .replaced
+        .unwrap();
+    assert_eq!(wallet::mnemonic(&empty).unwrap(), mnemonic);
+    assert_eq!(wallet::mnemonic(&replaced).unwrap(), empty_words);
+}

@@ -15,6 +15,7 @@ pub mod profile;
 pub mod reconcile;
 pub mod refresh;
 pub mod relay;
+pub mod restore;
 pub mod review;
 pub mod run;
 pub mod sink;

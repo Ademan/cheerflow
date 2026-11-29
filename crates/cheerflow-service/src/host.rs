@@ -31,6 +31,7 @@ use crate::overlay::store::Store;
 use crate::pipeline::Pipeline;
 use crate::pool::PoolSize;
 use crate::relay::{self, Relays};
+use crate::restore;
 use crate::run::{self, Command, Report};
 use crate::sink::{Delivery, Sink};
 use crate::startup::{self, LEDGER_FILE, Repairs, Service};
@@ -100,6 +101,9 @@ pub struct Opened {
 /// `create` allows, derives the installation's keys from its seed and
 /// starts the service ([`startup::start`]).
 pub async fn open(datadir: &Path, setup: &Setup, create: bool) -> anyhow::Result<Opened> {
+    // A restore a crash interrupted is finished, or undone, before anything
+    // could make a new wallet in its place.
+    restore::finish_interrupted(datadir)?;
     let created = create && wallet::mnemonic(datadir).is_err();
     if created {
         drop(wallet::create_with(datadir, setup).await?);

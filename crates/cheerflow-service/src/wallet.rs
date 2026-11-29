@@ -12,7 +12,7 @@ use bark::movement::Movement;
 use bark::onchain::OnchainWallet;
 use bark::persist::BarkPersister;
 use bark::persist::sqlite::SqliteClient;
-use bark::{Config, OpenWalletArgs, Wallet, WalletSeed};
+use bark::{Config, OpenWalletArgs, RecoveryStatus, Wallet, WalletSeed};
 /// The network type every network choice uses.
 pub use bitcoin::Network;
 
@@ -187,7 +187,35 @@ pub async fn create_with(datadir: &Path, setup: &Setup) -> anyhow::Result<Wallet
     std::fs::create_dir_all(datadir)?;
     let mnemonic = bip39::Mnemonic::generate(12)?;
     write_private(&mnemonic_path, &mnemonic.to_string())?;
-    open_mnemonic(datadir, setup, &mnemonic, false, true).await
+    open_mnemonic(datadir, setup, &mnemonic, false, true, None).await
+}
+
+/// Creates a wallet in `datadir` from `mnemonic`, writing it to
+/// `datadir/mnemonic`, without Bark's daemon. Bark runs its recovery from
+/// the seed as it creates the database; what it found is returned with the
+/// wallet. Fails, creating nothing usable, if the Ark server can't be
+/// reached.
+pub async fn recover_with(
+    datadir: &Path,
+    setup: &Setup,
+    mnemonic: &bip39::Mnemonic,
+) -> anyhow::Result<(Wallet, RecoveryStatus)> {
+    let mnemonic_path = datadir.join(MNEMONIC_FILE);
+    if mnemonic_path.exists() || datadir.join(DB_FILE).exists() {
+        bail!("a wallet already exists in {}", datadir.display());
+    }
+    std::fs::create_dir_all(datadir)?;
+    write_private(&mnemonic_path, &mnemonic.to_string())?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let callback: Box<dyn FnOnce(RecoveryStatus) + Send + Sync> = Box::new(move |status| {
+        let _ = sender.send(status);
+    });
+    let wallet = open_mnemonic(datadir, setup, mnemonic, false, true, Some(callback)).await?;
+    // Bark calls back exactly once for an open that returns a wallet.
+    let status = receiver
+        .try_recv()
+        .context("Bark didn't report its recovery")?;
+    Ok((wallet, status))
 }
 
 /// Writes a file readable only by its owner.
@@ -208,7 +236,7 @@ fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
 /// (syncing, mailbox, claiming Lightning receives) run until it is dropped.
 pub async fn open_with(datadir: &Path, setup: &Setup, run_daemon: bool) -> anyhow::Result<Wallet> {
     let mnemonic = mnemonic(datadir)?;
-    open_mnemonic(datadir, setup, &mnemonic, run_daemon, false).await
+    open_mnemonic(datadir, setup, &mnemonic, run_daemon, false, None).await
 }
 
 /// The wallet's mnemonic, from `datadir/mnemonic`: the seed the service's
@@ -225,6 +253,7 @@ async fn open_mnemonic(
     mnemonic: &bip39::Mnemonic,
     run_daemon: bool,
     create: bool,
+    on_recovery_finished: Option<Box<dyn FnOnce(RecoveryStatus) + Send + Sync>>,
 ) -> anyhow::Result<Wallet> {
     let db_path = datadir.join(DB_FILE);
     let db: Arc<dyn BarkPersister> = Arc::new(SqliteClient::open(&db_path)?);
@@ -246,6 +275,7 @@ async fn open_mnemonic(
             persister: Some(db),
             onchain: Some(Arc::new(tokio::sync::RwLock::new(onchain))),
             create_if_not_exists: create,
+            on_recovery_finished,
             ..Default::default()
         },
     )

@@ -966,6 +966,24 @@ impl Ledger {
         Ok(Ledger { conn })
     }
 
+    /// The highest key index the address pool has held, handed out or not.
+    pub fn highest_pooled_key(&self) -> anyhow::Result<Option<u32>> {
+        Ok(self
+            .conn
+            .query_row("SELECT max(key_index) FROM address_pool", [], |row| {
+                row.get(0)
+            })?)
+    }
+
+    /// Whether any payment has been recorded.
+    pub fn has_payments(&self) -> anyhow::Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT EXISTS (SELECT 1 FROM payments)", [], |row| {
+                row.get(0)
+            })?)
+    }
+
     /// How many rows have changed in the tables a backup is for.
     pub fn backup_changes(&self) -> anyhow::Result<i64> {
         Ok(self
