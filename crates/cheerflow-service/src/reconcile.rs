@@ -82,17 +82,23 @@ pub async fn lightning_receives(
     Ok(cancels)
 }
 
-/// Records every incoming movement in Bark's history in the ledger (step 5),
-/// skipping those already recorded with a final status. Returns how many
-/// payments were new or changed.
+/// Records every incoming movement in Bark's history in the ledger (step 5).
+/// The ledger knows payments by their own ids, not by movement id
+/// ([`Ledger::record_movement`]). An Ark receive it has recorded already
+/// isn't read from Bark again. Returns how many payments were new or
+/// changed.
 pub async fn payments(wallet: &Wallet, ledger: &mut Ledger, now: Timestamp) -> anyhow::Result<u32> {
-    let recorded = ledger.final_movements()?;
     let mut changed = 0;
     for movement in wallet.history().await? {
-        if recorded.contains(&movement.id.0) {
-            continue;
-        }
         let vtxos = if is_ark_receive(&movement) {
+            let ids: Vec<String> = movement
+                .output_vtxos
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            if ledger.ark_receive_recorded(movement.id.0, bark_status(movement.status), &ids)? {
+                continue;
+            }
             received_vtxos(wallet, &movement).await?
         } else {
             Vec::new()
@@ -106,6 +112,20 @@ pub async fn payments(wallet: &Wallet, ledger: &mut Ledger, now: Timestamp) -> a
 
 fn is_ark_receive(movement: &Movement) -> bool {
     movement.subsystem.name == Subsystem::ARKOOR.as_name() && movement.subsystem.kind == "receive"
+}
+
+fn is_lightning_receive(movement: &Movement) -> bool {
+    movement.subsystem.name == Subsystem::LIGHTNING_RECEIVE.as_name()
+        && movement.subsystem.kind == "receive"
+}
+
+fn bark_status(status: MovementStatus) -> BarkStatus {
+    match status {
+        MovementStatus::Pending => BarkStatus::Pending,
+        MovementStatus::Successful => BarkStatus::Successful,
+        MovementStatus::Failed => BarkStatus::Failed,
+        MovementStatus::Canceled => BarkStatus::Cancelled,
+    }
 }
 
 /// The VTXOs an Ark receive produced, each with the address it paid if the
@@ -135,8 +155,9 @@ async fn received_vtxos(
 /// An Ark receive is split by the address each of its `vtxos` paid; one to
 /// a key Bark couldn't match to an address is kept in an unattributed part.
 /// Otherwise the parts are Bark's `received_on`, which it fills for Ark
-/// receives (by address) and Lightning receives (by invoice). An Ark receive
-/// with neither is kept as one unattributed part with no VTXOs.
+/// receives (by address) and Lightning receives (by invoice). An Ark or
+/// Lightning receive with neither is kept as one part with no ids, which the
+/// ledger records as an anomaly, not a payment: Bark 0.8.0 never makes one.
 fn incoming(
     movement: &Movement,
     vtxos: Vec<(Option<String>, ReceivedVtxo)>,
@@ -180,9 +201,16 @@ fn incoming(
             .collect();
     }
     if received_on.is_empty() {
+        let method = if is_ark_receive(movement) {
+            Method::Ark
+        } else if is_lightning_receive(movement) {
+            Method::Lightning
+        } else {
+            return Ok(None);
+        };
         match u64::try_from(movement.effective_balance.to_sat()) {
-            Ok(sats) if is_ark_receive(movement) && sats > 0 => received_on.push(ReceivedOn {
-                method: Method::Ark,
+            Ok(sats) if sats > 0 => received_on.push(ReceivedOn {
+                method,
                 on: None,
                 sats,
                 vtxos: Vec::new(),
@@ -190,15 +218,9 @@ fn incoming(
             _ => return Ok(None),
         }
     }
-    let status = match movement.status {
-        MovementStatus::Pending => BarkStatus::Pending,
-        MovementStatus::Successful => BarkStatus::Successful,
-        MovementStatus::Failed => BarkStatus::Failed,
-        MovementStatus::Canceled => BarkStatus::Cancelled,
-    };
     Ok(Some(IncomingMovement {
         id: movement.id.0,
-        status,
+        status: bark_status(movement.status),
         received_on,
         created_at: u64::try_from(movement.time.created_at.timestamp()).ok(),
         json: serde_json::to_string(movement)?,

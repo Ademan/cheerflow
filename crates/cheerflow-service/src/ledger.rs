@@ -2,7 +2,6 @@
 //! in its own SQLite file next to Bark's database. The design, including why
 //! each table exists, is `ledger-and-recovery.md` in the planning repository.
 
-use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::{Context, bail};
@@ -28,7 +27,7 @@ use crate::delivery::{self, Undelivered};
 use crate::instrument::Admission;
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -95,35 +94,7 @@ CREATE INDEX destinations_request ON destinations (request_id);
 -- An address is offered to one request only, until recycling exists.
 CREATE UNIQUE INDEX destinations_key_index ON destinations (key_index);
 
--- Every incoming Bark movement, attributed or not: the payment history that
--- consumers (Streamlabs, notifications, receipts) read. One row per place a
--- movement says it was received on, since one Ark movement can pay several
--- of our addresses.
-CREATE TABLE payments (
-    movement_id    INTEGER NOT NULL,
-    -- The Ark address or Lightning payment hash; empty when Bark gave none.
-    received_on    TEXT NOT NULL,
-    method         TEXT NOT NULL CHECK (method IN ('ark', 'lightning')),
-    destination_id INTEGER REFERENCES destinations,
-    sats           INTEGER NOT NULL,
-    bark_status    TEXT NOT NULL CHECK (bark_status IN
-                       ('pending', 'successful', 'failed', 'cancelled')),
-    first_seen_at  INTEGER NOT NULL,
-    updated_at     INTEGER NOT NULL,
-    movement       TEXT NOT NULL,
-    PRIMARY KEY (movement_id, received_on)
-);
-CREATE INDEX payments_destination ON payments (destination_id);
-
--- The VTXOs each Ark payment arrived as: Ark payments are credited by VTXO.
-CREATE TABLE vtxos (
-    -- `<txid>:<vout>`
-    vtxo_id        TEXT PRIMARY KEY,
-    movement_id    INTEGER NOT NULL,
-    received_on    TEXT NOT NULL,
-    sats           INTEGER NOT NULL,
-    FOREIGN KEY (movement_id, received_on) REFERENCES payments
-);
+-- `payments` and `vtxos`: schema version 13 (PAYMENTS).
 
 -- How each attributed payment counted toward its request
 -- (`cheerflow-wallet.md` §3.9): one row per Lightning payment or Ark VTXO,
@@ -331,9 +302,9 @@ CREATE INDEX overlay_alerts_open ON overlay_alerts (instance, state)
 /// `destination_id` is then the request's Ark destination) or `kept`
 /// undelivered; a refused or stuck delivery is `marked_posted` (the streamer
 /// found it on the sink) or `dropped` (not to be posted).
+///
+/// `payments` has had its own `review` and `reviewed_at` since version 13.
 const REVIEW: &str = "
-ALTER TABLE payments ADD COLUMN review TEXT CHECK (review IN ('attached', 'kept'));
-ALTER TABLE payments ADD COLUMN reviewed_at INTEGER;
 ALTER TABLE deliveries ADD COLUMN review TEXT CHECK (review IN ('marked_posted', 'dropped'));
 ALTER TABLE deliveries ADD COLUMN reviewed_at INTEGER;
 ";
@@ -520,6 +491,58 @@ CREATE INDEX overlay_commands_instance ON overlay_commands (instance, issued_at)
 /// streamer's currency.
 const BALANCE_FIRST: &str = "
 ALTER TABLE app_settings ADD COLUMN balance_first TEXT CHECK (balance_first IN ('local', 'sats'));
+";
+
+/// Schema version 13: payments known by their own ids, not Bark's movement
+/// ids (`payment-ids-proposal.md` in the planning repository). A new Bark
+/// database numbers its movements from 1 again, so a movement id can't say
+/// whether a payment is new.
+///
+/// An older ledger's `payments` and `vtxos` are dropped and made again, not
+/// carried across (no upgrades before 0.1.0). The next pass records Bark's
+/// history again; credits are known by VTXO or payment hash, so none is
+/// made twice. Payments the streamer attached or kept in the review queue
+/// come back to it.
+const PAYMENTS: &str = "
+-- Every incoming payment Bark recorded, attributed or not: the payment
+-- history that consumers (Streamlabs, notifications, receipts) read. A
+-- payment is known by ids no wallet database reuses: a Lightning payment by
+-- its payment hash, an Ark payment by the VTXOs it arrived as (`vtxos`).
+-- One Ark movement paying several of our addresses is a payment for each.
+CREATE TABLE payments (
+    id             INTEGER PRIMARY KEY,
+    method         TEXT NOT NULL CHECK (method IN ('ark', 'lightning')),
+    -- The Ark address or Lightning payment hash; empty for an Ark payment
+    -- to a key Bark couldn't match to an address.
+    received_on    TEXT NOT NULL CHECK (method = 'ark' OR received_on != ''),
+    destination_id INTEGER REFERENCES destinations,
+    sats           INTEGER NOT NULL,
+    -- Moves only from pending to a final status.
+    bark_status    TEXT NOT NULL CHECK (bark_status IN
+                       ('pending', 'successful', 'failed', 'cancelled')),
+    first_seen_at  INTEGER NOT NULL,
+    updated_at     INTEGER NOT NULL,
+    -- Where Bark recorded it, for the record only: the movement's id in
+    -- Bark's database at the time (not unique: another database numbers its
+    -- movements again), and the movement as Bark gave it.
+    movement_id    INTEGER NOT NULL,
+    movement       TEXT NOT NULL,
+    -- What the streamer decided in the review queue (version 5).
+    review         TEXT CHECK (review IN ('attached', 'kept')),
+    reviewed_at    INTEGER
+);
+CREATE UNIQUE INDEX payments_lightning ON payments (received_on) WHERE method = 'lightning';
+CREATE INDEX payments_destination ON payments (destination_id);
+
+-- The VTXOs each Ark payment arrived as: the payment's ids, and what Ark
+-- payments are credited by.
+CREATE TABLE vtxos (
+    -- `<txid>:<vout>`
+    vtxo_id        TEXT PRIMARY KEY,
+    payment        INTEGER NOT NULL REFERENCES payments,
+    sats           INTEGER NOT NULL
+);
+CREATE INDEX vtxos_payment ON vtxos (payment);
 ";
 
 /// How long a connection waits for another (the overlay's) to finish
@@ -747,6 +770,7 @@ impl Ledger {
                 tx.execute_batch(APP_SETTINGS)?;
                 tx.execute_batch(CHEERS_ON_STREAM)?;
                 tx.execute_batch(BALANCE_FIRST)?;
+                tx.execute_batch(PAYMENTS)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -794,7 +818,11 @@ impl Ledger {
                     if version < 11 {
                         tx.execute_batch(CHEERS_ON_STREAM)?;
                     }
-                    tx.execute_batch(BALANCE_FIRST)?;
+                    if version < 12 {
+                        tx.execute_batch(BALANCE_FIRST)?;
+                    }
+                    tx.execute_batch("DROP TABLE vtxos; DROP TABLE payments;")?;
+                    tx.execute_batch(PAYMENTS)?;
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
                 }
@@ -1300,11 +1328,18 @@ impl Ledger {
 
     /// Records an incoming Bark movement in the payment history, attributing
     /// each part to the destination it paid, if any (`ledger-and-recovery.md`
-    /// §6 step 5). A status only moves forward from pending. When a request's
-    /// successful payments cover its invoice, the request is paid and its
-    /// unpaid Lightning receive is marked for cancelling (C1). Recording the
-    /// same movement again changes nothing. Returns how many parts were new
-    /// or changed.
+    /// §6 step 5). When a request's successful payments cover its invoice, the
+    /// request is paid and its unpaid Lightning receive is marked for
+    /// cancelling (C1). Returns how many parts were new or changed.
+    ///
+    /// A part is known by its own ids (`payment-ids-proposal.md`): a
+    /// Lightning payment by its payment hash, an Ark payment by its VTXOs,
+    /// whatever movement id Bark gives it. A known payment moves only from
+    /// pending to a final status, in the movement it was first seen in.
+    /// Anything else is an anomaly, recorded once as a `payment_anomaly` event
+    /// and changing nothing: a part with no ids, a known id in another
+    /// movement, a final status changing, or a part only some of whose VTXOs
+    /// are known. Recording the same movement again changes nothing.
     pub fn record_movement(
         &mut self,
         movement: &IncomingMovement,
@@ -1318,54 +1353,93 @@ impl Ledger {
         let mut changed = 0;
         for part in &movement.received_on {
             let on = part.on.as_deref().unwrap_or("");
-            let stored: Option<(String, Option<i64>)> = tx
-                .query_row(
-                    "SELECT bark_status, destination_id FROM payments
-                     WHERE movement_id = ?1 AND received_on = ?2",
-                    params![movement.id, on],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+            let ids: Vec<&str> = match part.method {
+                Method::Lightning => part.on.as_deref().into_iter().collect(),
+                Method::Ark => part.vtxos.iter().map(|vtxo| vtxo.id.as_str()).collect(),
+            };
+            let anomaly = |reason: &str, payment: Option<i64>| {
+                payment_anomaly(
+                    &tx,
+                    now,
+                    json!({
+                        "reason": reason,
+                        "movement": movement.id,
+                        "bark_created_at": movement.created_at,
+                        "method": part.method.name(),
+                        "received_on": on,
+                        "ids": ids,
+                        "status": status,
+                        "payment": payment,
+                    }),
                 )
-                .optional()?;
-            let destination = match stored {
-                None => {
+            };
+            if ids.is_empty() {
+                anomaly("no_ids", None)?;
+                continue;
+            }
+            let known = known_payments(&tx, part.method, &ids)?;
+            let destination = match known.as_slice() {
+                [] => {
                     let destination = match &part.on {
                         Some(on) => find_destination(&tx, part.method, on)?,
                         None => None,
                     };
-                    tx.execute(
-                        "INSERT INTO payments (movement_id, received_on, method, destination_id,
-                                               sats, bark_status, first_seen_at, updated_at,
-                                               movement)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
+                    let payment: i64 = tx.query_row(
+                        "INSERT INTO payments (method, received_on, destination_id, sats,
+                                               bark_status, first_seen_at, updated_at,
+                                               movement_id, movement)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8)
+                         RETURNING id",
                         params![
-                            movement.id,
-                            on,
                             part.method.name(),
+                            on,
                             destination,
                             part.sats,
                             status,
                             now,
+                            movement.id,
                             movement.json,
                         ],
+                        |row| row.get(0),
                     )?;
                     for vtxo in &part.vtxos {
                         tx.execute(
-                            "INSERT INTO vtxos (vtxo_id, movement_id, received_on, sats)
-                             VALUES (?1, ?2, ?3, ?4)",
-                            params![vtxo.id, movement.id, on, vtxo.sats],
+                            "INSERT INTO vtxos (vtxo_id, payment, sats) VALUES (?1, ?2, ?3)",
+                            params![vtxo.id, payment, vtxo.sats],
                         )?;
                     }
                     destination
                 }
-                Some((stored, destination)) if stored == "pending" && stored != status => {
+                [(payment, count)] if *count == ids.len() => {
+                    let (stored, destination, first_movement): (String, Option<i64>, u32) = tx
+                        .query_row(
+                            "SELECT bark_status, destination_id, movement_id FROM payments
+                             WHERE id = ?1",
+                            params![payment],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )?;
+                    if first_movement != movement.id {
+                        anomaly("another_movement", Some(*payment))?;
+                        continue;
+                    }
+                    if stored == status {
+                        continue;
+                    }
+                    if stored != "pending" {
+                        anomaly("final_status_changed", Some(*payment))?;
+                        continue;
+                    }
                     tx.execute(
-                        "UPDATE payments SET bark_status = ?3, updated_at = ?4, movement = ?5
-                         WHERE movement_id = ?1 AND received_on = ?2",
-                        params![movement.id, on, status, now, movement.json],
+                        "UPDATE payments SET bark_status = ?2, updated_at = ?3, movement = ?4
+                         WHERE id = ?1",
+                        params![payment, status, now, movement.json],
                     )?;
                     destination
                 }
-                Some(_) => continue,
+                _ => {
+                    anomaly("partly_known", None)?;
+                    continue;
+                }
             };
             changed += 1;
             let mut detail = json!({
@@ -1407,17 +1481,25 @@ impl Ledger {
         Ok(changed)
     }
 
-    /// The movements recorded with a final status: nothing more can change
-    /// for them.
-    pub fn final_movements(&self) -> anyhow::Result<HashSet<u32>> {
+    /// Whether an Ark receive's VTXOs are all recorded, from this movement,
+    /// with this status: recording it again would change nothing, so
+    /// reconcile needn't read them from Bark.
+    pub fn ark_receive_recorded(
+        &self,
+        movement_id: u32,
+        status: BarkStatus,
+        vtxo_ids: &[String],
+    ) -> anyhow::Result<bool> {
         let mut statement = self.conn.prepare(
-            "SELECT movement_id FROM payments
-             GROUP BY movement_id HAVING sum(bark_status = 'pending') = 0",
+            "SELECT 1 FROM vtxos v JOIN payments p ON p.id = v.payment
+             WHERE v.vtxo_id = ?1 AND p.movement_id = ?2 AND p.bark_status = ?3",
         )?;
-        let ids = statement
-            .query_map([], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        Ok(ids)
+        for id in vtxo_ids {
+            if !statement.exists(params![id, movement_id, status.name()])? {
+                return Ok(false);
+            }
+        }
+        Ok(!vtxo_ids.is_empty())
     }
 
     /// Credits every successful, attributed payment not yet credited, in the
@@ -1431,19 +1513,19 @@ impl Ledger {
             .prepare(
                 "SELECT request_id, method, payment_id, sats FROM (
                      SELECT d.request_id, p.method, p.received_on AS payment_id, p.sats,
-                            p.first_seen_at, p.movement_id
+                            p.first_seen_at, p.id AS payment
                      FROM payments p JOIN destinations d ON d.id = p.destination_id
                      WHERE p.method = 'lightning' AND p.bark_status = 'successful'
                      UNION ALL
                      SELECT d.request_id, p.method, v.vtxo_id, v.sats,
-                            p.first_seen_at, p.movement_id
+                            p.first_seen_at, p.id
                      FROM vtxos v
-                     JOIN payments p USING (movement_id, received_on)
+                     JOIN payments p ON p.id = v.payment
                      JOIN destinations d ON d.id = p.destination_id
                      WHERE p.method = 'ark' AND p.bark_status = 'successful'
                  )
                  WHERE payment_id NOT IN (SELECT payment_id FROM credits)
-                 ORDER BY first_seen_at, movement_id, payment_id",
+                 ORDER BY first_seen_at, payment, payment_id",
             )?
             .query_map([], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
@@ -2040,6 +2122,55 @@ fn status_name(status: ReceiptStatus) -> &'static str {
 
 /// The destination a payment paid: by address for Ark, by payment hash for
 /// Lightning.
+/// The payments already holding any of `ids` (a Lightning payment hash, or
+/// an Ark payment's VTXOs), each with how many of `ids` it holds.
+fn known_payments(
+    tx: &Transaction<'_>,
+    method: Method,
+    ids: &[&str],
+) -> anyhow::Result<Vec<(i64, usize)>> {
+    let query = match method {
+        Method::Lightning => {
+            "SELECT id FROM payments WHERE method = 'lightning' AND received_on = ?1"
+        }
+        Method::Ark => "SELECT payment FROM vtxos WHERE vtxo_id = ?1",
+    };
+    let mut statement = tx.prepare(query)?;
+    let mut known: Vec<(i64, usize)> = Vec::new();
+    for id in ids {
+        if let Some(payment) = statement
+            .query_row(params![id], |row| row.get::<_, i64>(0))
+            .optional()?
+        {
+            match known.iter_mut().find(|(found, _)| *found == payment) {
+                Some((_, count)) => *count += 1,
+                None => known.push((payment, 1)),
+            }
+        }
+    }
+    Ok(known)
+}
+
+/// Records a `payment_anomaly` event, unless the same one is recorded
+/// already: reconcile reads Bark's whole history on every pass.
+fn payment_anomaly(
+    tx: &Transaction<'_>,
+    now: i64,
+    detail: serde_json::Value,
+) -> anyhow::Result<()> {
+    let detail = detail.to_string();
+    let recorded = tx
+        .prepare("SELECT 1 FROM events WHERE kind = 'payment_anomaly' AND detail = ?1")?
+        .exists(params![detail])?;
+    if !recorded {
+        tx.execute(
+            "INSERT INTO events (at, kind, detail) VALUES (?1, 'payment_anomaly', ?2)",
+            params![now, detail],
+        )?;
+    }
+    Ok(())
+}
+
 fn find_destination(tx: &Transaction<'_>, method: Method, on: &str) -> anyhow::Result<Option<i64>> {
     let query = match method {
         Method::Ark => {
@@ -2809,6 +2940,195 @@ pub(crate) mod tests {
         assert_eq!(count(&ledger, "payments"), 3);
     }
 
+    /// `movement`, with these VTXO ids for its one Ark part.
+    fn with_vtxos(mut movement: IncomingMovement, ids: &[&str]) -> IncomingMovement {
+        let part = &mut movement.received_on[0];
+        part.vtxos = ids
+            .iter()
+            .map(|id| ReceivedVtxo {
+                id: (*id).to_owned(),
+                sats: part.sats / ids.len() as u64,
+            })
+            .collect();
+        movement
+    }
+
+    /// The `payment_anomaly` events' reasons, in order.
+    fn anomalies(ledger: &Ledger) -> Vec<String> {
+        ledger
+            .conn
+            .prepare(
+                "SELECT json_extract(detail, '$.reason') FROM events
+                 WHERE kind = 'payment_anomaly' ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// A new Bark database numbers its movements from 1 again (E28): a new
+    /// payment under a movement id the ledger has seen is still new.
+    #[test]
+    fn a_new_payment_under_a_seen_movement_id_is_recorded() {
+        let temp = TempLedger::new("reused-id");
+        let mut ledger = with_pool(&temp);
+        let (request_id, hash) = invoiced(&mut ledger);
+        let old = with_vtxos(
+            movement(
+                1,
+                BarkStatus::Successful,
+                &[(Method::Ark, Some("tark-4"), 700)],
+            ),
+            &["aa:0"],
+        );
+        assert_eq!(ledger.record_movement(&old, LATER).unwrap(), 1);
+
+        let new_ark = with_vtxos(
+            movement(
+                1,
+                BarkStatus::Successful,
+                &[(Method::Ark, Some("tark-3"), 2000)],
+            ),
+            &["bb:0"],
+        );
+        assert_eq!(ledger.record_movement(&new_ark, LATER).unwrap(), 1);
+        let new_lightning = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        assert_eq!(ledger.record_movement(&new_lightning, LATER).unwrap(), 1);
+        assert_eq!(count(&ledger, "payments"), 3);
+        assert_eq!(request_state(&ledger, &request_id), "paid");
+        assert!(anomalies(&ledger).is_empty());
+        assert_eq!(ledger.credit(LATER).unwrap().len(), 2);
+    }
+
+    /// A payment is known by its ids, whatever movement it comes in: seen in
+    /// another movement, it's an anomaly, recorded once, and changes nothing.
+    #[test]
+    fn a_known_payment_in_another_movement_is_an_anomaly() {
+        let temp = TempLedger::new("another-movement");
+        let mut ledger = with_pool(&temp);
+        let (_, hash) = invoiced(&mut ledger);
+        let ark = with_vtxos(
+            movement(
+                1,
+                BarkStatus::Successful,
+                &[(Method::Ark, Some("tark-3"), 2000)],
+            ),
+            &["aa:0", "aa:1"],
+        );
+        let lightning = movement(
+            2,
+            BarkStatus::Pending,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        ledger.record_movement(&ark, LATER).unwrap();
+        ledger.record_movement(&lightning, LATER).unwrap();
+
+        let ark_again = with_vtxos(
+            movement(
+                7,
+                BarkStatus::Successful,
+                &[(Method::Ark, Some("tark-3"), 2000)],
+            ),
+            &["aa:0", "aa:1"],
+        );
+        let lightning_done = movement(
+            8,
+            BarkStatus::Successful,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        for _ in 0..2 {
+            assert_eq!(ledger.record_movement(&ark_again, LATER).unwrap(), 0);
+            assert_eq!(ledger.record_movement(&lightning_done, LATER).unwrap(), 0);
+        }
+        assert_eq!(anomalies(&ledger), ["another_movement", "another_movement"]);
+        assert_eq!(count(&ledger, "payments"), 2);
+        let status: String = ledger
+            .conn
+            .query_row(
+                "SELECT bark_status FROM payments WHERE method = 'lightning'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "pending", "not moved by another movement");
+    }
+
+    /// A final status never changes: a different one is an anomaly.
+    #[test]
+    fn a_final_status_changing_is_an_anomaly() {
+        let temp = TempLedger::new("final-changes");
+        let mut ledger = with_pool(&temp);
+        let (request_id, hash) = invoiced(&mut ledger);
+        let failed = movement(
+            1,
+            BarkStatus::Failed,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        assert_eq!(ledger.record_movement(&failed, LATER).unwrap(), 1);
+        let succeeded = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        assert_eq!(ledger.record_movement(&succeeded, LATER).unwrap(), 0);
+        assert_eq!(ledger.record_movement(&succeeded, LATER).unwrap(), 0);
+        assert_eq!(anomalies(&ledger), ["final_status_changed"]);
+        assert_eq!(request_state(&ledger, &request_id), "open");
+        assert!(ledger.credit(LATER).unwrap().is_empty());
+    }
+
+    /// A part with no ids, or only some of whose VTXOs are known, is an
+    /// anomaly, not a payment.
+    #[test]
+    fn parts_without_ids_or_partly_known_are_anomalies() {
+        let temp = TempLedger::new("no-ids");
+        let mut ledger = with_pool(&temp);
+        invoiced(&mut ledger);
+        let ark = with_vtxos(
+            movement(
+                1,
+                BarkStatus::Successful,
+                &[(Method::Ark, Some("tark-3"), 2000)],
+            ),
+            &[],
+        );
+        let lightning = movement(
+            2,
+            BarkStatus::Successful,
+            &[(Method::Lightning, None, 4762)],
+        );
+        assert_eq!(ledger.record_movement(&ark, LATER).unwrap(), 0);
+        assert_eq!(ledger.record_movement(&lightning, LATER).unwrap(), 0);
+
+        let first = with_vtxos(
+            movement(
+                3,
+                BarkStatus::Successful,
+                &[(Method::Ark, Some("tark-3"), 2000)],
+            ),
+            &["aa:0"],
+        );
+        let overlapping = with_vtxos(
+            movement(
+                4,
+                BarkStatus::Successful,
+                &[(Method::Ark, Some("tark-3"), 2000)],
+            ),
+            &["aa:0", "bb:0"],
+        );
+        assert_eq!(ledger.record_movement(&first, LATER).unwrap(), 1);
+        assert_eq!(ledger.record_movement(&overlapping, LATER).unwrap(), 0);
+        assert_eq!(anomalies(&ledger), ["no_ids", "no_ids", "partly_known"]);
+        assert_eq!(count(&ledger, "payments"), 1);
+        assert_eq!(count(&ledger, "vtxos"), 1);
+    }
+
     #[test]
     fn expires_open_requests_after_the_grace() {
         let temp = TempLedger::new("expire");
@@ -3078,8 +3398,22 @@ pub(crate) mod tests {
         }
         assert!(ledger.credit(LATER).unwrap().is_empty());
         assert!(ledger.credits(&request_id).unwrap().is_empty());
-        let recorded = ledger.final_movements().unwrap();
-        assert_eq!(recorded, HashSet::from([2, 3, 4]), "1 is still pending");
+        let ids = |movement: &IncomingMovement| -> Vec<String> {
+            movement.received_on[0]
+                .vtxos
+                .iter()
+                .map(|vtxo| vtxo.id.clone())
+                .collect()
+        };
+        let recorded = |id, status, movement| {
+            ledger
+                .ark_receive_recorded(id, status, &ids(movement))
+                .unwrap()
+        };
+        assert!(recorded(2, BarkStatus::Successful, &movements[1]));
+        assert!(recorded(4, BarkStatus::Failed, &movements[3]));
+        assert!(!recorded(4, BarkStatus::Successful, &movements[3]));
+        assert!(!recorded(5, BarkStatus::Successful, &movements[1]));
     }
 
     #[test]
@@ -3371,6 +3705,50 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!((on_pause, first), (20_000, None));
+    }
+
+    /// Version 13: an older ledger's payments are dropped, not carried
+    /// across. Recording Bark's history again credits nothing twice.
+    #[test]
+    fn migrates_a_version_12_ledger() {
+        let temp = TempLedger::new("migrate-12");
+        let mut ledger = with_pool(&temp);
+        let (request_id, hash) = invoiced(&mut ledger);
+        let paid = movement(
+            1,
+            BarkStatus::Successful,
+            &[(Method::Lightning, Some(&hash), 4762)],
+        );
+        ledger.record_movement(&paid, LATER).unwrap();
+        assert_eq!(ledger.credit(LATER).unwrap().len(), 1);
+        ledger
+            .conn
+            .execute_batch(
+                "DROP TABLE vtxos; DROP TABLE payments;
+                 CREATE TABLE payments (
+                     movement_id INTEGER NOT NULL, received_on TEXT NOT NULL,
+                     method TEXT NOT NULL, destination_id INTEGER, sats INTEGER NOT NULL,
+                     bark_status TEXT NOT NULL, first_seen_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL, movement TEXT NOT NULL,
+                     review TEXT, reviewed_at INTEGER,
+                     PRIMARY KEY (movement_id, received_on));
+                 CREATE TABLE vtxos (
+                     vtxo_id TEXT PRIMARY KEY, movement_id INTEGER NOT NULL,
+                     received_on TEXT NOT NULL, sats INTEGER NOT NULL,
+                     FOREIGN KEY (movement_id, received_on) REFERENCES payments);
+                 INSERT INTO payments VALUES (1, 'x', 'lightning', NULL, 1, 'successful', 0, 0,
+                                              '{}', NULL, NULL);
+                 PRAGMA user_version = 12;",
+            )
+            .unwrap();
+        drop(ledger);
+
+        let mut ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        assert_eq!(count(&ledger, "payments"), 0);
+        assert_eq!(count(&ledger, "credits"), 1);
+        assert_eq!(ledger.record_movement(&paid, LATER).unwrap(), 1);
+        assert!(ledger.credit(LATER).unwrap().is_empty(), "credited already");
+        assert_eq!(request_state(&ledger, &request_id), "paid");
     }
 
     /// Undoes schema versions 12 and 11: the overlay as version 10 left it.

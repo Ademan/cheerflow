@@ -120,13 +120,12 @@ impl Ledger {
         let mut items: Vec<Item> = self
             .conn
             .prepare(
-                "SELECT p.rowid, p.received_on, p.sats, p.first_seen_at,
-                        (SELECT count(*) FROM vtxos v
-                         WHERE v.movement_id = p.movement_id AND v.received_on = p.received_on)
+                "SELECT p.id, p.received_on, p.sats, p.first_seen_at,
+                        (SELECT count(*) FROM vtxos v WHERE v.payment = p.id)
                  FROM payments p
                  WHERE p.method = 'ark' AND p.destination_id IS NULL
                    AND p.bark_status = 'successful' AND p.review IS NULL
-                 ORDER BY p.first_seen_at, p.rowid",
+                 ORDER BY p.first_seen_at, p.id",
             )?
             .query_map([], |row| {
                 Ok(Item::Unmatched {
@@ -336,10 +335,9 @@ impl Ledger {
         let (movement_id, received_on, vtxos): (i64, String, u32) = tx
             .query_row(
                 "SELECT p.movement_id, p.received_on,
-                        (SELECT count(*) FROM vtxos v
-                         WHERE v.movement_id = p.movement_id AND v.received_on = p.received_on)
+                        (SELECT count(*) FROM vtxos v WHERE v.payment = p.id)
                  FROM payments p
-                 WHERE p.rowid = ?1 AND p.method = 'ark' AND p.destination_id IS NULL
+                 WHERE p.id = ?1 AND p.method = 'ark' AND p.destination_id IS NULL
                    AND p.bark_status = 'successful' AND p.review IS NULL",
                 params![payment],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -369,7 +367,7 @@ impl Ledger {
             .context("that request was offered no Ark address, so it can't take an Ark payment")?;
         tx.execute(
             "UPDATE payments SET destination_id = ?2, review = 'attached', reviewed_at = ?3
-             WHERE rowid = ?1",
+             WHERE id = ?1",
             params![payment, destination, secs(now)],
         )?;
         settle(&tx, destination, secs(now))?;
@@ -377,7 +375,12 @@ impl Ledger {
             &tx,
             now,
             Some(&request_id),
-            json!({ "action": "attach", "movement": movement_id, "received_on": received_on }),
+            json!({
+                "action": "attach",
+                "payment": payment,
+                "movement": movement_id,
+                "received_on": received_on,
+            }),
         )?;
         tx.commit()?;
         Ok(request_id)
@@ -392,7 +395,7 @@ impl Ledger {
         let found: Option<(i64, String)> = tx
             .query_row(
                 "UPDATE payments SET review = 'kept', reviewed_at = ?2
-                 WHERE rowid = ?1 AND method = 'ark' AND destination_id IS NULL
+                 WHERE id = ?1 AND method = 'ark' AND destination_id IS NULL
                    AND bark_status = 'successful' AND review IS NULL
                  RETURNING movement_id, received_on",
                 params![payment, secs(now)],
@@ -405,7 +408,12 @@ impl Ledger {
             &tx,
             now,
             None,
-            json!({ "action": "keep", "movement": movement_id, "received_on": received_on }),
+            json!({
+                "action": "keep",
+                "payment": payment,
+                "movement": movement_id,
+                "received_on": received_on,
+            }),
         )?;
         tx.commit()?;
         Ok(())
