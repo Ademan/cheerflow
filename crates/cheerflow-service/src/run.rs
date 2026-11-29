@@ -16,10 +16,11 @@ use cheerflow_proto::currency::Currency;
 use cheerflow_proto::endpoint::Endpoint;
 use cheerflow_proto::reply::Quote;
 
+use crate::backups::{Backups, Taken};
 use crate::endpoints::{self, EndpointSettings, PublishTo};
 use crate::host;
 use crate::instrument::{Failures, KeyUse, LevelsLog, Tally};
-use crate::ledger::{Credit, Ledger};
+use crate::ledger::{BackupWhy, Credit, Ledger};
 use crate::outbox::{self, Flushed};
 use crate::overlay::Feeder;
 use crate::overlay::feed::Prepared;
@@ -188,6 +189,8 @@ pub enum Report {
         waiting: u64,
         refreshing: u64,
     },
+    /// A backup was taken (`backups`).
+    BackedUp(Taken),
     /// A task failed; it is retried on the next occasion.
     Failed {
         task: &'static str,
@@ -197,7 +200,9 @@ pub enum Report {
 
 /// Runs until [`Command::Shutdown`], or until `commands` closes, then
 /// returns the service. With `overlay`, credits also go to the overlay's
-/// cheers feed, and the overlay hears whether cheers are accepted. Starts with the pipeline's paused state, publishing
+/// cheers feed, and the overlay hears whether cheers are accepted. With
+/// `backups`, the ledger is backed up when due, between steps, and on
+/// stopping if it changed. Starts with the pipeline's paused state, publishing
 /// it at once, so a status left by a crash is replaced.
 ///
 /// Reports go to `reports` if there is room: a slow reader loses reports
@@ -214,6 +219,7 @@ pub async fn run(
     delivery: Delivery<impl Sink>,
     overlay: Option<Feeder>,
     pool_size: PoolSize,
+    backups: Option<Backups>,
     mut commands: mpsc::Receiver<Command>,
     reports: mpsc::Sender<Report>,
 ) -> anyhow::Result<Stopped> {
@@ -227,6 +233,7 @@ pub async fn run(
         delivery,
         overlay,
         pool_size,
+        backups,
         relays,
         reports,
         last_status: Timestamp::from_secs(0),
@@ -275,6 +282,7 @@ pub async fn run(
                 runner.maintain().await;
                 runner.refresh().await;
                 runner.instrument().await;
+                runner.back_up_if_due();
             }
             command = commands.recv() => match command {
                 Some(Command::Accept) => {
@@ -331,6 +339,7 @@ pub async fn run(
                     runner.pipeline.set_paused(true);
                     runner.publish_status().await;
                     runner.log_admission();
+                    runner.back_up_on_quit();
                     runner.log("stopped", json!({}));
                     break;
                 }
@@ -352,6 +361,7 @@ struct Runner<R, S> {
     delivery: Delivery<S>,
     overlay: Option<Feeder>,
     pool_size: PoolSize,
+    backups: Option<Backups>,
     relays: Relays,
     reports: mpsc::Sender<Report>,
     /// When the last status was created. Relays keep only one status per
@@ -704,6 +714,43 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             .service
             .ledger
             .log_event(kind, None, &detail, Timestamp::now());
+    }
+
+    /// Takes a backup if one is due. Called between steps, so none of the
+    /// loop's own writes is half done.
+    fn back_up_if_due(&mut self) {
+        let now = Timestamp::now().as_secs();
+        let Some(backups) = &mut self.backups else {
+            return;
+        };
+        match backups.due(&self.service.ledger, now) {
+            Ok(Some(why)) => self.back_up(why, now),
+            Ok(None) => {}
+            Err(error) => self.fail("backup", error),
+        }
+    }
+
+    /// Takes a backup on stopping, if the ledger changed since the last.
+    fn back_up_on_quit(&mut self) {
+        let now = Timestamp::now().as_secs();
+        let Some(backups) = &mut self.backups else {
+            return;
+        };
+        match backups.due_on_quit(&self.service.ledger, now) {
+            Ok(true) => self.back_up(BackupWhy::Quit, now),
+            Ok(false) => {}
+            Err(error) => self.fail("backup", error),
+        }
+    }
+
+    fn back_up(&mut self, why: BackupWhy, now: u64) {
+        let Some(backups) = &mut self.backups else {
+            return;
+        };
+        match backups.take(&self.service.ledger, why, now) {
+            Ok(taken) => self.report(Report::BackedUp(taken)),
+            Err(error) => self.fail("backup", error),
+        }
     }
 
     /// Writes what became of wraps since the last `admission` row.

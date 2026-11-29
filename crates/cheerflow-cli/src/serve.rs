@@ -395,6 +395,8 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
         delivery,
         feeder,
         parts.pool_size,
+        // Backups are the app's; the CLI is for debugging and tests.
+        None,
     );
     let renewal = host::spawn_renewal(
         commands.clone(),
@@ -668,6 +670,12 @@ fn print_report(report: &Report) {
             }
             println!("[{now}] `review` lists the queue");
         }
+        Report::BackedUp(taken) => println!(
+            "[{now}] backed up ({}): {:?}, pruned {:?}",
+            taken.why.name(),
+            taken.files,
+            taken.pruned
+        ),
         Report::Failed { task, error } => println!("[{now}] {task} failed: {error}"),
     }
 }

@@ -22,6 +22,8 @@ use cheerflow_proto::reply::{ArkDestination, Bolt11, ErrorCode, Invoice, Quote, 
 use cheerflow_proto::request::{ReceivedRequest, Request};
 use cheerflow_proto::status::Status;
 use cheerflow_proto::wrap::{self, Randomness};
+use cheerflow_service::backup::{self, BackupKey};
+use cheerflow_service::backups::Backups;
 use cheerflow_service::credit::VTXO_LIMITS;
 use cheerflow_service::delivery::{ALERT_AGE, Settings, identifier};
 use cheerflow_service::ledger::{DestinationState, Identity, Ledger, NewRequest};
@@ -1044,6 +1046,9 @@ async fn the_service_runs() {
         0,
     );
     let mut feed = receivers.feed;
+    let backup_key = BackupKey::new([3; 32]);
+    let backups =
+        Backups::new(&datadir, backup_key.clone(), setup().network, &service.ledger).unwrap();
     let running = tokio::spawn(run::run(
         service,
         service_keys.clone(),
@@ -1052,6 +1057,7 @@ async fn the_service_runs() {
         delivery,
         Some(feeder),
         size,
+        Some(backups),
         command_receiver,
         report_sender,
     ));
@@ -1199,15 +1205,30 @@ async fn the_service_runs() {
 
     let mut handled = Vec::new();
     let mut credited = Vec::new();
+    let mut backed_up = Vec::new();
     while let Ok(report) = reports.try_recv() {
         match report {
             Report::Handled(outcome) => handled.push(outcome),
             Report::Credited(credits) => credited.extend(credits),
+            Report::BackedUp(taken) => backed_up.push(taken),
             Report::Failed { task, error } => panic!("{task}: {error}"),
             _ => {}
         }
     }
     assert_eq!(handled, [Outcome::Invoiced(id)]);
+    // A cheer came in, and the run was shorter than the quiet period: one
+    // backup, on quit, holding the cheer.
+    assert_eq!(backed_up.len(), 1, "{backed_up:?}");
+    assert_eq!(backed_up[0].why, cheerflow_service::ledger::BackupWhy::Quit);
+    let opened = backup::open(&backed_up[0].files[0], &backup_key, setup().network).unwrap();
+    let unpacked = dir.0.join("unpacked");
+    std::fs::create_dir_all(&unpacked).unwrap();
+    opened.unpack(&unpacked).unwrap();
+    let copy = rusqlite::Connection::open(unpacked.join(LEDGER_FILE)).unwrap();
+    let state: String = copy
+        .query_row("SELECT state FROM requests WHERE request_id = ?1", [id.to_hex()], |row| row.get(0))
+        .unwrap();
+    assert_eq!(state, "paid");
     // Credited in the same pass that found it paid.
     assert!(!credited.is_empty());
     assert!(
@@ -1341,6 +1362,7 @@ async fn a_payer_cheers_from_a_link() {
         delivery,
         None,
         size,
+        None,
         command_receiver,
         report_sender,
     ));
@@ -1608,6 +1630,7 @@ async fn refreshes_out_of_round_funds_on_pause() {
         delivery,
         None,
         size,
+        None,
         command_receiver,
         report_sender,
     ));

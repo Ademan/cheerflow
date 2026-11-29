@@ -12,6 +12,8 @@ use std::time::Duration;
 use anyhow::Context;
 use cheerflow_proto::currency::Currency;
 use cheerflow_rates::{Http, Oracle, Source, Timing};
+use cheerflow_service::backup::BackupKey;
+use cheerflow_service::backups::Backups;
 use cheerflow_service::delivery::{self, ALERT_AGE};
 use cheerflow_service::endpoints::{self, EndpointSettings};
 use cheerflow_service::host::{self, Overlays, Running};
@@ -354,6 +356,7 @@ async fn run_session(
         overlay,
         risk: options.risk.clone(),
         datadir: datadir.clone(),
+        network: options.setup.network,
     };
     match account {
         Some(account) => {
@@ -396,6 +399,7 @@ struct Parts<'a> {
     overlay: &'a Overlay,
     risk: Arc<Mutex<Risk>>,
     datadir: PathBuf,
+    network: cheerflow_service::wallet::Network,
 }
 
 /// The endpoint as the streamer has set it, and its renewal.
@@ -434,15 +438,31 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
         commands,
         mut reports,
         task: mut running,
-    } = host::spawn(
-        parts.service,
-        parts.keys.service.clone(),
-        parts.pipeline,
-        parts.rates,
-        delivery,
-        parts.feeder,
-        parts.pool_size,
-    );
+    } = {
+        // Backups need the ledger's record of them; without it, the loop runs
+        // without backups and says why.
+        let backups = Backups::new(
+            &parts.datadir,
+            BackupKey::new(parts.keys.backup),
+            parts.network,
+            &parts.service.ledger,
+        );
+        if let Err(error) = &backups {
+            let _ = updates.send(Update::Notice(format!(
+                "Backups are off until Cheerflow restarts: {error:#}"
+            )));
+        }
+        host::spawn(
+            parts.service,
+            parts.keys.service.clone(),
+            parts.pipeline,
+            parts.rates,
+            delivery,
+            parts.feeder,
+            parts.pool_size,
+            backups.ok(),
+        )
+    };
     let renew = host::signer(&parts.keys, &parts.settings, parts.streamlabs);
     let mut current = Current {
         renewal: host::spawn_renewal(commands.clone(), parts.created_at, renew),

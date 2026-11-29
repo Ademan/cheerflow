@@ -27,7 +27,7 @@ use crate::delivery::{self, Undelivered};
 use crate::instrument::Admission;
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -545,6 +545,117 @@ CREATE TABLE vtxos (
 CREATE INDEX vtxos_payment ON vtxos (payment);
 ";
 
+/// Version 14: backups (`restore-proposal.md` §1).
+const BACKUPS: &str = "
+-- How many rows have changed in the tables a backup is for: every table but
+-- those in `BACKUP_EXEMPT`, counted by triggers ([`BACKUP_EXEMPT`]), so
+-- writes from any connection count. A backup is due once it has moved.
+CREATE TABLE backup_changes (
+    id             INTEGER PRIMARY KEY CHECK (id = 1),
+    n              INTEGER NOT NULL
+);
+INSERT INTO backup_changes (id, n) VALUES (1, 0);
+
+-- Every backup attempt.
+CREATE TABLE backups (
+    id             INTEGER PRIMARY KEY,
+    at             INTEGER NOT NULL,
+    -- `backup_changes.n` when the ledger was copied.
+    changes        INTEGER NOT NULL,
+    why            TEXT NOT NULL CHECK (why IN ('changed', 'daily', 'quit')),
+    -- The files written, as a JSON array of paths.
+    files          TEXT NOT NULL,
+    -- Why it failed; NULL if every file was written.
+    error          TEXT
+);
+";
+
+/// Tables whose changes don't make a backup due: the log, which grows with
+/// every status and pass; the outbox and the overlay's commands, which are
+/// in flight and done with in seconds; and the backups' own bookkeeping.
+const BACKUP_EXEMPT: [&str; 5] = [
+    "events",
+    "outbox",
+    "overlay_commands",
+    "backups",
+    "backup_changes",
+];
+
+/// Why a backup was taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupWhy {
+    /// The ledger changed, and has been quiet since.
+    Changed,
+    /// A day since the last one, changed or not.
+    Daily,
+    /// The service is stopping.
+    Quit,
+}
+
+impl BackupWhy {
+    pub fn name(self) -> &'static str {
+        match self {
+            BackupWhy::Changed => "changed",
+            BackupWhy::Daily => "daily",
+            BackupWhy::Quit => "quit",
+        }
+    }
+}
+
+/// One backup attempt, for [`Ledger::record_backup`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupAttempt {
+    pub at: u64,
+    /// [`Ledger::backup_changes`] when the ledger was copied.
+    pub changes: i64,
+    pub why: BackupWhy,
+    pub files: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// [`Ledger::backup_status`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackupStatus {
+    /// When the last backup that worked was taken, and the changes it holds.
+    pub last_ok: Option<(u64, i64)>,
+    /// When the last attempt was, and why it failed, if it did.
+    pub last_attempt: Option<(u64, Option<String>)>,
+}
+
+/// Makes a trigger for each insert, update and delete on every table a
+/// backup is for, counting into `backup_changes`. Made on every open, so a
+/// table added, or dropped and made again, by a migration is counted too.
+fn count_backup_changes(conn: &mut Connection) -> anyhow::Result<()> {
+    let tables: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_master
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for table in tables
+        .iter()
+        .filter(|table| !BACKUP_EXEMPT.contains(&table.as_str()))
+    {
+        // Table names come from the schema, not from outside.
+        anyhow::ensure!(
+            table
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "unexpected table name {table}"
+        );
+        for op in ["INSERT", "UPDATE", "DELETE"] {
+            tx.execute_batch(&format!(
+                "CREATE TRIGGER IF NOT EXISTS backup_changes_{table}_{op} AFTER {op} ON {table}
+                 BEGIN UPDATE backup_changes SET n = n + 1 WHERE id = 1; END;"
+            ))?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// How long a connection waits for another (the overlay's) to finish
 /// writing before giving up.
 pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -771,6 +882,7 @@ impl Ledger {
                 tx.execute_batch(CHEERS_ON_STREAM)?;
                 tx.execute_batch(BALANCE_FIRST)?;
                 tx.execute_batch(PAYMENTS)?;
+                tx.execute_batch(BACKUPS)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -821,8 +933,13 @@ impl Ledger {
                     if version < 12 {
                         tx.execute_batch(BALANCE_FIRST)?;
                     }
-                    tx.execute_batch("DROP TABLE vtxos; DROP TABLE payments;")?;
-                    tx.execute_batch(PAYMENTS)?;
+                    if version < 13 {
+                        tx.execute_batch("DROP TABLE vtxos; DROP TABLE payments;")?;
+                        tx.execute_batch(PAYMENTS)?;
+                    }
+                    if version < 14 {
+                        tx.execute_batch(BACKUPS)?;
+                    }
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
                 }
@@ -845,7 +962,76 @@ impl Ledger {
                 bail!("the ledger's schema version is {other}; this build knows {SCHEMA_VERSION}")
             }
         }
+        count_backup_changes(&mut conn)?;
         Ok(Ledger { conn })
+    }
+
+    /// How many rows have changed in the tables a backup is for.
+    pub fn backup_changes(&self) -> anyhow::Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT n FROM backup_changes WHERE id = 1", [], |row| {
+                row.get(0)
+            })?)
+    }
+
+    /// Copies the ledger to `to`, a new file, as one consistent point in
+    /// time, compacted and with no `-wal` beside it. Only the owner may read
+    /// it, as for the ledger.
+    pub fn snapshot(&self, to: &Path) -> anyhow::Result<()> {
+        // `VACUUM INTO` takes an empty file, so it's made first, private.
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(to)
+                .with_context(|| format!("couldn't create {}", to.display()))?;
+        }
+        let path = to.to_str().context("a snapshot's path must be UTF-8")?;
+        self.conn.execute("VACUUM INTO ?1", params![path])?;
+        Ok(())
+    }
+
+    /// Records a backup attempt: `error` is `None` if every file was
+    /// written.
+    pub fn record_backup(&self, attempt: &BackupAttempt) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT INTO backups (at, changes, why, files, error) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                attempt.at as i64,
+                attempt.changes,
+                attempt.why.name(),
+                serde_json::to_string(&attempt.files)?,
+                attempt.error,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The last backup that worked and the last attempt, if any.
+    pub fn backup_status(&self) -> anyhow::Result<BackupStatus> {
+        let last_ok = self
+            .conn
+            .query_row(
+                "SELECT at, changes FROM backups WHERE error IS NULL ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)? as u64, row.get(1)?)),
+            )
+            .optional()?;
+        let last_attempt = self
+            .conn
+            .query_row(
+                "SELECT at, error FROM backups ORDER BY id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)? as u64, row.get(1)?)),
+            )
+            .optional()?;
+        Ok(BackupStatus {
+            last_ok,
+            last_attempt,
+        })
     }
 
     /// Adds an address that Bark has derived to the pool, free.
@@ -3700,6 +3886,55 @@ pub(crate) mod tests {
         )
     }
 
+    /// Undoes schema version 14: the backups' tables and their triggers.
+    fn undo_backups(ledger: &Ledger) {
+        let triggers: Vec<String> = ledger
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'backup_changes_%'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for trigger in triggers {
+            ledger
+                .conn
+                .execute_batch(&format!("DROP TRIGGER {trigger};"))
+                .unwrap();
+        }
+        ledger
+            .conn
+            .execute_batch("DROP TABLE backups; DROP TABLE backup_changes;")
+            .unwrap();
+    }
+
+    /// A version 13 ledger keeps its payments, gains the backups' tables, and
+    /// counts changes from then on.
+    #[test]
+    fn migrates_a_version_13_ledger() {
+        let temp = TempLedger::new("migrate-13");
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_backups(&ledger);
+        ledger
+            .conn
+            .execute_batch(
+                "INSERT INTO payments (method, received_on, sats, bark_status, first_seen_at,
+                                       updated_at, movement_id, movement)
+                 VALUES ('lightning', 'hash', 1, 'successful', 0, 0, 1, '{}');
+                 PRAGMA user_version = 13;",
+            )
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        assert_eq!(count(&ledger, "payments"), 1);
+        assert_eq!(ledger.backup_changes().unwrap(), 0);
+        assert_eq!(ledger.backup_status().unwrap(), BackupStatus::default());
+        ledger
+            .add_to_pool(1, "tark1", Timestamp::from_secs(NOW))
+            .unwrap();
+        assert_eq!(ledger.backup_changes().unwrap(), 1);
+    }
+
     /// Undoes schema version 12.
     const UNDO_BALANCE_FIRST: &str = "ALTER TABLE app_settings DROP COLUMN balance_first;";
 
@@ -3707,6 +3942,7 @@ pub(crate) mod tests {
     fn migrates_a_version_11_ledger() {
         let temp = TempLedger::new("migrate-11");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_backups(&ledger);
         add_instance(&ledger, "kept");
         ledger
             .conn
@@ -3737,6 +3973,7 @@ pub(crate) mod tests {
     fn migrates_a_version_12_ledger() {
         let temp = TempLedger::new("migrate-12");
         let mut ledger = with_pool(&temp);
+        undo_backups(&ledger);
         let (request_id, hash) = invoiced(&mut ledger);
         let paid = movement(
             1,
@@ -3791,6 +4028,7 @@ pub(crate) mod tests {
     fn migrates_a_version_10_ledger() {
         let temp = TempLedger::new("migrate-10");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_backups(&ledger);
         undo_cheers(&ledger);
         ledger
             .conn
@@ -3828,6 +4066,7 @@ pub(crate) mod tests {
     fn migrates_a_version_1_ledger() {
         let temp = TempLedger::new("migrate");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_backups(&ledger);
         undo_cheers(&ledger);
         ledger
             .conn
@@ -3853,6 +4092,7 @@ pub(crate) mod tests {
     fn migrates_a_version_8_ledger() {
         let temp = TempLedger::new("migrate-8");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_backups(&ledger);
         undo_cheers(&ledger);
         ledger
             .conn
@@ -3871,6 +4111,7 @@ pub(crate) mod tests {
     fn migrates_a_version_7_ledger() {
         let temp = TempLedger::new("migrate-7");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_backups(&ledger);
         undo_cheers(&ledger);
         ledger
             .conn
@@ -3891,6 +4132,7 @@ pub(crate) mod tests {
     fn migrates_a_version_6_ledger() {
         let temp = TempLedger::new("migrate-6");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_backups(&ledger);
         undo_cheers(&ledger);
         ledger
             .conn
@@ -3914,6 +4156,7 @@ pub(crate) mod tests {
     fn migrates_a_version_5_ledger() {
         let temp = TempLedger::new("migrate-5");
         let mut ledger = with_pool(&temp);
+        undo_backups(&ledger);
         invoiced(&mut ledger);
         undo_cheers(&ledger);
         ledger
@@ -3944,6 +4187,7 @@ pub(crate) mod tests {
     fn migrates_a_version_9_ledger() {
         let temp = TempLedger::new("migrate-9");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_backups(&ledger);
         undo_cheers(&ledger);
         ledger
             .conn
@@ -3971,6 +4215,7 @@ pub(crate) mod tests {
     fn migrates_a_version_4_ledger() {
         let temp = TempLedger::new("migrate-4");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_backups(&ledger);
         undo_cheers(&ledger);
         ledger
             .conn
@@ -3995,6 +4240,7 @@ pub(crate) mod tests {
     fn migrates_a_version_3_ledger() {
         let temp = TempLedger::new("migrate-3");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_backups(&ledger);
         undo_cheers(&ledger);
         ledger
             .conn
@@ -4012,6 +4258,7 @@ pub(crate) mod tests {
     fn migrates_a_version_2_ledger() {
         let temp = TempLedger::new("migrate-2");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        undo_backups(&ledger);
         undo_cheers(&ledger);
         ledger
             .conn

@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
+use crate::backups::Backups;
 use crate::credit::VTXO_LIMITS;
 use crate::delivery::{self, ALERT_AGE};
 use crate::endpoints::{self, EndpointSettings, PublishTo};
@@ -383,6 +384,7 @@ pub fn spawn<S: Sink + Send + Sync + 'static>(
     delivery: Delivery<S>,
     feeder: Option<Feeder>,
     pool_size: PoolSize,
+    backups: Option<Backups>,
 ) -> Running {
     let (commands, command_receiver) = mpsc::channel(8);
     let (report_sender, reports) = mpsc::channel(256);
@@ -394,6 +396,7 @@ pub fn spawn<S: Sink + Send + Sync + 'static>(
         delivery,
         feeder,
         pool_size,
+        backups,
         command_receiver,
         report_sender,
     ));
