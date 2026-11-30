@@ -7,9 +7,9 @@
   const config = JSON.parse(document.getElementById("cf-config").textContent);
   // Messages a widget may send, by mode.
   const allowed = {
-    overlay: ["shown", "subscribe", "visibility"],
-    settings: ["save", "test_alert", "subscribe"],
-    preview: ["subscribe"],
+    overlay: ["shown", "subscribe", "sessions", "visibility"],
+    settings: ["save", "test_alert", "subscribe", "sessions"],
+    preview: ["subscribe", "sessions"],
   }[config.mode];
 
   const frame = document.createElement("iframe");
@@ -34,6 +34,11 @@
 
   let socket = null;
   let backoff = 500;
+  // The widget's version as this page loaded it. A page left open (OBS
+  // keeps its browser sources running) would otherwise go on running the
+  // old code after Cheerflow updates the widget: reconnecting to a newer
+  // version reloads the page.
+  let loadedVersion = null;
   const connect = () => {
     const url = new URL("ws" + (config.mode === "preview" ? "?preview=1" : ""), location.href);
     url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
@@ -43,6 +48,12 @@
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
       if (message.type === "hello") {
+        const version = message.widget && message.widget.version;
+        if (loadedVersion === null) loadedVersion = version;
+        else if (version !== loadedVersion) {
+          location.reload();
+          return;
+        }
         applyCss(message.custom_css || "");
         // Only OBS pages catch up and record what they showed
         // (browser-source.md §5.4.2); the widget can't see OBS from its

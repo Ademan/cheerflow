@@ -182,3 +182,16 @@ test("this stream: the open session, else the last, else nothing yet", async () 
   assert.strictEqual(Cheerflow.crossing(cheers, between.start, 2000, add, between.end), null);
   assert.strictEqual(Cheerflow.crossing(cheers, between.start, 2000, add).cheer, "after");
 });
+
+test("the shell passes on every message the helper sends", () => {
+  const fs = require("node:fs");
+  const lib = path.join(__dirname, "../src/overlay/web/lib");
+  const helper = fs.readFileSync(path.join(lib, "cheerflow-widget.js"), "utf8");
+  const shell = fs.readFileSync(path.join(lib, "shell.js"), "utf8");
+  const sent = new Set([...helper.matchAll(/post\(\{ type: "(\w+)"/g)].map((m) => m[1]));
+  // `ready` and `upload` the shell handles itself.
+  for (const own of ["ready", "upload"]) sent.delete(own);
+  const overlay = /overlay: \[([^\]]*)\]/.exec(shell)[1];
+  for (const type of sent) assert.ok(overlay.includes(`"${type}"`), `the shell drops "${type}" from overlay pages`);
+  assert.ok(sent.has("sessions"));
+});
