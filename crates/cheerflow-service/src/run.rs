@@ -80,6 +80,11 @@ pub enum Command {
         review::Action,
         oneshot::Sender<anyhow::Result<review::Answer>>,
     ),
+    /// Answer whether a restore could replace this wallet now: it has never
+    /// received anything ([`crate::restore::check_replaceable`]), or why
+    /// not. Only a first look, before a restore is prepared: the check
+    /// that counts is made again once the service has stopped.
+    Replaceable(oneshot::Sender<anyhow::Result<Result<(), String>>>),
 }
 
 /// What the loop gives back once it stops: the service, and the overlay's
@@ -318,6 +323,12 @@ pub async fn run(
                 }
                 Some(Command::Balance(reply)) => {
                     let _ = reply.send(runner.balance().await);
+                }
+                Some(Command::Replaceable(reply)) => {
+                    let replaceable = crate::restore::check_replaceable(&runner.service)
+                        .await
+                        .map(|replaceable| replaceable.map(drop));
+                    let _ = reply.send(replaceable);
                 }
                 Some(Command::Review(action, reply)) => {
                     let answer = runner.service.ledger.review(

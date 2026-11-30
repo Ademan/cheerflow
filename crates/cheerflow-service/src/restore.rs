@@ -35,7 +35,7 @@ use crate::host::{ACCOUNT, ROTATION};
 use crate::keys;
 use crate::ledger::{Identity, Ledger};
 use crate::startup::{LEDGER_FILE, Service};
-use crate::user_value::RestoredAt;
+use crate::user_value::{RestoredAt, WordsSavedAt};
 use crate::wallet::{self, Setup};
 
 /// Written in the restore's directory once it's complete.
@@ -231,6 +231,10 @@ async fn prepare_in(
     // So the app says what to do next (reconnect Streamlabs, never run the
     // old installation again) until the streamer has read it.
     ledger.set_user_value(RestoredAt, Some(now))?;
+    // The streamer has the words: they just typed them in.
+    if ledger.user_value(WordsSavedAt)?.is_none() {
+        ledger.set_user_value(WordsSavedAt, Some(now))?;
+    }
     ledger.log_event(
         "restored",
         None,
@@ -268,23 +272,30 @@ pub struct Replaceable(());
 /// movement in Bark, no VTXO, nothing on-chain, no payment in the ledger.
 /// The service must be stopped first, so nothing arrives between this and
 /// [`install`]; `Err` says why not.
-pub async fn check_replaceable(service: &Service) -> anyhow::Result<Result<Replaceable, String>> {
+pub fn check_replaceable(
+    service: &Service,
+) -> impl Future<Output = anyhow::Result<Result<Replaceable, String>>> + Send + '_ {
+    // The ledger first, so the future holds only the wallet, and can be
+    // sent between threads.
+    let paid = service.ledger.has_payments();
     let wallet = &service.wallet;
-    if !wallet.history().await?.is_empty() {
-        return Ok(Err("its wallet has a payment history".to_owned()));
+    async move {
+        if paid? {
+            return Ok(Err("it has received cheers".to_owned()));
+        }
+        if !wallet.history().await?.is_empty() {
+            return Ok(Err("its wallet has a payment history".to_owned()));
+        }
+        if !wallet.all_vtxos().await?.is_empty() {
+            return Ok(Err("its wallet holds funds".to_owned()));
+        }
+        if let Some(onchain) = wallet.onchain()
+            && onchain.read().await.balance().await.to_sat() > 0
+        {
+            return Ok(Err("its wallet holds on-chain funds".to_owned()));
+        }
+        Ok(Ok(Replaceable(())))
     }
-    if !wallet.all_vtxos().await?.is_empty() {
-        return Ok(Err("its wallet holds funds".to_owned()));
-    }
-    if let Some(onchain) = wallet.onchain()
-        && onchain.read().await.balance().await.to_sat() > 0
-    {
-        return Ok(Err("its wallet holds on-chain funds".to_owned()));
-    }
-    if service.ledger.has_payments()? {
-        return Ok(Err("it has received cheers".to_owned()));
-    }
-    Ok(Ok(Replaceable(())))
 }
 
 /// What [`install`] did.
