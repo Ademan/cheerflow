@@ -44,7 +44,7 @@ use crate::quit::Risk;
 use crate::service::{Options, Request, STOP_TIMEOUT};
 use crate::settings::{BTC, Form, MAX_NAME, currency_choices};
 use crate::status::{Fix, Severity};
-use crate::state::{Phase, Saving, State, Update, group};
+use crate::state::{Backups, Phase, Restore, Saving, State, Update, group};
 
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
@@ -107,6 +107,10 @@ button.attention { border-color: var(--cf-warning); color: var(--cf-warning); }
 .card h2 { margin-top: 0; }
 .warnings { margin: .5rem 0; padding-left: 1.25rem; }
 input { font: inherit; color: var(--cf-text); background: var(--cf-bg); border: 1px solid var(--cf-border-strong); border-radius: .375rem; padding: .375rem .5rem; min-width: 0; flex: 1 1 12rem; }
+.restore textarea, .restore input { display: block; width: 100%; box-sizing: border-box; margin-top: .25rem; }
+.restore label { display: block; font-size: .85rem; font-weight: 600; margin-top: 1rem; }
+.folders { margin: .5rem 0; padding-left: 1.25rem; word-break: break-all; }
+details summary { cursor: pointer; font-weight: 600; margin-top: 1rem; }
 .words { columns: 3 8rem; margin: .75rem 0; padding-left: 2rem; font-variant-numeric: tabular-nums; }
 .overlays { list-style: none; margin: 0; padding: 0; }
 .overlays li { border-top: 1px solid var(--cf-border); padding: .5rem 0; }
@@ -114,6 +118,8 @@ input { font: inherit; color: var(--cf-text); background: var(--cf-bg); border: 
 .obs { color: var(--cf-muted); }
 .obs.on { color: var(--cf-secondary); }
 button.danger { color: var(--cf-danger); border-color: var(--cf-danger); }
+label.button { display: inline-block; font-weight: 600; background: var(--cf-surface); border: 1px solid var(--cf-border-strong); border-radius: .375rem; padding: .375rem .75rem; cursor: pointer; }
+label.button:hover { background: var(--cf-raised); }
 a.drag { display: inline-block; font-weight: 600; color: var(--cf-on-primary); background: var(--cf-secondary); border-radius: .375rem; padding: .375rem .75rem; text-decoration: none; cursor: grab; }
 ";
 
@@ -389,6 +395,7 @@ fn App() -> Element {
     let running = current.phase == Phase::Running;
     let (pill, pill_class) = match (&current.phase, current.accepting) {
         (Phase::Starting, _) => ("Starting", "pill"),
+        (Phase::NoWallet, _) => ("New", "pill"),
         (Phase::Stopped(_), _) => ("Stopped", "pill"),
         (Phase::Running, Some(true)) => ("Accepting cheers", "pill on"),
         (Phase::Running, _) => ("Paused", "pill"),
@@ -488,6 +495,14 @@ fn App() -> Element {
                     }
                 }
             }
+            if let Some(Restore::Done { replaced: Some(dir) }) = &current.restore {
+                section { class: "card", role: "status",
+                    p { "Restored. The wallet it replaced is kept in {dir}, with its own recovery words, in case you need it." }
+                    div { class: "controls",
+                        button { onclick: move |_| state.write().restore = None, "OK" }
+                    }
+                }
+            }
             if current.quit_when_done {
                 section { class: "card attention", role: "status",
                     p { "Cheers are paused, and Cheerflow quits once nothing's pending." }
@@ -536,6 +551,11 @@ fn App() -> Element {
                     backed_up: current.backed_up,
                     words: current.words.clone(),
                 }
+                BackupsView {
+                    backups: current.backups.clone(),
+                    note: current.backup_note.clone(),
+                    running,
+                }
                 SettingsView {
                     settings: current.settings.clone(),
                     saving: current.saving.clone(),
@@ -552,6 +572,13 @@ fn App() -> Element {
                     running,
                     accepting: current.accepting == Some(true),
                 }
+                section { class: "card",
+                    h2 { "Restore from a backup" }
+                    p { "Only for a wallet that has never received anything, like one Cheerflow just made: the restore takes its place, and it's kept in a folder beside it." }
+                    if running && !matches!(current.restore, Some(Restore::Done { .. })) {
+                        RestoreForm { restore: current.restore.clone(), replacing: true }
+                    }
+                }
             }
             div { hidden: view() != View::Main,
             match &current.phase {
@@ -562,6 +589,7 @@ fn App() -> Element {
                     p { class: "error", role: "alert", "The service stopped: {error}" }
                 },
                 Phase::Stopped(None) => rsx! { p { class: "muted", "The service has stopped." } },
+                Phase::NoWallet => rsx! { WelcomeView { restore: current.restore.clone() } },
                 Phase::Running => rsx! {},
             }
             div { class: "controls",
@@ -602,16 +630,25 @@ fn App() -> Element {
                             span { "{entry.text}" }
                             if let Some((fix, label)) = entry.fix {
                                 button {
-                                    onclick: move |_| view.set(match fix {
-                                        Fix::Review => View::Review,
-                                        Fix::Settings => View::Settings,
-                                    }),
+                                    onclick: {
+                                        let requests = requests.clone();
+                                        move |_| match fix {
+                                            Fix::Review => view.set(View::Review),
+                                            Fix::Settings => view.set(View::Settings),
+                                            Fix::RestoreNoted => {
+                                                let _ = requests.send(Request::RestoreNoted);
+                                            }
+                                        }
+                                    },
                                     "{label}"
                                 }
                             }
                         }
                     }
                 }
+            }
+            if let Some(backups) = current.backups.as_ref().filter(|_| running) {
+                p { class: "hint", {backups.last(now)} }
             }
             if let Some(link) = &current.link {
                 section { class: "card",
@@ -1173,6 +1210,203 @@ fn RefreshView(
             div { class: "controls",
                 button { class: "primary", r#type: "submit", disabled: !running || in_progress || !changed, "Save" }
                 output { role: "status", {saving_status(&saving, "Saved.")} }
+            }
+        }
+    }
+}
+
+/// First launch, with no wallet yet: a new one is the default, a restore
+/// the other choice (`restore-proposal.md` §2).
+#[component]
+fn WelcomeView(restore: Option<Restore>) -> Element {
+    let channels = use_context::<Channels>();
+    let requests = channels.requests.clone();
+    let busy = matches!(restore, Some(Restore::InProgress | Restore::Done { .. }));
+    rsx! {
+        section { class: "card",
+            h2 { "Welcome to Cheerflow" }
+            p { "Cheerflow makes a wallet on this computer for the money you're cheered." }
+            div { class: "controls",
+                button {
+                    class: "primary",
+                    disabled: busy,
+                    onclick: move |_| { let _ = requests.send(Request::CreateWallet); },
+                    "Start"
+                }
+            }
+            details { open: restore.is_some(),
+                summary { "Or restore a wallet from a backup" }
+                p { "With the recovery words and a backup file from your last installation. Your funds come back from the words; the backup brings back your cheers, settings and overlays." }
+                if !matches!(restore, Some(Restore::Done { .. })) {
+                    RestoreForm { restore: restore.clone(), replacing: false }
+                }
+            }
+        }
+    }
+}
+
+/// The recovery words and a backup file, and how the restore is going.
+/// `replacing`: it would take the place of the wallet that's running.
+#[component]
+fn RestoreForm(restore: Option<Restore>, replacing: bool) -> Element {
+    let channels = use_context::<Channels>();
+    let mut words = use_signal(String::new);
+    let mut file = use_signal(|| None::<PathBuf>);
+    let in_progress = restore == Some(Restore::InProgress);
+    let send = {
+        let requests = channels.requests.clone();
+        move |request: Request| {
+            let _ = requests.send(request);
+        }
+    };
+    let ready = file().is_some() && !words().trim().is_empty();
+    let start = {
+        let send = send.clone();
+        move |_| {
+            if let Some(file) = file() {
+                send(Request::Restore { words: words(), file });
+            }
+        }
+    };
+    rsx! {
+        div { class: "restore",
+            label { r#for: "restore-words", "Your recovery words" }
+            textarea {
+                id: "restore-words",
+                rows: 3,
+                autocomplete: "off",
+                spellcheck: false,
+                disabled: in_progress,
+                value: "{words}",
+                oninput: move |event| words.set(event.value()),
+            }
+            label { r#for: "restore-file", "The backup file" }
+            input {
+                id: "restore-file",
+                r#type: "file",
+                accept: ".tar",
+                disabled: in_progress,
+                onchange: move |event| file.set(event.files().first().map(|f| f.path())),
+            }
+            p { class: "hint", "A cheerflow-….tar file from a backups folder: the newest is the most complete." }
+            match &restore {
+                Some(Restore::InProgress) => rsx! {
+                    p { role: "status", "Checking the backup, then recovering your funds from the words with the Ark server. This can take a minute." }
+                },
+                Some(Restore::Failed(why)) => rsx! { p { class: "error", role: "alert", "{why}" } },
+                Some(Restore::Incomplete { failed_sats, failed, foreign }) => rsx! {
+                    p { class: "warning-text", role: "alert",
+                        {incomplete_text(*failed_sats, *failed, *foreign)}
+                    }
+                    div { class: "controls",
+                        button { onclick: { let send = send.clone(); move |_| send(Request::RestoreAnyway) }, "Go ahead anyway" }
+                        button { disabled: !ready, onclick: start.clone(), "Try again" }
+                    }
+                },
+                _ => rsx! {},
+            }
+            if !matches!(restore, Some(Restore::Incomplete { .. })) {
+                div { class: "controls",
+                    button {
+                        class: if replacing { "danger" } else { "primary" },
+                        disabled: in_progress || !ready,
+                        onclick: start,
+                        if replacing { "Replace this wallet" } else { "Restore" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What an incomplete recovery means, for the streamer.
+fn incomplete_text(failed_sats: u64, failed: usize, foreign: usize) -> String {
+    let mut text = String::from("Your funds came back from the words, but perhaps not all of them:");
+    if failed > 0 {
+        text.push_str(&format!(
+            " the Ark server couldn't say whether {} worth {} sats {} still yours.",
+            if failed == 1 { "one payment".to_owned() } else { format!("{failed} payments") },
+            group(failed_sats),
+            if failed == 1 { "is" } else { "are" },
+        ));
+    }
+    if foreign > 0 {
+        text.push_str(&format!(
+            " {foreign} more {} found that the wallet couldn't place.",
+            if foreign == 1 { "was" } else { "were" },
+        ));
+    }
+    text.push_str(" Trying again later may bring them back; going ahead keeps what came back.");
+    text
+}
+
+/// Where backups go, when the last was, and the second folder
+/// (`backups-proposal.md` §2.5).
+#[component]
+fn BackupsView(backups: Option<Backups>, note: Option<String>, running: bool) -> Element {
+    let channels = use_context::<Channels>();
+    let Some(backups) = backups else {
+        return rsx! {};
+    };
+    let send = {
+        let requests = channels.requests.clone();
+        move |request: Request| {
+            let _ = requests.send(request);
+        }
+    };
+    let now = nostr::types::Timestamp::now();
+    let attention = backups.failed.is_some() || (backups.second.is_none() && !backups.declined);
+    rsx! {
+        section { class: if attention { "card attention" } else { "card" },
+            h2 { "Backups" }
+            p { "Cheerflow backs up your cheers, settings and overlays: 5 minutes after a change, when you quit, and at least daily. Your funds come back from your recovery words; a backup brings back the rest. Backups are encrypted with a key from your words." }
+            p { {backups.last(now)} }
+            if let Some(why) = &backups.failed {
+                p { class: "error", "The last one failed: {why}" }
+            }
+            ul { class: "folders",
+                li { "{backups.local}" span { class: "muted", " (on this computer)" } }
+                if let Some(second) = &backups.second {
+                    li { "{second}" }
+                }
+            }
+            if backups.second.is_none() {
+                p { "Choose a second folder, on a USB drive or in a synced folder like Dropbox, so your backups survive this computer." }
+            }
+            div { class: "controls",
+                label { class: "button",
+                    input {
+                        r#type: "file",
+                        directory: true,
+                        hidden: true,
+                        disabled: !running,
+                        onchange: {
+                            let send = send.clone();
+                            move |event: FormEvent| {
+                                if let Some(folder) = event.files().first() {
+                                    send(Request::SetBackupFolder(Some(folder.path())));
+                                }
+                            }
+                        },
+                    }
+                    if backups.second.is_some() { "Choose another folder" } else { "Choose a second folder" }
+                }
+                if backups.second.is_some() {
+                    button {
+                        disabled: !running,
+                        onclick: { let send = send.clone(); move |_| send(Request::SetBackupFolder(None)) },
+                        "Stop using it"
+                    }
+                } else if !backups.declined {
+                    button {
+                        disabled: !running,
+                        onclick: { let send = send.clone(); move |_| send(Request::DeclineBackupFolder) },
+                        "Not now"
+                    }
+                }
+                if let Some(note) = &note {
+                    output { "{note}" }
+                }
             }
         }
     }

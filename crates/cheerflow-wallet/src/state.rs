@@ -289,11 +289,58 @@ pub enum Saving {
     Failed(String),
 }
 
+/// The backups, as the window shows them (`restore-proposal.md` §1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Backups {
+    /// When the last good backup was taken.
+    pub last_ok: Option<Timestamp>,
+    /// Why the last attempt failed, if it did.
+    pub failed: Option<String>,
+    /// The data directory's folder.
+    pub local: String,
+    /// The streamer's second folder, if set.
+    pub second: Option<String>,
+    /// The streamer said they don't want a second folder.
+    pub declined: bool,
+}
+
+impl Backups {
+    /// When the last backup was, for the main screen.
+    pub fn last(&self, now: Timestamp) -> String {
+        match self.last_ok {
+            Some(at) => format!("Last backup {}", crate::review::ago(at, now)),
+            None => "No backup yet: one is taken 5 minutes after a change.".to_owned(),
+        }
+    }
+}
+
+/// Where a restore is (`restore-proposal.md` §2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Restore {
+    /// Checking the backup, and recovering the funds from the words.
+    InProgress,
+    /// Nothing was changed, for this reason.
+    Failed(String),
+    /// Recovered, but Bark couldn't decide on some funds: their sats and
+    /// count, and how many it found beyond its gap limit. Waiting for the
+    /// streamer to go ahead or try again.
+    Incomplete {
+        failed_sats: u64,
+        failed: usize,
+        foreign: usize,
+    },
+    /// In place. `replaced`: where the wallet it replaced was moved;
+    /// Cheerflow must then be started again.
+    Done { replaced: Option<String> },
+}
+
 /// Where the service is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
     #[default]
     Starting,
+    /// No wallet yet: the streamer starts a new one or restores one.
+    NoWallet,
     Running,
     /// Stopped, with why if it failed.
     Stopped(Option<String>),
@@ -352,6 +399,14 @@ pub struct State {
     pub quitting: Option<Vec<String>>,
     /// Quitting once nothing's pending.
     pub quit_when_done: bool,
+    pub backups: Option<Backups>,
+    /// What the last change to the backup folder did.
+    pub backup_note: Option<String>,
+    /// The last restore asked for.
+    pub restore: Option<Restore>,
+    /// Restored from a backup, and the streamer hasn't yet read what to do
+    /// next.
+    pub restored: bool,
 }
 
 /// A change to what the window shows.
@@ -396,6 +451,25 @@ pub enum Update {
     RelaysSaving(Saving),
     /// The service stopped to start again on other relays.
     Restarting,
+    /// There's no wallet yet.
+    NoWallet,
+    /// Opening the wallet, new or restored.
+    Opening,
+    Backups(Backups),
+    /// A backup was taken at this time.
+    BackupTaken(Timestamp),
+    /// A backup failed, for this reason.
+    BackupFailed(String),
+    /// The second backup folder changed, or was declined.
+    BackupFolder {
+        second: Option<String>,
+        declined: bool,
+    },
+    /// What a change to the backup folder did.
+    BackupNote(String),
+    Restore(Restore),
+    /// Whether to say what to do after a restore.
+    Restored(bool),
     Stopped(Option<String>),
 }
 
@@ -452,6 +526,32 @@ impl State {
                 self.phase = Phase::Starting;
                 self.accepting = None;
             }
+            Update::NoWallet => self.phase = Phase::NoWallet,
+            Update::Opening => {
+                self.phase = Phase::Starting;
+                self.accepting = None;
+            }
+            Update::Backups(backups) => self.backups = Some(backups),
+            Update::BackupTaken(at) => {
+                if let Some(backups) = &mut self.backups {
+                    backups.last_ok = Some(at);
+                    backups.failed = None;
+                }
+            }
+            Update::BackupFailed(why) => {
+                if let Some(backups) = &mut self.backups {
+                    backups.failed = Some(why);
+                }
+            }
+            Update::BackupFolder { second, declined } => {
+                if let Some(backups) = &mut self.backups {
+                    backups.second = second;
+                    backups.declined = declined;
+                }
+            }
+            Update::BackupNote(note) => self.backup_note = Some(note),
+            Update::Restore(restore) => self.restore = Some(restore),
+            Update::Restored(restored) => self.restored = restored,
             Update::Stopped(error) => {
                 self.phase = Phase::Stopped(error);
                 self.accepting = None;
@@ -574,6 +674,14 @@ pub fn from_report(report: &Report) -> Vec<Update> {
                 relays.join(", ")
             ))]
         }
+        Report::BackedUp(taken) => vec![Update::BackupTaken(Timestamp::from_secs(taken.at))],
+        Report::Failed {
+            task: "backup",
+            error,
+        } => vec![
+            Update::BackupFailed(error.clone()),
+            Update::Notice(format!("The backup failed (will retry): {error}")),
+        ],
         Report::Failed { task, error } => {
             vec![Update::Notice(format!(
                 "{task} failed (will retry): {error}"
@@ -610,6 +718,62 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn follows_the_backups() {
+        let mut state = State::default();
+        // Before the ledger says, reports change nothing.
+        state.apply(Update::BackupTaken(Timestamp::from_secs(100)));
+        assert_eq!(state.backups, None);
+        state.apply(Update::Backups(Backups {
+            failed: Some("full".to_owned()),
+            local: "/data/backups".to_owned(),
+            ..Backups::default()
+        }));
+        let backups = state.backups.clone().unwrap();
+        assert_eq!(
+            backups.last(Timestamp::from_secs(100)),
+            "No backup yet: one is taken 5 minutes after a change."
+        );
+        let taken = cheerflow_service::backups::Taken {
+            at: 100,
+            why: cheerflow_service::ledger::BackupWhy::Changed,
+            files: Vec::new(),
+            pruned: Vec::new(),
+        };
+        for update in from_report(&Report::BackedUp(taken)) {
+            state.apply(update);
+        }
+        let backups = state.backups.clone().unwrap();
+        assert_eq!(backups.failed, None, "a good one clears the failure");
+        assert_eq!(
+            backups.last(Timestamp::from_secs(700)),
+            "Last backup 10 min ago"
+        );
+
+        let failed = from_report(&Report::Failed {
+            task: "backup",
+            error: "/media/stick isn't there".to_owned(),
+        });
+        assert_eq!(failed.len(), 2, "the status, and Activity: {failed:?}");
+        for update in failed {
+            state.apply(update);
+        }
+        assert_eq!(
+            state.backups.as_ref().unwrap().failed.as_deref(),
+            Some("/media/stick isn't there")
+        );
+        assert_eq!(state.unread(), 1);
+
+        state.apply(Update::BackupFolder {
+            second: Some("/media/stick".to_owned()),
+            declined: false,
+        });
+        assert_eq!(
+            state.backups.as_ref().unwrap().second.as_deref(),
+            Some("/media/stick")
+        );
+    }
 
     #[test]
     fn groups_thousands() {

@@ -3,7 +3,14 @@
 //! (`state::Event`); decisions to dialogs. The model is the pilot's, to be
 //! reviewed (`open_threads.md`).
 
+use nostr::types::Timestamp;
+
+use crate::review;
 use crate::state::{Name, State, group};
+
+/// A backup older than this is warned of: one is taken at least daily
+/// while Cheerflow runs.
+const BACKUP_AGE: u64 = 24 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
@@ -11,11 +18,13 @@ pub enum Severity {
     Info,
 }
 
-/// Where an entry's fix is.
+/// Where an entry's fix is, or what it does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fix {
     Review,
     Settings,
+    /// The streamer has read what to do after a restore.
+    RestoreNoted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +39,11 @@ pub struct Entry {
 
 /// The conditions that hold in `state`, warnings first.
 pub fn entries(state: &State) -> Vec<Entry> {
+    entries_at(state, Timestamp::now())
+}
+
+/// [`entries`], at `now`.
+pub fn entries_at(state: &State, now: Timestamp) -> Vec<Entry> {
     let mut entries = Vec::new();
     let mut add = |key: String, severity, text: String, fix| {
         entries.push(Entry {
@@ -52,6 +66,46 @@ pub fn entries(state: &State) -> Vec<Entry> {
                     overlay.name
                 ),
                 None,
+            );
+        }
+    }
+    // `restore-proposal.md` §2, step 8.
+    if state.restored {
+        add(
+            "restored".to_owned(),
+            Severity::Warning,
+            "Restored from a backup. Never run Cheerflow with these recovery words anywhere else again: two wallets on the same words answer the same cheers and spend the same funds. If you sent cheers to Streamlabs, connect it again."
+                .to_owned(),
+            Some((Fix::RestoreNoted, "Got it")),
+        );
+    }
+    if let Some(backups) = &state.backups {
+        match (&backups.failed, backups.last_ok) {
+            (Some(why), _) => add(
+                "backups".to_owned(),
+                Severity::Warning,
+                format!("The last backup failed: {why}"),
+                Some((Fix::Settings, "Backups")),
+            ),
+            (None, Some(at)) if now.as_secs().saturating_sub(at.as_secs()) > BACKUP_AGE => add(
+                "backups".to_owned(),
+                Severity::Warning,
+                format!(
+                    "The last backup was {}: cheers and settings since aren't in one.",
+                    review::ago(at, now)
+                ),
+                Some((Fix::Settings, "Backups")),
+            ),
+            _ => {}
+        }
+        // A reminder, until set or declined (`backups-proposal.md` §2.5).
+        if backups.second.is_none() && !backups.declined {
+            add(
+                "backup-folder".to_owned(),
+                Severity::Info,
+                "Your backups are only on this computer. Choose a second folder for them, on a USB drive or a synced folder, so they survive it."
+                    .to_owned(),
+                Some((Fix::Settings, "Choose a folder")),
             );
         }
     }
@@ -120,7 +174,7 @@ mod tests {
     use cheerflow_service::refresh::Thresholds;
 
     use super::*;
-    use crate::state::{Overlay, Update};
+    use crate::state::{Backups, Overlay, Update};
 
     fn overlay(alerts: bool, pages: usize) -> Overlay {
         Overlay {
@@ -173,5 +227,71 @@ mod tests {
             .find(|e| e.key == "refresh")
             .unwrap();
         assert_eq!(refresh.severity, Severity::Info);
+    }
+
+    fn backups(last_ok: Option<u64>, failed: Option<&str>, second: bool) -> Backups {
+        Backups {
+            last_ok: last_ok.map(Timestamp::from_secs),
+            failed: failed.map(str::to_owned),
+            local: "/data/backups".to_owned(),
+            second: second.then(|| "/media/stick".to_owned()),
+            declined: false,
+        }
+    }
+
+    fn keys_at(state: &State, now: u64) -> Vec<String> {
+        entries_at(state, Timestamp::from_secs(now))
+            .into_iter()
+            .map(|e| e.key)
+            .collect()
+    }
+
+    #[test]
+    fn warns_of_a_failed_or_old_backup() {
+        const NOW: u64 = 1_764_400_000;
+        let mut state = State::default();
+        assert!(keys_at(&state, NOW).is_empty(), "not known yet");
+
+        state.apply(Update::Backups(backups(Some(NOW - 600), None, true)));
+        assert!(keys_at(&state, NOW).is_empty(), "recent, two folders");
+        let old = NOW - 600 + BACKUP_AGE + 1;
+        assert_eq!(keys_at(&state, old), ["backups"]);
+        let text = &entries_at(&state, Timestamp::from_secs(old))[0].text;
+        assert!(text.contains("1 day ago"), "{text}");
+
+        state.apply(Update::BackupFailed("/media/stick isn't there".to_owned()));
+        let shown = entries_at(&state, Timestamp::from_secs(NOW));
+        assert_eq!(shown[0].severity, Severity::Warning);
+        assert!(shown[0].text.contains("isn't there"), "{shown:?}");
+        // A good one clears it.
+        state.apply(Update::BackupTaken(Timestamp::from_secs(NOW)));
+        assert!(keys_at(&state, NOW).is_empty());
+    }
+
+    #[test]
+    fn reminds_of_a_second_folder_until_set_or_declined() {
+        const NOW: u64 = 1_764_400_000;
+        let mut state = State::default();
+        state.apply(Update::Backups(backups(None, None, false)));
+        let shown = entries_at(&state, Timestamp::from_secs(NOW));
+        assert_eq!(shown.len(), 1, "no backup yet isn't a warning: {shown:?}");
+        assert_eq!(shown[0].key, "backup-folder");
+        assert_eq!(shown[0].severity, Severity::Info);
+        state.apply(Update::Backups(Backups {
+            declined: true,
+            ..backups(None, None, false)
+        }));
+        assert!(keys_at(&state, NOW).is_empty(), "declined");
+    }
+
+    #[test]
+    fn says_what_to_do_after_a_restore() {
+        let mut state = State::default();
+        state.apply(Update::Restored(true));
+        let shown = entries(&state);
+        assert_eq!(shown[0].key, "restored");
+        assert_eq!(shown[0].fix, Some((Fix::RestoreNoted, "Got it")));
+        state.apply(Update::Restored(false));
+        assert!(entries(&state).is_empty());
     }
 }
