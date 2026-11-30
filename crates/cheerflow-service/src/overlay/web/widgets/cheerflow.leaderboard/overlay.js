@@ -11,8 +11,10 @@ const title = document.getElementById("title");
 const cheers = new Map();
 let subscribedFrom = null;
 
-const start = () => Cheerflow.periodStart(cf.settings.period, {
+// The period's { start, end }; end null while it runs.
+const range = () => Cheerflow.periodRange(cf.settings.period, {
   timezone: cf.hello && cf.hello.timezone, weekStart: Number(cf.settings.week_start), since: cf.settings.since,
+  stream: cf.stream,
 });
 
 const render = () => {
@@ -21,7 +23,7 @@ const render = () => {
   document.documentElement.style.setProperty("--text", s.text_color);
   document.documentElement.style.setProperty("--accent", s.accent_color);
   Cheerflow.text(title, s.title);
-  const from = start();
+  const period = range();
   const now = cf.now();
   const donors = new Map();
   // In the streamer's currency; by sats if set so, or with no currency set.
@@ -34,7 +36,7 @@ const render = () => {
     let total = 0;
     let counted = false;
     for (const payment of cheer.payments) {
-      if (!payment.counted || payment.at < from) continue;
+      if (!payment.counted || !Cheerflow.inRange(payment.at, period)) continue;
       counted = true;
       if (!currency) total += Number(payment.sats) || 0;
       // Without an amount in my currency (no rate then, or another currency
@@ -67,7 +69,7 @@ const render = () => {
 
 const subscribe = () => {
   // History back to the period's start; a new period needs nothing older.
-  const from = start();
+  const from = range().start;
   if (subscribedFrom !== null && from >= subscribedFrom) return;
   subscribedFrom = from;
   cf.subscribe({ since: from }, (cheer) => { cheers.set(cheer.id, cheer); render(); });
@@ -75,5 +77,7 @@ const subscribe = () => {
 
 cf.onSettings(() => { subscribe(); render(); });
 cf.onStreamer(() => render());
+// A stream starting or ending moves "this stream".
+cf.onStream(() => { subscribe(); render(); });
 // Periods roll over, and cheers expire.
 setInterval(render, 30 * 1000);

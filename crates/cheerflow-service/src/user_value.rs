@@ -63,6 +63,13 @@ pub struct BackupFolderDeclinedAt;
 /// the streamer has read what to do next; `None` otherwise.
 pub struct RestoredAt;
 
+/// Whether OBS's streaming events start and end stream sessions
+/// (`stream-sessions-proposal.md` §3); on unless set.
+pub struct SessionsFollowObs;
+
+/// Whether a stream starting accepts cheers; on unless set.
+pub struct AcceptOnStreamStart;
+
 /// A unit for the balance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BalanceUnit {
@@ -80,6 +87,32 @@ impl sealed::Sealed for RefreshWhileAccepting {}
 impl sealed::Sealed for BackupFolder {}
 impl sealed::Sealed for BackupFolderDeclinedAt {}
 impl sealed::Sealed for RestoredAt {}
+impl sealed::Sealed for SessionsFollowObs {}
+impl sealed::Sealed for AcceptOnStreamStart {}
+
+impl UserValue for SessionsFollowObs {
+    type Value = bool;
+
+    fn read(ledger: &Ledger) -> anyhow::Result<Self::Value> {
+        Ok(read_setting(ledger, "sessions_follow_obs")? != Some(0))
+    }
+
+    fn write(ledger: &mut Ledger, value: &Self::Value) -> anyhow::Result<()> {
+        write_setting(ledger, "sessions_follow_obs", u64::from(*value))
+    }
+}
+
+impl UserValue for AcceptOnStreamStart {
+    type Value = bool;
+
+    fn read(ledger: &Ledger) -> anyhow::Result<Self::Value> {
+        Ok(read_setting(ledger, "accept_on_stream_start")? != Some(0))
+    }
+
+    fn write(ledger: &mut Ledger, value: &Self::Value) -> anyhow::Result<()> {
+        write_setting(ledger, "accept_on_stream_start", u64::from(*value))
+    }
+}
 
 impl UserValue for BackupFolder {
     type Value = Option<PathBuf>;

@@ -137,11 +137,11 @@
   // across `cheers`, from Unix time `from`, with `amountOf(payment, cheer)`
   // (a number; 0 to leave one out), the payment at which the total first
   // reaches `target`, as { seq, at, cheer }; null if it hasn't.
-  const crossing = (cheers, from, target, amountOf) => {
+  const crossing = (cheers, from, target, amountOf, to = null) => {
     const payments = [];
     for (const cheer of cheers) {
       for (const payment of cheer.payments) {
-        if (payment.at >= from) payments.push([payment, cheer]);
+        if (payment.at >= from && (to === null || payment.at <= to)) payments.push([payment, cheer]);
       }
     }
     payments.sort((a, b) => a[0].seq - b[0].seq);
@@ -275,11 +275,35 @@
       return String(template).replace(/\{(\w+)\}/g, (all, key) => (key in values ? values[key] : all));
     },
 
+    /// A period's range, in Unix seconds: { start, end }, `end` null while
+    /// it runs. "session" is this stream (stream-sessions-proposal.md §5):
+    /// the open one, else the last, from `stream` ({ current, last }, as
+    /// `cf.stream` gives it); with no stream yet, an empty range from now.
+    /// Every other period runs until now (periodStart).
+    periodRange(period, options = {}) {
+      if (period === "session") {
+        const { current = null, last = null } = options.stream || {};
+        if (current) return { start: Number(current.started_at), end: null };
+        if (last && last.ended_at !== null && last.ended_at !== undefined) {
+          return { start: Number(last.started_at), end: Number(last.ended_at) };
+        }
+        const now = Math.floor((options.now ?? Date.now()) / 1000);
+        return { start: now, end: now - 1 };
+      }
+      return { start: Cheerflow.periodStart(period, options), end: null };
+    },
+
+    /// Whether a payment's `at` falls in a range from periodRange.
+    inRange(at, range) {
+      return at >= range.start && (range.end === null || at <= range.end);
+    },
+
     /// When a period starts, in Unix seconds (browser-source.md §5.5):
     /// "day", "week", "month" (calendar, in `timezone`, IANA), "rolling7",
-    /// "rolling30", "since" (from `since`) or "all" (0). `weekStart`: 0 for
-    /// Sunday, 1 for Monday.
-    periodStart(period, { timezone, weekStart = 1, since = 0, now = Date.now() } = {}) {
+    /// "rolling30", "since" (from `since`), "all" (0), or "session" (see
+    /// periodRange). `weekStart`: 0 for Sunday, 1 for Monday.
+    periodStart(period, { timezone, weekStart = 1, since = 0, now = Date.now(), stream } = {}) {
+      if (period === "session") return Cheerflow.periodRange(period, { stream, now }).start;
       const day = 86400;
       if (period === "all") return 0;
       if (period === "since") return Number(since) || 0;
@@ -336,8 +360,18 @@
         record: new Map(),
         mine: new Map(),
         alerts: { paused: false, cleared_at: null },
+        // The open stream session, and the last ended one, asked for
+        // whenever none is open (stream-sessions-proposal.md §5).
+        stream: { current: null, last: null },
       };
       const now = () => Date.now() / 1000 + state.offset;
+      const setSession = (session) => {
+        const current = session || null;
+        const changed = (current && current.id) !== (state.stream.current && state.stream.current.id);
+        state.stream = { ...state.stream, current };
+        if (!current) post({ type: "sessions", limit: 1 });
+        if (changed) emit("cf_stream", state.stream);
+      };
       const inObs = () => !!(state.hello && state.hello.in_obs && !state.hello.preview);
 
       on("hello", (message) => {
@@ -348,7 +382,14 @@
         state.settings = merge(options.defaults, message.settings);
         state.streamer = message.streamer || { currency: null };
         emit("cf_streamer", state.streamer);
+        setSession(message.session);
         emit("cf_settings", state.settings);
+      });
+      on("sessions", (message) => {
+        const ended = (message.sessions || []).find((s) => s.ended_at !== null && s.ended_at !== undefined);
+        if (!ended || (state.stream.last && state.stream.last.id === ended.id && state.stream.last.ended_at === ended.ended_at)) return;
+        state.stream = { ...state.stream, last: ended };
+        emit("cf_stream", state.stream);
       });
       on("streamer", (message) => {
         state.streamer = message.streamer || { currency: null };
@@ -362,6 +403,7 @@
         state.status = message;
         if (message.server_time) state.offset = Number(message.server_time) - Date.now() / 1000;
         if (message.alerts) state.alerts = message.alerts;
+        if ("session" in message) setSession(message.session);
         emit("cf_alert_state", state.alerts);
       });
 
@@ -508,6 +550,12 @@
         onSettings(fn) { on("cf_settings", fn); if (state.hello) fn(state.settings); },
         onStreamer(fn) { on("cf_streamer", fn); if (state.hello) fn(state.streamer); },
         onStatus(fn) { on("status", fn); },
+        /// This stream (stream-sessions-proposal.md §5): { current, last },
+        /// each { id, started_at, ended_at } or null, for periodRange's
+        /// "session".
+        get stream() { return state.stream; },
+        /// Called when the open or last stream session changes.
+        onStream(fn) { on("cf_stream", fn); },
         onObs(fn) { on("obs", fn); },
         /// Shows alerts by the rules (§5.4.1), the streamer's shows and
         /// tests, one at a time, recorded as they start: `show(alert,

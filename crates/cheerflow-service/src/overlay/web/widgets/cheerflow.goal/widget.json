@@ -1,11 +1,11 @@
 {
   "id": "cheerflow.goal",
   "name": "Goal",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "protocol": 2,
   "overlay": "overlay.html",
   "settings_page": "settings.html",
-  "feeds": ["cheers", "shown"],
+  "feeds": ["cheers", "shown", "status"],
   "size": [800, 120],
   "remote_origins": [],
   "defaults": {

@@ -10,8 +10,10 @@ const cheers = new Map();
 const celebration = document.getElementById("celebration");
 let celebrating = false;
 
-const start = () => Cheerflow.periodStart(cf.settings.period, {
+// The period's { start, end }; end null while it runs.
+const range = () => Cheerflow.periodRange(cf.settings.period, {
   timezone: cf.hello && cf.hello.timezone, weekStart: Number(cf.settings.week_start), since: cf.settings.since,
+  stream: cf.stream,
 });
 
 // What a payment adds, in `currency` (null for sats): counted payments
@@ -34,7 +36,7 @@ const render = () => {
   root.setProperty("--text", s.text_color);
   root.setProperty("--bar", s.bar_color);
   root.setProperty("--track", s.track_color);
-  const from = start();
+  const period = range();
   // In the streamer's currency, even with nothing counted yet; in sats if
   // set so, or with no currency set.
   const currency = Cheerflow.totalIn(s.unit, cf.streamer);
@@ -42,7 +44,7 @@ const render = () => {
   let total = 0;
   for (const cheer of cheers.values()) {
     for (const payment of cheer.payments) {
-      if (payment.at < from) continue;
+      if (!Cheerflow.inRange(payment.at, period)) continue;
       total += add(payment, cheer);
     }
   }
@@ -52,15 +54,15 @@ const render = () => {
   Cheerflow.text(document.getElementById("numbers"), `${format(total)} / ${format(target)}`);
   const share = target > 0 ? Math.min(1, total / target) : 0;
   document.getElementById("bar").style.width = `${(share * 100).toFixed(2)}%`;
-  celebrate(from, target, add);
+  celebrate(period, target, add);
 };
 
 // Once per crossing, on every page live, and caught up by OBS after a
 // reload (browser-source.md §5.4.2): the payment that crossed the target,
 // added up in seq order, is what's recorded.
-const celebrate = async (from, target, add) => {
+const celebrate = async (period, target, add) => {
   if (!cf.settings.celebrate || celebrating || target <= 0) return;
-  const crossed = Cheerflow.crossing([...cheers.values()], from, target, add);
+  const crossed = Cheerflow.crossing([...cheers.values()], period.start, target, add, period.end);
   if (!crossed || !cf.due("goal/reached", crossed.seq, crossed.at)) return;
   celebrating = true;
   cf.shown("goal/reached", crossed.seq, crossed.at, null);
@@ -77,7 +79,7 @@ const celebrate = async (from, target, add) => {
 
 let subscribedFrom = null;
 const subscribe = () => {
-  const from = start();
+  const from = range().start;
   if (subscribedFrom !== null && from >= subscribedFrom) return;
   subscribedFrom = from;
   cf.subscribe({ since: from }, (cheer) => { cheers.set(cheer.id, cheer); render(); });
@@ -85,5 +87,7 @@ const subscribe = () => {
 
 cf.onSettings(() => { subscribe(); render(); });
 cf.onStreamer(() => render());
+// A stream starting or ending moves "this stream".
+cf.onStream(() => { subscribe(); render(); });
 // Periods roll over, and cheers expire.
 setInterval(render, 30 * 1000);

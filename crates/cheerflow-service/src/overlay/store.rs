@@ -11,7 +11,7 @@ use nostr::types::Timestamp;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
-use crate::ledger::{BUSY_TIMEOUT, secs};
+use crate::ledger::{BUSY_TIMEOUT, StreamSession, secs};
 
 /// The most cheers one read returns.
 pub const MAX_PAGE: u32 = 1_000;
@@ -78,6 +78,11 @@ impl Store {
             "the ledger has no versioned cheers (version {version})"
         );
         Ok(Store { conn })
+    }
+
+    /// The last `limit` stream sessions, newest first.
+    pub fn sessions(&self, limit: u32) -> anyhow::Result<Vec<StreamSession>> {
+        crate::ledger::sessions(&self.conn, limit)
     }
 
     /// The newest feed position; 0 if none.

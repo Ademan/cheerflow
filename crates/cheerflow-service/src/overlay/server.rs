@@ -38,6 +38,7 @@ use super::assets;
 use super::instances::{Instance, Instances, SaveError, random, same_secret};
 use super::store::{AlertState, Show, Shown, Store};
 use super::widgets::{self, Manifest, Registry};
+use crate::ledger::StreamSession;
 
 /// The feed protocol's version (`browser-source.md` §5.2).
 pub const PROTOCOL: u32 = 2;
@@ -82,7 +83,12 @@ pub struct Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Status {
     pub accepting: bool,
+    /// The open stream session, if any (`stream-sessions-proposal.md` §5).
+    pub session: Option<StreamSession>,
 }
+
+/// How many past sessions a `sessions` request can ask for.
+const MAX_SESSIONS: u32 = 100;
 
 /// The streamer's own settings that widgets need: sent to every page in
 /// `hello` and again, as a `streamer` message, when they change.
@@ -358,12 +364,12 @@ impl Overlay {
 
     /// Sends `instance`'s pages its status, after the streamer changed it.
     async fn send_status(&self, instance: &str) -> anyhow::Result<()> {
-        let accepting = self.shared.status.borrow().accepting;
+        let current = *self.shared.status.borrow();
         let state = self.shared.store.lock().unwrap().alert_state(instance)?;
         self.send(
             instance,
             &[PageKind::Overlay, PageKind::Preview, PageKind::Settings],
-            status_message(accepting, Some(state)),
+            status_message(current, Some(state)),
         )
         .await
     }
@@ -741,8 +747,7 @@ async fn page(
         "preview": mode == Mode::Preview,
         "server_time": Timestamp::now().as_secs(),
         "timezone": timezone(),
-        // Stream sessions aren't kept yet (browser-source.md §5.5).
-        "session": Value::Null,
+        "session": session_value(status.borrow().session),
         "custom_css": instance.custom_css,
         "accepting": status.borrow_and_update().accepting,
         "preview_url": preview_url,
@@ -780,8 +785,8 @@ async fn page(
         }
     }
     send(&mut socket, &hello).await?;
-    let accepting = status.borrow().accepting;
-    send(&mut socket, &status_message(accepting, state)).await?;
+    let current = *status.borrow();
+    send(&mut socket, &status_message(current, state)).await?;
 
     let id = shared.page_id();
     let (to_page, mut from_hub) = mpsc::channel::<Value>(64);
@@ -836,13 +841,13 @@ async fn page(
                 }
             }
             Ok(()) = status.changed(), if manifest.has_feed("status") || mode == Mode::Settings => {
-                let accepting = status.borrow_and_update().accepting;
+                let current = *status.borrow_and_update();
                 let state = if alerts && mode == Mode::Overlay {
                     shared.store.lock().unwrap().alert_state(&instance.id).ok()
                 } else {
                     None
                 };
-                send(&mut socket, &status_message(accepting, state)).await?;
+                send(&mut socket, &status_message(current, state)).await?;
             }
             Ok(()) = streamer.changed() => {
                 let value = streamer_value(*streamer.borrow_and_update());
@@ -916,6 +921,35 @@ async fn handle(
                 Err(error) => {
                     shared.fail(&error);
                     Some(json!({ "type": "error", "code": "feed", "message": error.to_string() }))
+                }
+            }
+        }
+        // Past and current stream sessions, newest first, so a "this
+        // stream" period works between streams (§5.5).
+        "sessions" if manifest.has_feed("cheers") || mode == Mode::Settings => {
+            let limit = message["limit"]
+                .as_u64()
+                .map_or(1, |limit| limit.clamp(1, u64::from(MAX_SESSIONS)) as u32);
+            let read = shared.store.lock().unwrap().sessions(limit);
+            match read {
+                Ok(sessions) => {
+                    let sessions: Vec<Value> = sessions
+                        .iter()
+                        .map(|session| {
+                            json!({
+                                "id": session.id,
+                                "started_at": session.started_at,
+                                "ended_at": session.ended_at,
+                            })
+                        })
+                        .collect();
+                    Some(json!({ "type": "sessions", "request": request, "sessions": sessions }))
+                }
+                Err(error) => {
+                    shared.fail(&error);
+                    Some(
+                        json!({ "type": "error", "request": request, "code": "sessions", "message": error.to_string() }),
+                    )
                 }
             }
         }
@@ -1233,18 +1267,26 @@ fn streamer_value(streamer: Streamer) -> Value {
     json!({ "currency": currency })
 }
 
-fn status_message(accepting: bool, alerts: Option<AlertState>) -> Value {
+fn status_message(status: Status, alerts: Option<AlertState>) -> Value {
     let mut message = json!({
         "type": "status",
         "server_time": Timestamp::now().as_secs(),
-        "accepting": accepting,
-        // Stream sessions aren't kept yet (browser-source.md §5.5).
-        "session": Value::Null,
+        "accepting": status.accepting,
+        "session": session_value(status.session),
     });
     if let Some(alerts) = alerts {
         message["alerts"] = json!({ "paused": alerts.paused, "cleared_at": alerts.cleared_at });
     }
     message
+}
+
+/// The open session for `hello` and `status`: `{ id, started_at }`, or
+/// null between streams.
+fn session_value(session: Option<StreamSession>) -> Value {
+    match session {
+        Some(session) => json!({ "id": session.id, "started_at": session.started_at }),
+        None => Value::Null,
+    }
 }
 
 fn command_message(command: Value) -> Value {
@@ -1347,21 +1389,24 @@ mod tests {
         }
     }
 
-    async fn fixture(name: &str) -> Fixture {
-        let dir =
-            std::env::temp_dir().join(format!("cheerflow-overlay-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let ledger = dir.join("cheerflow.sqlite3");
-        let identity = Identity {
+    fn identity() -> Identity {
+        Identity {
             network: Network::Regtest,
             bark_fingerprint: Fingerprint::from_str("0a1b2c3d").unwrap(),
             service_pubkey: PublicKey::from_hex(
                 "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
             )
             .unwrap(),
-        };
-        drop(Ledger::open(&ledger, &identity).unwrap());
+        }
+    }
+
+    async fn fixture(name: &str) -> Fixture {
+        let dir =
+            std::env::temp_dir().join(format!("cheerflow-overlay-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = dir.join("cheerflow.sqlite3");
+        drop(Ledger::open(&ledger, &identity()).unwrap());
         let manifest = widgets::manifest("cheerflow.alert").unwrap().unwrap();
         let instance = Instances::new(&dir)
             .create("cheerflow.alert", "Alerts", manifest.defaults)
@@ -1759,8 +1804,69 @@ mod tests {
         assert!(summary[0].paused && summary[0].alerts);
 
         // Accepting reaches pages of widgets with the status feed.
-        f.status.send_replace(Status { accepting: true });
+        f.status.send_replace(Status {
+            accepting: true,
+            session: None,
+        });
         assert_eq!(page.recv_type("status").await["accepting"], true);
+    }
+
+    /// The open session reaches pages in `hello` and `status`, and past
+    /// ones are listed on request (stream-sessions-proposal.md §5).
+    #[tokio::test]
+    async fn pages_hear_of_stream_sessions() {
+        use crate::ledger::SessionBy;
+
+        let f = fixture("sessions").await;
+        let ledger = Ledger::open(&f.dir.join("cheerflow.sqlite3"), &identity()).unwrap();
+        let first = ledger
+            .start_session(Timestamp::from_secs(1_000), SessionBy::Obs)
+            .unwrap();
+        f.status.send_replace(Status {
+            accepting: true,
+            session: Some(first),
+        });
+
+        let manifest = widgets::manifest("cheerflow.leaderboard").unwrap().unwrap();
+        let board = Instances::new(&f.dir)
+            .create("cheerflow.leaderboard", "Board", manifest.defaults)
+            .unwrap();
+        let origin = format!("http://{}", f.host());
+        let path = format!("/i/{}/{}/ws", board.id, board.token);
+        let mut page = Client::connect(f.overlay.addr, &f.host(), &path, &origin)
+            .await
+            .unwrap();
+        let current = json!({ "id": first.id, "started_at": 1_000 });
+        assert_eq!(page.recv_type("hello").await["session"], current);
+        assert_eq!(page.recv_type("status").await["session"], current);
+
+        // Ended: status says so, and the list has its end.
+        ledger
+            .end_session(Timestamp::from_secs(4_600), SessionBy::Obs)
+            .unwrap();
+        f.status.send_replace(Status {
+            accepting: true,
+            session: None,
+        });
+        assert_eq!(page.recv_type("status").await["session"], Value::Null);
+        page.send(&json!({ "type": "sessions", "request": 7, "limit": 5 }))
+            .await;
+        let listed = page.recv_type("sessions").await;
+        assert_eq!(listed["request"], 7);
+        assert_eq!(
+            listed["sessions"],
+            json!([{ "id": first.id, "started_at": 1_000, "ended_at": 4_600 }])
+        );
+
+        // Newest first; one unless asked for more.
+        let second = ledger
+            .start_session(Timestamp::from_secs(9_000), SessionBy::App)
+            .unwrap();
+        page.send(&json!({ "type": "sessions" })).await;
+        assert_eq!(
+            page.recv_type("sessions").await["sessions"],
+            json!([{ "id": second.id, "started_at": 9_000, "ended_at": null }])
+        );
     }
 
     #[tokio::test]

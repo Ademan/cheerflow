@@ -137,3 +137,48 @@ test("totals are in the streamer's currency, even at zero", () => {
   assert.match(Cheerflow.formatTotal(1.5, { code: "KWD", places: 3 }), /1\.500/);
   assert.strictEqual(Cheerflow.formatTotal(3.5, null), `${(4).toLocaleString()} sats`);
 });
+
+test("this stream: the open session, else the last, else nothing yet", async () => {
+  const cf = Cheerflow.overlay({});
+  let heard = null;
+  cf.onStream((stream) => { heard = stream; });
+  posted.length = 0;
+
+  // No session open: the page asks for the last one. (Overlays of the
+  // tests above share the bus, so each asks.)
+  deliver(hello({ session: null }));
+  const asked = posted.filter((m) => m.type === "sessions");
+  assert.ok(asked.length >= 1);
+  for (const ask of asked) assert.deepStrictEqual(ask, { type: "sessions", limit: 1 });
+  const none = Cheerflow.periodRange("session", { stream: cf.stream, now: T0 * 1000 });
+  assert.deepStrictEqual(none, { start: T0, end: T0 - 1 }, "empty before any stream");
+  assert.strictEqual(Cheerflow.inRange(T0, none), false);
+
+  const last = { id: 1, started_at: T0 - 7200, ended_at: T0 - 3600 };
+  deliver({ type: "sessions", sessions: [last] });
+  assert.deepStrictEqual(cf.stream, { current: null, last });
+  const between = Cheerflow.periodRange("session", { stream: cf.stream });
+  assert.deepStrictEqual(between, { start: T0 - 7200, end: T0 - 3600 });
+  assert.strictEqual(Cheerflow.inRange(T0 - 3600, between), true);
+  assert.strictEqual(Cheerflow.inRange(T0 - 3599, between), false);
+
+  // A stream starts: from its start, open-ended.
+  heard = null;
+  deliver({ type: "status", server_time: T0, session: { id: 2, started_at: T0 - 60 } });
+  assert.strictEqual(heard.current.id, 2);
+  assert.deepStrictEqual(Cheerflow.periodRange("session", { stream: cf.stream }), { start: T0 - 60, end: null });
+  assert.strictEqual(Cheerflow.periodStart("session", { stream: cf.stream }), T0 - 60);
+  // The same session again changes nothing.
+  heard = null;
+  deliver({ type: "status", server_time: T0, session: { id: 2, started_at: T0 - 60 } });
+  assert.strictEqual(heard, null);
+
+  // Other periods are unchanged: open-ended from their start.
+  assert.deepStrictEqual(Cheerflow.periodRange("since", { since: 5 }), { start: 5, end: null });
+
+  // A goal crossed after the stream ended isn't this stream's.
+  const add = (payment) => payment.sats;
+  const cheers = [cheer("in", 1, T0 - 7000), cheer("after", 2, T0 - 100)];
+  assert.strictEqual(Cheerflow.crossing(cheers, between.start, 2000, add, between.end), null);
+  assert.strictEqual(Cheerflow.crossing(cheers, between.start, 2000, add).cheer, "after");
+});

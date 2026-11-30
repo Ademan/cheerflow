@@ -1,11 +1,11 @@
 {
   "id": "cheerflow.leaderboard",
   "name": "Leaderboard",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "protocol": 2,
   "overlay": "overlay.html",
   "settings_page": "settings.html",
-  "feeds": ["cheers"],
+  "feeds": ["cheers", "status"],
   "size": [500, 500],
   "remote_origins": [],
   "defaults": {

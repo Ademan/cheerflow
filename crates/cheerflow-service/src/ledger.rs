@@ -27,7 +27,7 @@ use crate::delivery::{self, Undelivered};
 use crate::instrument::Admission;
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -584,6 +584,80 @@ ALTER TABLE app_setup ADD COLUMN backup_folder_declined_at INTEGER;
 ALTER TABLE app_setup ADD COLUMN restored_at INTEGER;
 ";
 
+/// Version 16: stream sessions (`stream-sessions-proposal.md`), and the
+/// two settings for them, read and written as [`crate::user_value`]s.
+const STREAM_SESSIONS: &str = "
+-- A stream: started and ended by OBS's events or the streamer, separate
+-- from accepting and paused. At most one is open (ended_at NULL).
+CREATE TABLE stream_sessions (
+    id             INTEGER PRIMARY KEY,
+    started_at     INTEGER NOT NULL,
+    ended_at       INTEGER CHECK (ended_at IS NULL OR ended_at >= started_at),
+    started_by     TEXT NOT NULL CHECK (started_by IN ('obs', 'app')),
+    ended_by       TEXT CHECK (ended_by IN ('obs', 'app', 'startup')),
+    CHECK ((ended_at IS NULL) = (ended_by IS NULL))
+);
+CREATE UNIQUE INDEX stream_sessions_open ON stream_sessions ((ended_at IS NULL))
+    WHERE ended_at IS NULL;
+-- Start and end sessions with OBS's streaming events; NULL is the default,
+-- on.
+ALTER TABLE app_settings ADD COLUMN sessions_follow_obs INTEGER
+    CHECK (sessions_follow_obs IN (0, 1));
+-- Accept cheers when a stream starts; NULL is the default, on.
+ALTER TABLE app_settings ADD COLUMN accept_on_stream_start INTEGER
+    CHECK (accept_on_stream_start IN (0, 1));
+";
+
+/// A stream session (`stream-sessions-proposal.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamSession {
+    pub id: i64,
+    pub started_at: u64,
+    /// `None` while it's open.
+    pub ended_at: Option<u64>,
+}
+
+/// What started or ended a stream session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionBy {
+    /// OBS's streaming events, from a browser source.
+    Obs,
+    /// The streamer, in the app.
+    App,
+    /// Found open and stale when Cheerflow started (ends only).
+    Startup,
+}
+
+impl SessionBy {
+    pub fn name(self) -> &'static str {
+        match self {
+            SessionBy::Obs => "obs",
+            SessionBy::App => "app",
+            SessionBy::Startup => "startup",
+        }
+    }
+}
+
+const SESSION_COLUMNS: &str = "SELECT id, started_at, ended_at FROM stream_sessions";
+
+fn session_from_row(row: &rusqlite::Row) -> rusqlite::Result<StreamSession> {
+    Ok(StreamSession {
+        id: row.get(0)?,
+        started_at: row.get::<_, i64>(1)? as u64,
+        ended_at: row.get::<_, Option<i64>>(2)?.map(|at| at as u64),
+    })
+}
+
+/// The last `limit` stream sessions on `conn`, newest first: for the
+/// ledger, and for the overlay's own connection.
+pub(crate) fn sessions(conn: &Connection, limit: u32) -> anyhow::Result<Vec<StreamSession>> {
+    let mut statement = conn.prepare(&format!("{SESSION_COLUMNS} ORDER BY id DESC LIMIT ?1"))?;
+    let sessions = statement
+        .query_map(params![limit], session_from_row)?
+        .collect::<Result<_, _>>()?;
+    Ok(sessions)
+}
+
 /// Tables whose changes don't make a backup due: the log, which grows with
 /// every status and pass; the outbox and the overlay's commands, which are
 /// in flight and done with in seconds; and the backups' own bookkeeping.
@@ -898,6 +972,7 @@ impl Ledger {
                 tx.execute_batch(PAYMENTS)?;
                 tx.execute_batch(BACKUPS)?;
                 tx.execute_batch(BACKUP_SETUP)?;
+                tx.execute_batch(STREAM_SESSIONS)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -957,6 +1032,9 @@ impl Ledger {
                     }
                     if version < 15 {
                         tx.execute_batch(BACKUP_SETUP)?;
+                    }
+                    if version < 16 {
+                        tx.execute_batch(STREAM_SESSIONS)?;
                     }
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
@@ -1068,6 +1146,59 @@ impl Ledger {
             last_ok,
             last_attempt,
         })
+    }
+
+    /// Starts a stream session at `at`, if none is open; the open one
+    /// otherwise.
+    pub fn start_session(&self, at: Timestamp, by: SessionBy) -> anyhow::Result<StreamSession> {
+        if let Some(open) = self.current_session()? {
+            return Ok(open);
+        }
+        self.conn.execute(
+            "INSERT INTO stream_sessions (started_at, started_by) VALUES (?1, ?2)",
+            params![secs(at), by.name()],
+        )?;
+        self.current_session()?
+            .context("the session just started isn't open")
+    }
+
+    /// Ends the open stream session at `at` (or when it started, if
+    /// earlier), and returns it; `None` if none was open.
+    pub fn end_session(
+        &self,
+        at: Timestamp,
+        by: SessionBy,
+    ) -> anyhow::Result<Option<StreamSession>> {
+        let Some(open) = self.current_session()? else {
+            return Ok(None);
+        };
+        let at = at.as_secs().max(open.started_at);
+        self.conn.execute(
+            "UPDATE stream_sessions SET ended_at = ?1, ended_by = ?2 WHERE id = ?3",
+            params![at as i64, by.name(), open.id],
+        )?;
+        Ok(Some(StreamSession {
+            ended_at: Some(at),
+            ..open
+        }))
+    }
+
+    /// The open stream session, if any.
+    pub fn current_session(&self) -> anyhow::Result<Option<StreamSession>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("{SESSION_COLUMNS} WHERE ended_at IS NULL"),
+                [],
+                session_from_row,
+            )
+            .optional()?)
+    }
+
+    /// The last `limit` stream sessions, newest first, the open one
+    /// included.
+    pub fn sessions(&self, limit: u32) -> anyhow::Result<Vec<StreamSession>> {
+        sessions(&self.conn, limit)
     }
 
     /// Adds an address that Bark has derived to the pool, free.
@@ -2500,7 +2631,9 @@ pub(crate) mod tests {
     use nostr::key::Keys;
 
     use super::*;
-    use crate::user_value::{BackupFolder, BackupFolderDeclinedAt, RestoredAt};
+    use crate::user_value::{
+        AcceptOnStreamStart, BackupFolder, BackupFolderDeclinedAt, RestoredAt, SessionsFollowObs,
+    };
 
     /// A ledger file in a fresh temporary directory, removed on drop.
     pub(crate) struct TempLedger {
@@ -3923,9 +4056,10 @@ pub(crate) mod tests {
         )
     }
 
-    /// Undoes schema versions 15 and 14: the backups' settings, then their
-    /// tables and triggers.
+    /// Undoes schema versions 16, 15 and 14: the stream sessions, the
+    /// backups' settings, then their tables and triggers.
     fn undo_backups(ledger: &Ledger) {
+        ledger.conn.execute_batch(UNDO_SESSIONS).unwrap();
         ledger.conn.execute_batch(UNDO_BACKUP_SETUP).unwrap();
         let triggers: Vec<String> = ledger
             .conn
@@ -3952,6 +4086,103 @@ pub(crate) mod tests {
          ALTER TABLE app_setup DROP COLUMN backup_folder_declined_at;
          ALTER TABLE app_setup DROP COLUMN restored_at;";
 
+    /// Undoes schema version 16.
+    const UNDO_SESSIONS: &str = "DROP TABLE stream_sessions;
+         ALTER TABLE app_settings DROP COLUMN sessions_follow_obs;
+         ALTER TABLE app_settings DROP COLUMN accept_on_stream_start;";
+
+    /// A version 15 ledger gains stream sessions, none yet.
+    #[test]
+    fn migrates_a_version_15_ledger() {
+        let temp = TempLedger::new("migrate-15");
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger
+            .conn
+            .execute_batch(&format!("{UNDO_SESSIONS} PRAGMA user_version = 15;"))
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        assert_eq!(ledger.current_session().unwrap(), None);
+        assert!(ledger.sessions(10).unwrap().is_empty());
+        assert!(
+            ledger.user_value(SessionsFollowObs).unwrap(),
+            "on by default"
+        );
+        assert!(
+            ledger.user_value(AcceptOnStreamStart).unwrap(),
+            "on by default"
+        );
+        let mut ledger = ledger;
+        ledger.set_user_value(AcceptOnStreamStart, false).unwrap();
+        assert!(!ledger.user_value(AcceptOnStreamStart).unwrap());
+        assert!(ledger.user_value(SessionsFollowObs).unwrap());
+        let before = ledger.backup_changes().unwrap();
+        ledger
+            .start_session(Timestamp::from_secs(NOW), SessionBy::Obs)
+            .unwrap();
+        assert_eq!(
+            ledger.backup_changes().unwrap(),
+            before + 1,
+            "a change to back up"
+        );
+    }
+
+    #[test]
+    fn one_stream_session_is_open_at_a_time() {
+        let temp = TempLedger::new("sessions");
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        assert_eq!(
+            ledger
+                .end_session(Timestamp::from_secs(NOW), SessionBy::App)
+                .unwrap(),
+            None
+        );
+
+        let first = ledger
+            .start_session(Timestamp::from_secs(NOW), SessionBy::Obs)
+            .unwrap();
+        assert_eq!((first.started_at, first.ended_at), (NOW, None));
+        // Starting again while one is open is that one.
+        let again = ledger
+            .start_session(Timestamp::from_secs(NOW + 60), SessionBy::App)
+            .unwrap();
+        assert_eq!(again, first);
+        assert_eq!(ledger.current_session().unwrap(), Some(first));
+
+        let ended = ledger
+            .end_session(Timestamp::from_secs(NOW + 3600), SessionBy::Obs)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ended.ended_at, Some(NOW + 3600));
+        assert_eq!(ledger.current_session().unwrap(), None);
+        // The database refuses a second open one, whoever writes it.
+        let second = ledger
+            .start_session(Timestamp::from_secs(NOW + 7200), SessionBy::App)
+            .unwrap();
+        assert!(
+            ledger
+                .conn
+                .execute(
+                    "INSERT INTO stream_sessions (started_at, started_by) VALUES (1, 'app')",
+                    [],
+                )
+                .is_err()
+        );
+        // An end before the start (a clock stepping back) ends at the start.
+        let short = ledger
+            .end_session(Timestamp::from_secs(NOW), SessionBy::Startup)
+            .unwrap()
+            .unwrap();
+        assert_eq!(short.ended_at, Some(NOW + 7200));
+
+        let listed = ledger.sessions(10).unwrap();
+        assert_eq!(
+            listed.iter().map(|s| s.id).collect::<Vec<_>>(),
+            [second.id, first.id]
+        );
+        assert_eq!(ledger.sessions(1).unwrap(), [short]);
+    }
+
     /// A version 14 ledger gains the backups' settings, none set.
     #[test]
     fn migrates_a_version_14_ledger() {
@@ -3959,7 +4190,9 @@ pub(crate) mod tests {
         let mut ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         ledger
             .conn
-            .execute_batch(&format!("{UNDO_BACKUP_SETUP} PRAGMA user_version = 14;"))
+            .execute_batch(&format!(
+                "{UNDO_SESSIONS} {UNDO_BACKUP_SETUP} PRAGMA user_version = 14;"
+            ))
             .unwrap();
         drop(ledger);
         ledger = Ledger::open(&temp.path(), &identity()).unwrap();

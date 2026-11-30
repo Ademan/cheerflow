@@ -20,7 +20,7 @@ use crate::backups::{Backups, Taken};
 use crate::endpoints::{self, EndpointSettings, PublishTo};
 use crate::host;
 use crate::instrument::{Failures, KeyUse, LevelsLog, Tally};
-use crate::ledger::{BackupWhy, Credit, Ledger};
+use crate::ledger::{BackupWhy, Credit, Ledger, StreamSession};
 use crate::outbox::{self, Flushed};
 use crate::overlay::Feeder;
 use crate::overlay::feed::Prepared;
@@ -230,6 +230,7 @@ pub async fn run(
 ) -> anyhow::Result<Stopped> {
     let relays = Relays::connect(&keys, &pipeline.relays(), Timestamp::now()).await?;
     let mut notifications = service.wallet.subscribe_notifications();
+    let session = service.ledger.current_session()?;
     let mut runner = Runner {
         service,
         keys,
@@ -242,6 +243,7 @@ pub async fn run(
         relays,
         reports,
         last_status: Timestamp::from_secs(0),
+        session,
         in_review: HashSet::new(),
         out_of_round: OutOfRound::default(),
         tally: Tally::default(),
@@ -379,6 +381,8 @@ struct Runner<R, S> {
     /// key, and of two with the same `created_at` not necessarily the newer,
     /// so each status is created strictly after the last.
     last_status: Timestamp,
+    /// The open stream session, as the overlay is told.
+    session: Option<StreamSession>,
     /// The review queue as last seen, by label, to report only arrivals.
     in_review: HashSet<String>,
     /// Which VTXOs came out of round, as found so far.
@@ -509,7 +513,10 @@ impl<R: Rates, S: Sink> Runner<R, S> {
         self.last_status = now;
         let accepting = !self.pipeline.is_paused();
         if let Some(overlay) = &self.overlay {
-            overlay.status.send_replace(OverlayStatus { accepting });
+            overlay.status.send_replace(OverlayStatus {
+                accepting,
+                session: self.session,
+            });
         }
         let published = if accepting {
             self.relays.heartbeat(now).await
