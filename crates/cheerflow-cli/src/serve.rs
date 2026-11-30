@@ -22,7 +22,7 @@ use cheerflow_service::overlay::server::{DEFAULT_PORT, Event};
 use cheerflow_service::pipeline::{self, Outcome, Pipeline};
 use cheerflow_service::pool::PoolSize;
 use cheerflow_service::profile;
-use cheerflow_service::run::{Command, Report};
+use cheerflow_service::run::{Command, Report, StreamChange, StreamCommand};
 use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::Service;
 use cheerflow_service::streamlabs::{self, Account, Credentials, Streamlabs};
@@ -438,17 +438,29 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
         tokio::select! {
             result = &mut running => break result,
             Some(report) = reports.recv() => {
+                if let Report::Status { accepting: now, .. } = &report {
+                    accepting = *now;
+                }
                 print_report(&report);
+                if let Report::Stream(stream) = &report
+                    && (stream.session.is_some() || stream.obs_live)
+                    && !accepting
+                {
+                    println!("You're live, but cheers are paused: type `accept` to take them.");
+                }
                 after_report(&report);
             }
             _ = tokio::signal::ctrl_c() => commands.send(Command::Shutdown).await?,
             Some(event) = async { events.as_mut()?.recv().await }, if events.is_some() => {
                 match event {
-                    Event::Streaming { started: true, .. } if !accepting => println!(
-                        "OBS started streaming, but cheers are paused: type `accept` to take them."
-                    ),
                     Event::Streaming { started, .. } => {
-                        println!("OBS {} streaming.", if started { "started" } else { "stopped" })
+                        println!("OBS {} streaming.", if started { "started" } else { "stopped" });
+                        let command = if started {
+                            StreamCommand::ObsStarted
+                        } else {
+                            StreamCommand::ObsStopped
+                        };
+                        commands.send(Command::Stream(command)).await?;
                     }
                     Event::Failed(error) => println!("overlay: {error}"),
                 }
@@ -465,6 +477,23 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
                     }
                     "quit" => commands.send(Command::Shutdown).await?,
                     "" => {}
+                    // Stream sessions (stream-sessions-proposal.md §3); the
+                    // obs-* ones stand in for OBS's events.
+                    stream if stream.starts_with("stream ") => {
+                        let command = match stream.trim_start_matches("stream ").trim() {
+                            "start" => Some(StreamCommand::Start),
+                            "end" => Some(StreamCommand::End),
+                            "new" => Some(StreamCommand::NewStream),
+                            "keep" => Some(StreamCommand::KeepStream),
+                            "obs-start" => Some(StreamCommand::ObsStarted),
+                            "obs-stop" => Some(StreamCommand::ObsStopped),
+                            _ => None,
+                        };
+                        match command {
+                            Some(command) => commands.send(Command::Stream(command)).await?,
+                            None => println!("stream start|end|new|keep|obs-start|obs-stop"),
+                        }
+                    }
                     other => {
                         let mut handled = crate::review::command(&commands, other).await;
                         if handled.is_none()
@@ -475,7 +504,7 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
                         match handled {
                             Some(Ok(())) => {}
                             Some(Err(error)) => println!("{error:#}"),
-                            None => println!("Unknown command {other:?}: accept, pause or quit"),
+                            None => println!("Unknown command {other:?}: accept, pause, stream … or quit"),
                         }
                     }
                 },
@@ -695,6 +724,35 @@ fn print_report(report: &Report) {
             taken.files,
             taken.pruned
         ),
+        Report::Stream(stream) => {
+            let what = match stream.happened {
+                Some(StreamChange::Started { by, accepted }) => {
+                    format!(
+                        "stream started ({}){}",
+                        by.name(),
+                        if accepted { "; accepting cheers" } else { "" }
+                    )
+                }
+                Some(StreamChange::Continued { by, accepted }) => format!(
+                    "stream continued ({}): it ended under 15 minutes ago; `stream new` splits it{}",
+                    by.name(),
+                    if accepted { "; accepting cheers" } else { "" }
+                ),
+                Some(StreamChange::Ended { by }) => format!("stream ended ({})", by.name()),
+                Some(StreamChange::Split) => {
+                    "a new stream, split from the continued one".to_owned()
+                }
+                None => "stream".to_owned(),
+            };
+            let session = match stream.session {
+                Some(session) => format!("session {} since {}", session.id, session.started_at),
+                None => "no session".to_owned(),
+            };
+            println!(
+                "[{now}] {what}: {session}{}",
+                if stream.obs_live { ", OBS live" } else { "" }
+            );
+        }
         Report::Failed { task, error } => println!("[{now}] {task} failed: {error}"),
     }
 }
