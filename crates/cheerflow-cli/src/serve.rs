@@ -13,6 +13,8 @@ use bitcoin::Network;
 use cheerflow_proto::amount::{Amount, Denomination, Limit, LimitKind};
 use cheerflow_proto::currency::Currency;
 use cheerflow_rates::{Http, Oracle, Source, Timing};
+use cheerflow_service::backup::BackupKey;
+use cheerflow_service::backups::Backups;
 use cheerflow_service::delivery::{self, ALERT_AGE};
 use cheerflow_service::endpoints::{self, EndpointSettings};
 use cheerflow_service::host::{self, Overlays, Running};
@@ -33,7 +35,8 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 /// Where `contrib/regtest/regtest up` describes the stack.
-const DEFAULT_REGTEST_ENV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/regtest/env");
+pub const DEFAULT_REGTEST_ENV: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/regtest/env");
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -105,15 +108,17 @@ impl Args {
     /// The wallet directory when none is given: with --regtest, one in the
     /// stack's data directory.
     pub fn default_datadir(&self) -> Option<PathBuf> {
-        self.regtest.then(|| {
-            let env = std::fs::canonicalize(&self.regtest_env)
-                .unwrap_or_else(|_| self.regtest_env.clone());
-            env.parent()
-                .unwrap_or(Path::new("."))
-                .join("data")
-                .join("cheerflow-serve")
-        })
+        self.regtest.then(|| regtest_datadir(&self.regtest_env))
     }
+}
+
+/// `serve --regtest`'s wallet directory, in the stack's data directory.
+pub fn regtest_datadir(regtest_env: &Path) -> PathBuf {
+    let env = std::fs::canonicalize(regtest_env).unwrap_or_else(|_| regtest_env.to_owned());
+    env.parent()
+        .unwrap_or(Path::new("."))
+        .join("data")
+        .join("cheerflow-serve")
 }
 
 /// `cheerflow streamlabs-connect`.
@@ -309,8 +314,22 @@ pub async fn serve(datadir: &Path, network: Network, args: Args) -> anyhow::Resu
         created_at: published.endpoint.created_at,
         sign: Box::new(host::signer(&derived, &endpoint_settings, args.streamlabs)),
     };
+    // As the app takes them, so the CLI makes files `restore` can use.
+    let backups = match Backups::new(
+        datadir,
+        BackupKey::new(derived.backup),
+        network,
+        &service.ledger,
+    ) {
+        Ok(backups) => Some(backups),
+        Err(error) => {
+            println!("Backups are off: {error:#}");
+            None
+        }
+    };
     let parts = Parts {
         service,
+        backups,
         renewal,
         keys: derived.service,
         pipeline,
@@ -352,6 +371,7 @@ pub async fn serve(datadir: &Path, network: Network, args: Args) -> anyhow::Resu
 /// What the service runs with, besides its rates and sink.
 struct Parts {
     service: Service,
+    backups: Option<Backups>,
     renewal: Renewal,
     keys: Keys,
     pipeline: Pipeline,
@@ -395,8 +415,7 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
         delivery,
         feeder,
         parts.pool_size,
-        // Backups are the app's; the CLI is for debugging and tests.
-        None,
+        parts.backups,
     );
     let renewal = host::spawn_renewal(
         commands.clone(),

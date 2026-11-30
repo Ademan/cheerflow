@@ -18,6 +18,7 @@ use nostr_sdk::prelude::*;
 
 mod events;
 mod overlay;
+mod restore;
 mod review;
 mod serve;
 
@@ -106,6 +107,9 @@ enum Command {
     /// Print the ledger's event log (the pilot's instrumentation) as JSON
     /// lines
     Events(events::Args),
+    /// Restore a wallet from its recovery words (read from stdin) and a
+    /// backup file, into a data directory with no wallet yet
+    Restore(restore::Args),
 }
 
 #[derive(Clone, Copy)]
@@ -138,6 +142,7 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let regtest_datadir = match &cli.command {
         Command::Serve(args) => args.default_datadir(),
+        Command::Restore(args) => args.default_datadir(),
         _ => None,
     };
     let datadir = match (cli.datadir, regtest_datadir) {
@@ -163,6 +168,7 @@ async fn main() -> anyhow::Result<()> {
         Command::StreamlabsConnect(args) => serve::connect(&datadir, args).await,
         Command::Overlay(command) => overlay::run(&datadir, command),
         Command::Events(args) => events::run(&datadir, args),
+        Command::Restore(args) => restore::run(&datadir, network, args).await,
     }
 }
 
