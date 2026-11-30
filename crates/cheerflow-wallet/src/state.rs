@@ -339,8 +339,6 @@ pub enum Restore {
 pub enum Phase {
     #[default]
     Starting,
-    /// No wallet yet: the streamer starts a new one or restores one.
-    NoWallet,
     Running,
     /// Stopped, with why if it failed.
     Stopped(Option<String>),
@@ -451,8 +449,6 @@ pub enum Update {
     RelaysSaving(Saving),
     /// The service stopped to start again on other relays.
     Restarting,
-    /// There's no wallet yet.
-    NoWallet,
     /// Opening the wallet, new or restored.
     Opening,
     Backups(Backups),
@@ -526,7 +522,6 @@ impl State {
                 self.phase = Phase::Starting;
                 self.accepting = None;
             }
-            Update::NoWallet => self.phase = Phase::NoWallet,
             Update::Opening => {
                 self.phase = Phase::Starting;
                 self.accepting = None;

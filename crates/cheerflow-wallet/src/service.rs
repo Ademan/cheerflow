@@ -60,11 +60,9 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const ALERT_WIDGET: &str = "cheerflow.alert";
 
 pub enum Request {
-    /// Start a new wallet: at first launch, the default.
-    CreateWallet,
     /// Restore from the recovery words and a backup file
-    /// (`restore-proposal.md` §2): at first launch, or in place of a wallet
-    /// that has never received anything (§2a).
+    /// (`restore-proposal.md` §2), in place of a wallet that has never
+    /// received anything (§2a), such as the one made at first launch.
     Restore {
         words: String,
         file: PathBuf,
@@ -189,8 +187,8 @@ enum Next {
     Again,
 }
 
-/// Opens the wallet (with none yet, first asking whether to start a new
-/// one or restore one) and starts the overlay, then runs the service in
+/// Opens the wallet (creating it on first run, with no questions:
+/// `cheerflow-wallet.md` §3.1.1) and starts the overlay, then runs the service in
 /// sessions ([`session`]) until asked to stop: a change of relays ends one
 /// and starts the next, while the wallet and the overlay (and OBS's
 /// connections to it) stay up.
@@ -200,11 +198,6 @@ async fn run(
     updates: mpsc::UnboundedSender<Update>,
 ) -> anyhow::Result<Next> {
     let datadir = &options.datadir;
-    // First, so a restore a crash interrupted isn't taken for no wallet.
-    restore::finish_interrupted(datadir)?;
-    if wallet::mnemonic(datadir).is_err() && !first_launch(options, requests, &updates).await? {
-        return Ok(Next::Stop);
-    }
     let _ = updates.send(Update::Opening);
     let opened = host::open(datadir, &options.setup, true).await?;
     let mut service = opened.service;
@@ -747,7 +740,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                 // Already preparing one.
                 Some(Request::Restore { .. }) => {}
                 Some(Request::RestoreAnyway) if prepared.is_some() => break Exit::Replace,
-                Some(Request::RestoreAnyway | Request::CreateWallet) => {}
+                Some(Request::RestoreAnyway) => {}
                 Some(Request::SetBackupFolder(folder)) => {
                     let set = match &folder {
                         Some(folder) => usable_folder(folder),
@@ -897,75 +890,6 @@ fn incomplete(prepared: &Prepared) -> Restore {
         failed_sats: prepared.recovery.failed_sats,
         failed: prepared.recovery.failed,
         foreign: prepared.recovery.foreign,
-    }
-}
-
-/// With no wallet in the data directory, waits for the streamer to start a
-/// new one or restore one, and restores it. `false`: asked to quit first.
-async fn first_launch(
-    options: &Options,
-    requests: &mut mpsc::UnboundedReceiver<Request>,
-    updates: &mpsc::UnboundedSender<Update>,
-) -> anyhow::Result<bool> {
-    let _ = updates.send(Update::NoWallet);
-    let mut prepared = false;
-    loop {
-        let request = requests.recv().await;
-        let restored = match request {
-            Some(Request::CreateWallet) => return Ok(true),
-            Some(Request::Restore { words, file }) => {
-                prepared = false;
-                let _ = updates.send(Update::Restore(Restore::InProgress));
-                let preparing =
-                    prepare(options.datadir.clone(), options.setup.clone(), words, file);
-                tokio::pin!(preparing);
-                // Quitting doesn't wait for the recovery: a restore left
-                // unfinished is never used, and the next one replaces it.
-                let result = loop {
-                    tokio::select! {
-                        result = &mut preparing => break result,
-                        request = requests.recv() => match request {
-                            Some(Request::Shutdown(done)) => {
-                                let _ = done.send(());
-                                return Ok(false);
-                            }
-                            None => return Ok(false),
-                            Some(_) => {}
-                        },
-                    }
-                };
-                match result {
-                    Ok(done) if done.recovery.complete() => true,
-                    Ok(done) => {
-                        let _ = updates.send(Update::Restore(incomplete(&done)));
-                        prepared = true;
-                        false
-                    }
-                    Err(why) => {
-                        let _ = updates.send(Update::Restore(Restore::Failed(why)));
-                        false
-                    }
-                }
-            }
-            Some(Request::RestoreAnyway) => prepared,
-            Some(Request::Shutdown(done)) => {
-                let _ = done.send(());
-                return Ok(false);
-            }
-            None => return Ok(false),
-            Some(_) => false,
-        };
-        if restored {
-            match restore::install(&options.datadir, None) {
-                Ok(_) => {
-                    let _ = updates.send(Update::Restore(Restore::Done { replaced: None }));
-                    return Ok(true);
-                }
-                Err(error) => {
-                    let _ = updates.send(Update::Restore(Restore::Failed(format!("{error:#}"))));
-                }
-            }
-        }
     }
 }
 
@@ -1372,9 +1296,6 @@ mod tests {
         let risk = options.risk.clone();
         let (requests, mut updates) = start(options);
 
-        // No wallet yet: the streamer starts a new one.
-        wait_for(&mut updates, "no wallet", |u| *u == Update::NoWallet);
-        requests.send(Request::CreateWallet).unwrap();
         wait_for(&mut updates, "not backed up", |u| {
             *u == Update::BackedUp(false)
         });
@@ -1609,9 +1530,9 @@ mod tests {
     }
 
     /// Backups and restores as the window drives them, on the regtest
-    /// stack: a second folder, the backup on quit; a restore at first
-    /// launch; and one replacing a wallet that has never received anything,
-    /// after which the service starts again on the restored wallet.
+    /// stack: a second folder, the backup on quit; then a new installation,
+    /// whose new wallet the restore replaces, after which the service
+    /// starts again on the restored wallet.
     #[test]
     #[ignore = "needs the regtest stack"]
     fn restores_for_the_window() {
@@ -1626,8 +1547,6 @@ mod tests {
 
         // The live wallet: a name, a second folder, then quit.
         let (requests, mut updates) = start(regtest_options(&stack, &live));
-        wait_for(&mut updates, "no wallet", |u| *u == Update::NoWallet);
-        requests.send(Request::CreateWallet).unwrap();
         let shown = wait_for(&mut updates, "the backups", |u| {
             matches!(u, Update::Backups(_))
         });
@@ -1685,10 +1604,16 @@ mod tests {
         );
         let file = backups[0].clone();
 
-        // A first launch restores it: refused with other words, then done.
+        // A new installation: its wallet is made at once, then replaced by
+        // the restore. Other words are refused first, changing nothing.
         let fresh = dir.join("fresh");
         let (requests, mut updates) = start(regtest_options(&stack, &fresh));
-        wait_for(&mut updates, "no wallet", |u| *u == Update::NoWallet);
+        wait_for(&mut updates, "not backed up", |u| {
+            *u == Update::BackedUp(false)
+        });
+        wait_for(&mut updates, "the cheer link", |u| {
+            matches!(u, Update::Started { .. })
+        });
         // BIP-39's test words: valid, and another wallet's.
         let other = format!("{}about", "abandon ".repeat(11));
         requests
@@ -1705,40 +1630,9 @@ mod tests {
         requests
             .send(Request::Restore {
                 words: words.to_uppercase(),
-                file: file.clone(),
+                file,
             })
             .unwrap();
-        wait_for(&mut updates, "restored", |u| {
-            *u == Update::Restore(Restore::Done { replaced: None })
-        });
-        wait_for(&mut updates, "what to do next", |u| {
-            *u == Update::Restored(true)
-        });
-        wait_for(&mut updates, "the words count as saved", |u| {
-            *u == Update::BackedUp(true)
-        });
-        wait_for(&mut updates, "the backed-up name", |u| {
-            *u == Update::Name(Name {
-                name: "Ada".to_owned(),
-                derived: false,
-            })
-        });
-        wait_for(&mut updates, "the cheer link", |u| {
-            matches!(u, Update::Started { .. })
-        });
-        requests.send(Request::RestoreNoted).unwrap();
-        wait_for(&mut updates, "noted", |u| *u == Update::Restored(false));
-        quit(&requests);
-
-        // A new wallet that has never received anything is replaced.
-        let empty = dir.join("empty");
-        let (requests, mut updates) = start(regtest_options(&stack, &empty));
-        wait_for(&mut updates, "no wallet", |u| *u == Update::NoWallet);
-        requests.send(Request::CreateWallet).unwrap();
-        wait_for(&mut updates, "the cheer link", |u| {
-            matches!(u, Update::Started { .. })
-        });
-        requests.send(Request::Restore { words, file }).unwrap();
         wait_for(&mut updates, "preparing", |u| {
             *u == Update::Restore(Restore::InProgress)
         });
@@ -1757,6 +1651,12 @@ mod tests {
         );
         // Started again, on the restored wallet, the overlay with it: the
         // backup's alert box, not the replaced wallet's.
+        wait_for(&mut updates, "what to do next", |u| {
+            *u == Update::Restored(true)
+        });
+        wait_for(&mut updates, "the words count as saved", |u| {
+            *u == Update::BackedUp(true)
+        });
         let overlays = wait_for(&mut updates, "the overlays", |u| {
             matches!(u, Update::Overlays(_))
         });
@@ -1773,6 +1673,8 @@ mod tests {
         wait_for(&mut updates, "the cheer link", |u| {
             matches!(u, Update::Started { .. })
         });
+        requests.send(Request::RestoreNoted).unwrap();
+        wait_for(&mut updates, "noted", |u| *u == Update::Restored(false));
         quit(&requests);
         let _ = std::fs::remove_dir_all(&dir);
     }

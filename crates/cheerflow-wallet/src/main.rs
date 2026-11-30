@@ -395,7 +395,6 @@ fn App() -> Element {
     let running = current.phase == Phase::Running;
     let (pill, pill_class) = match (&current.phase, current.accepting) {
         (Phase::Starting, _) => ("Starting", "pill"),
-        (Phase::NoWallet, _) => ("New", "pill"),
         (Phase::Stopped(_), _) => ("Stopped", "pill"),
         (Phase::Running, Some(true)) => ("Accepting cheers", "pill on"),
         (Phase::Running, _) => ("Paused", "pill"),
@@ -574,9 +573,10 @@ fn App() -> Element {
                 }
                 section { class: "card",
                     h2 { "Restore from a backup" }
-                    p { "Only for a wallet that has never received anything, like one Cheerflow just made: the restore takes its place, and it's kept in a folder beside it." }
+                    p { "Moving to a new computer? Restore here before you take any cheers, with your recovery words and a backup file from your last installation. Your funds come back from the words; the backup brings back your cheers, settings and overlays." }
+                    p { class: "muted", "Only a wallet that has never received anything, like the one Cheerflow made when it first started, can be replaced. It's kept in a folder beside the new one." }
                     if running && !matches!(current.restore, Some(Restore::Done { .. })) {
-                        RestoreForm { restore: current.restore.clone(), replacing: true }
+                        RestoreForm { restore: current.restore.clone() }
                     }
                 }
             }
@@ -589,7 +589,6 @@ fn App() -> Element {
                     p { class: "error", role: "alert", "The service stopped: {error}" }
                 },
                 Phase::Stopped(None) => rsx! { p { class: "muted", "The service has stopped." } },
-                Phase::NoWallet => rsx! { WelcomeView { restore: current.restore.clone() } },
                 Phase::Running => rsx! {},
             }
             div { class: "controls",
@@ -1215,40 +1214,10 @@ fn RefreshView(
     }
 }
 
-/// First launch, with no wallet yet: a new one is the default, a restore
-/// the other choice (`restore-proposal.md` §2).
+/// The recovery words and a backup file, and how the restore is going. The
+/// restore takes the place of the wallet that's running.
 #[component]
-fn WelcomeView(restore: Option<Restore>) -> Element {
-    let channels = use_context::<Channels>();
-    let requests = channels.requests.clone();
-    let busy = matches!(restore, Some(Restore::InProgress | Restore::Done { .. }));
-    rsx! {
-        section { class: "card",
-            h2 { "Welcome to Cheerflow" }
-            p { "Cheerflow makes a wallet on this computer for the money you're cheered." }
-            div { class: "controls",
-                button {
-                    class: "primary",
-                    disabled: busy,
-                    onclick: move |_| { let _ = requests.send(Request::CreateWallet); },
-                    "Start"
-                }
-            }
-            details { open: restore.is_some(),
-                summary { "Or restore a wallet from a backup" }
-                p { "With the recovery words and a backup file from your last installation. Your funds come back from the words; the backup brings back your cheers, settings and overlays." }
-                if !matches!(restore, Some(Restore::Done { .. })) {
-                    RestoreForm { restore: restore.clone(), replacing: false }
-                }
-            }
-        }
-    }
-}
-
-/// The recovery words and a backup file, and how the restore is going.
-/// `replacing`: it would take the place of the wallet that's running.
-#[component]
-fn RestoreForm(restore: Option<Restore>, replacing: bool) -> Element {
+fn RestoreForm(restore: Option<Restore>) -> Element {
     let channels = use_context::<Channels>();
     let mut words = use_signal(String::new);
     let mut file = use_signal(|| None::<PathBuf>);
@@ -1308,10 +1277,10 @@ fn RestoreForm(restore: Option<Restore>, replacing: bool) -> Element {
             if !matches!(restore, Some(Restore::Incomplete { .. })) {
                 div { class: "controls",
                     button {
-                        class: if replacing { "danger" } else { "primary" },
+                        class: "danger",
                         disabled: in_progress || !ready,
                         onclick: start,
-                        if replacing { "Replace this wallet" } else { "Restore" }
+                        "Replace this wallet"
                     }
                 }
             }
