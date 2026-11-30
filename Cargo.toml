@@ -24,8 +24,8 @@ nostr-pow = { path = "crates/nostr-pow" }
 nostr-pow-worker = { path = "crates/nostr-pow-worker" }
 
 # Bark (Second). Released together; keep all three on the same version.
-ark-lib = "0.8.0"
-bark-wallet = "0.8.0"
+ark-lib = "0.9.0"
+bark-wallet = "0.9.0"
 bip321 = "0.4.0"
 
 # Bitcoin and Lightning: match Bark's requirements.

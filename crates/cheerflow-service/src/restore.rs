@@ -54,7 +54,8 @@ pub enum Failed {
     /// The backup can't be used with these words, here.
     Backup(Refused),
     /// Bark's recovery couldn't run, or failed. Nothing was kept; the
-    /// restore can be tried again.
+    /// restore can be tried again. (One still in progress isn't a failure:
+    /// the restore goes ahead, and the wallet's syncs finish it.)
     Recovery(String),
     Other(anyhow::Error),
 }
@@ -87,31 +88,42 @@ pub struct Recovery {
     /// Spendable VTXOs brought back.
     pub recovered_sats: u64,
     pub recovered: usize,
-    /// VTXOs Bark couldn't decide on: the server didn't answer, or one
-    /// didn't validate. Funds may be missing.
+    /// VTXOs Bark couldn't decide on yet: the server didn't answer, or one
+    /// didn't validate. While [`in_progress`](Self::in_progress), the
+    /// wallet's syncs try them again; else funds may be missing.
     pub failed_sats: u64,
     pub failed: usize,
+    /// VTXOs Bark gave up on after many attempts. Funds may be missing.
+    pub abandoned_sats: u64,
+    pub abandoned: usize,
     /// VTXOs in the recovery mailbox whose key is beyond Bark's gap limit.
     /// Funds may be missing.
     pub foreign: usize,
     /// VTXOs already exited on-chain.
     pub exited: usize,
+    /// Bark's recovery stopped at what it couldn't decide yet, and resumes
+    /// on every sync of the restored wallet until it's done (Bark 0.9).
+    pub in_progress: bool,
 }
 
 impl Recovery {
-    /// Whether every VTXO Bark found was accounted for.
+    /// Whether nothing Bark found is missing for good: every VTXO is
+    /// accounted for, or, in progress, left to the wallet's syncs.
     pub fn complete(&self) -> bool {
-        self.failed == 0 && self.foreign == 0
+        (self.in_progress || self.failed == 0) && self.abandoned == 0 && self.foreign == 0
     }
 
-    fn from_report(report: &bark::RecoveryReport) -> Recovery {
+    fn from_report(report: &bark::RecoveryReport, in_progress: bool) -> Recovery {
         Recovery {
             recovered_sats: report.recovered().total_amount().to_sat(),
             recovered: report.recovered().len(),
             failed_sats: report.failed().total_amount().to_sat(),
             failed: report.failed().len(),
+            abandoned_sats: report.abandoned().total_amount().to_sat(),
+            abandoned: report.abandoned().len(),
             foreign: report.foreign().len(),
             exited: report.exited().len(),
+            in_progress,
         }
     }
 }
@@ -202,7 +214,8 @@ async fn prepare_in(
         .await
         .map_err(|error| Failed::Recovery(format!("{error:#}")))?;
     let recovery = match status {
-        RecoveryStatus::Completed(report) => Recovery::from_report(&report),
+        RecoveryStatus::Completed(report) => Recovery::from_report(&report, false),
+        RecoveryStatus::InProgress(report) => Recovery::from_report(&report, true),
         RecoveryStatus::Failed(error) => return Err(Failed::Recovery(format!("{error:#}"))),
         RecoveryStatus::NotRun => {
             return Err(Failed::Recovery("Bark didn't run its recovery".to_owned()));
@@ -245,6 +258,9 @@ async fn prepare_in(
             "recovered": recovery.recovered,
             "failed_sats": recovery.failed_sats,
             "failed": recovery.failed,
+            "abandoned_sats": recovery.abandoned_sats,
+            "abandoned": recovery.abandoned,
+            "in_progress": recovery.in_progress,
             "foreign": recovery.foreign,
             "exited": recovery.exited,
             "keys_stored_to": keys_stored_to,
