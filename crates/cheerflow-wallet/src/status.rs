@@ -103,7 +103,7 @@ pub fn entries_at(state: &State, now: Timestamp) -> Vec<Entry> {
             add(
                 "backup-folder".to_owned(),
                 Severity::Info,
-                "Your backups are only on this computer. Choose a second folder for them, on a USB drive or a synced folder, so they survive it."
+                "Your settings and cheer history are backed up only on this computer. You can keep a copy somewhere else too."
                     .to_owned(),
                 Some((Fix::Settings, "Choose a folder")),
             );

@@ -1324,11 +1324,12 @@ fn BackupsView(backups: Option<Backups>, note: Option<String>, running: bool) ->
         }
     };
     let now = nostr::types::Timestamp::now();
-    let attention = backups.failed.is_some() || (backups.second.is_none() && !backups.declined);
+    // Only a failure calls for attention: the funds don't depend on backups.
+    let attention = backups.failed.is_some();
     rsx! {
         section { class: if attention { "card attention" } else { "card" },
             h2 { "Backups" }
-            p { "Cheerflow backs up your cheers, settings and overlays: 5 minutes after a change, when you quit, and at least daily. Your funds come back from your recovery words; a backup brings back the rest. Backups are encrypted with a key from your words." }
+            p { "Cheerflow backs up your cheers, settings and overlays: 5 minutes after a change, when you quit, and at least daily. In an emergency, your recovery words alone are enough to recover your funds; a backup brings back the rest. Backups are encrypted with a key from your words." }
             p { {backups.last(now)} }
             if let Some(why) = &backups.failed {
                 p { class: "error", "The last one failed: {why}" }
@@ -1340,7 +1341,7 @@ fn BackupsView(backups: Option<Backups>, note: Option<String>, running: bool) ->
                 }
             }
             if backups.second.is_none() {
-                p { "Choose a second folder, on a USB drive or in a synced folder like Dropbox, so your backups survive this computer." }
+                p { "To keep your settings and cheer history if this computer is lost, choose a second folder somewhere that would survive it, like a USB drive or a synced folder such as Dropbox." }
             }
             div { class: "controls",
                 label { class: "button",
