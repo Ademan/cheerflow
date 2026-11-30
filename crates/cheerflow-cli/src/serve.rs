@@ -734,7 +734,7 @@ fn print_report(report: &Report) {
                     )
                 }
                 Some(StreamChange::Continued { by, accepted }) => format!(
-                    "stream continued ({}): it ended under 15 minutes ago; `stream new` splits it{}",
+                    "stream continued ({}): it ended under 15 minutes ago{}",
                     by.name(),
                     if accepted { "; accepting cheers" } else { "" }
                 ),
@@ -749,8 +749,12 @@ fn print_report(report: &Report) {
                 None => "no session".to_owned(),
             };
             println!(
-                "[{now}] {what}: {session}{}",
-                if stream.obs_live { ", OBS live" } else { "" }
+                "[{now}] {what}: {session}{}{}",
+                if stream.obs_live { ", OBS live" } else { "" },
+                match stream.continued_from {
+                    Some(_) => " (continued: `stream new` splits it, `stream keep` keeps it)",
+                    None => "",
+                }
             );
         }
         Report::Failed { task, error } => println!("[{now}] {task} failed: {error}"),
