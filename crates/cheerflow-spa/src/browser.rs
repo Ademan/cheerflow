@@ -126,13 +126,31 @@ pub async fn sleep(ms: i32) {
     let _ = JsFuture::from(promise).await;
 }
 
-/// Copies `text` to the clipboard. `false` if the browser refused.
+/// Copies `text` to the clipboard. `false` if the browser has no clipboard
+/// for the page or refused.
+///
+/// The clipboard is undefined outside a secure context (a page over plain
+/// http, other than from localhost), and calling into it then throws. A
+/// throw passes through the page's wasm without finishing the task it's
+/// in, after which Dioxus runs no more tasks (the countdown stopped), so it
+/// is looked for first.
 pub async fn copy(text: &str) -> bool {
     let Some(window) = web_sys::window() else {
         return false;
     };
-    let promise = window.navigator().clipboard().write_text(text);
-    JsFuture::from(promise).await.is_ok()
+    let present = |object: &wasm_bindgen::JsValue, name: &str| {
+        js_sys::Reflect::get(object, &name.into())
+            .ok()
+            .filter(|value| !value.is_undefined() && !value.is_null())
+    };
+    let Some(clipboard) = present(window.navigator().as_ref(), "clipboard") else {
+        return false;
+    };
+    if present(&clipboard, "writeText").is_none() {
+        return false;
+    }
+    let clipboard: web_sys::Clipboard = clipboard.unchecked_into();
+    JsFuture::from(clipboard.write_text(text)).await.is_ok()
 }
 
 /// Where the payment history is kept in local storage.

@@ -35,15 +35,14 @@ pub fn Pay(
     #[props(default = true)] heading: bool,
 ) -> Element {
     let mut show_lightning = use_signal(|| false);
-    let withheld = payable.withheld_lightning.clone();
+    let mut withheld = payable.withheld_lightning.clone();
     let mut checked = payable.checked.clone();
     if show_lightning() && withheld.is_some() {
         checked.lightning = withheld.clone();
     }
-    let due = payable.due;
-    let tabs = pay::tabs(&checked);
     let mut chosen = use_signal(|| None::<Tab>);
-    let mut copied = use_signal(|| None::<Tab>);
+    // The tab last copied from, and whether it worked.
+    let mut copied = use_signal(|| None::<(Tab, bool)>);
     let mut now = use_signal(browser::monotonic_secs);
     use_future(move || async move {
         loop {
@@ -51,13 +50,25 @@ pub fn Pay(
             now.set(browser::monotonic_secs());
         }
     });
+    let countdown = arrived.map(|arrived| Countdown::new(&checked, arrived));
+    // The Lightning invoice's own expiry, when it comes before the
+    // invoice's: only Lightning goes, and Ark payments still count.
+    let lightning_expired = (checked.lightning.is_some() || withheld.is_some())
+        && countdown.is_some_and(|countdown| !countdown.lightning_payable(now()));
+    if lightning_expired {
+        checked.lightning = None;
+        withheld = None;
+    }
+    let due = payable.due;
+    let tabs = pay::tabs(&checked);
 
     let tab = chosen()
         .filter(|tab| tabs.contains(tab))
         .or(tabs.first().copied());
     let destination = tab.and_then(|tab| pay::destination(&checked, tab, due));
-    let countdown = arrived.map(|arrived| Countdown::new(&checked, arrived));
-    let payable_now = countdown.is_none_or(|countdown| countdown.payable(now()));
+    // With Lightning gone and nothing else to pay with, the invoice is done.
+    let payable_now =
+        countdown.is_none_or(|countdown| countdown.payable(now())) && !tabs.is_empty();
     let partly_paid = due < checked.invoice.amount;
     let sats = form::describe_amount(&Amount::Btc(due));
     let in_currency = requested
@@ -143,13 +154,22 @@ pub fn Pay(
         for note in payable.notes.iter() {
             p { class: "notice", "{note}" }
         }
+        if lightning_expired && payable_now {
+            p { class: "notice", "The Lightning invoice has expired. You can still pay with Ark until the time below runs out." }
+        }
         if !payable_now {
             if partly_paid {
                 p { class: "notice",
                     "This invoice is about to expire. You can still top up from your cheers below, or abandon this cheer."
                 }
             } else {
-                p { class: "notice", "This invoice is about to expire. Get a new one to pay." }
+                p { class: "notice",
+                    if lightning_expired && tabs.is_empty() {
+                        "This Lightning invoice has expired. Get a new one to pay."
+                    } else {
+                        "This invoice is about to expire. Get a new one to pay."
+                    }
+                }
                 if let Some(on_new_invoice) = on_new_invoice {
                     button { onclick: move |_| on_new_invoice.call(()), "New invoice" }
                 }
@@ -200,9 +220,8 @@ pub fn Pay(
                     onclick: move |_| {
                         let text = destination.copy.clone();
                         spawn(async move {
-                            if browser::copy(&text).await {
-                                copied.set(Some(tab));
-                            }
+                            let done = browser::copy(&text).await;
+                            copied.set(Some((tab, done)));
                         });
                     },
                     "Copy"
@@ -210,8 +229,10 @@ pub fn Pay(
                 a { href: "{destination.open}", "Open in wallet" }
                 // Always there, so screen readers announce it.
                 output { class: "small",
-                    if copied() == Some(tab) {
-                        "Copied."
+                    match copied() {
+                        Some((each, true)) if each == tab => "Copied.",
+                        Some((each, false)) if each == tab => "Couldn't copy: select the text above and copy it.",
+                        _ => "",
                     }
                 }
             }
