@@ -69,12 +69,14 @@ pub fn entries_at(state: &State, now: Timestamp) -> Vec<Entry> {
             );
         }
     }
-    // `restore-proposal.md` §2, step 8.
+    // `restore-proposal.md` §2, step 8. The backup leaves out the Streamlabs
+    // token, so once Streamlabs can be connected in the app, this should
+    // also say to connect it again (`phase-e-findings.md` E29).
     if state.restored {
         add(
             "restored".to_owned(),
             Severity::Warning,
-            "Restored from a backup. Never run Cheerflow with these recovery words anywhere else again: two wallets on the same words answer the same cheers and spend the same funds. If you sent cheers to Streamlabs, connect it again."
+            "Restored from a backup. Never run Cheerflow with these recovery words anywhere else again: two wallets on the same words answer the same cheers and spend the same funds."
                 .to_owned(),
             Some((Fix::RestoreNoted, "Got it")),
         );
