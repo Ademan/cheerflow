@@ -45,7 +45,7 @@ use crate::quit::Risk;
 use crate::service::{Options, Request, STOP_TIMEOUT};
 use crate::settings::{BTC, Form, MAX_NAME, currency_choices};
 use crate::status::{Fix, Severity};
-use crate::state::{Backups, Phase, Restore, Saving, State, Update, group};
+use crate::state::{Backups, Phase, Restore, Saving, State, StreamSettings, Update, group};
 
 static STARTED: OnceLock<Instant> = OnceLock::new();
 
@@ -66,6 +66,9 @@ h2 { font-size: 1rem; margin: 1.5rem 0 .5rem; }
 .error { color: var(--cf-danger); }
 .pill { font-size: .75rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; border: 1px solid var(--cf-border); border-radius: 100px; padding: .125rem .625rem; color: var(--cf-muted); }
 .pill.on { color: var(--cf-primary); border-color: var(--cf-primary); }
+.pill.live { color: var(--cf-on-primary); background: var(--cf-danger); border-color: transparent; }
+.settings label.check { display: flex; gap: .5rem; align-items: baseline; font-weight: 400; }
+.settings label.check input { width: auto; flex: none; margin: 0; }
 .card { background: var(--cf-surface); border: 1px solid var(--cf-border); border-radius: .75rem; padding: 1rem; margin: 1rem 0; }
 .label { font-size: .8rem; color: var(--cf-muted); }
 .balance { font-size: 1.4rem; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
@@ -441,6 +444,9 @@ fn App() -> Element {
             header {
                 h1 { "Cheerflow" }
                 span { class: pill_class, "{pill}" }
+                if running && current.stream.as_ref().is_some_and(|stream| stream.started_at.is_some()) {
+                    span { class: "pill live", "Live" }
+                }
                 div { class: "header-action controls",
                     if view() != View::Main {
                         button {
@@ -561,6 +567,7 @@ fn App() -> Element {
                     saving: current.saving.clone(),
                     running,
                 }
+                StreamsView { settings: current.stream_settings, running }
                 RefreshView {
                     thresholds: current.thresholds,
                     saving: current.refresh_saving.clone(),
@@ -606,6 +613,26 @@ fn App() -> Element {
                         "Accept cheers"
                     }
                 }
+                // Streams (stream-sessions-proposal.md §6): by hand, beside
+                // OBS following them.
+                if let Some(stream) = &current.stream {
+                    if stream.started_at.is_some() {
+                        button {
+                            disabled: !running,
+                            onclick: { let requests = requests.clone(); move |_| { let _ = requests.send(Request::Stream(StreamCommand::End)); } },
+                            "End stream"
+                        }
+                    } else {
+                        button {
+                            disabled: !running,
+                            onclick: { let requests = requests.clone(); move |_| { let _ = requests.send(Request::Stream(StreamCommand::Start)); } },
+                            "Start stream"
+                        }
+                    }
+                }
+            }
+            if let Some(text) = current.stream.as_ref().filter(|_| running).and_then(|stream| stream.describe(now)) {
+                p { class: "hint", "{text}" }
             }
             if confirming() {
                 section { class: "card attention", role: "alertdialog", aria_label: "Before you accept cheers",
@@ -1381,6 +1408,49 @@ fn BackupsView(backups: Option<Backups>, note: Option<String>, running: bool) ->
                 if let Some(note) = &note {
                     output { "{note}" }
                 }
+            }
+        }
+    }
+}
+
+/// Settings › Streams (`stream-sessions-proposal.md` §6): saved as soon as
+/// a box changes.
+#[component]
+fn StreamsView(settings: Option<StreamSettings>, running: bool) -> Element {
+    let channels = use_context::<Channels>();
+    let Some(settings) = settings else {
+        return rsx! {};
+    };
+    let save = {
+        let requests = channels.requests.clone();
+        move |settings: StreamSettings| {
+            let _ = requests.send(Request::SetStreamSettings(settings));
+        }
+    };
+    rsx! {
+        section { class: "card settings",
+            h2 { "Streams" }
+            p { class: "hint",
+                "A stream groups the cheers for \"This stream\" on goals and leaderboards. "
+                "Start and end one with the buttons on the main screen, or let OBS do it."
+            }
+            label { class: "check",
+                input {
+                    r#type: "checkbox",
+                    checked: settings.follow_obs,
+                    disabled: !running,
+                    onchange: { let save = save.clone(); move |event: FormEvent| save(StreamSettings { follow_obs: event.checked(), ..settings }) },
+                }
+                "Start and end streams when OBS starts and stops streaming (needs a Cheerflow overlay open in OBS)"
+            }
+            label { class: "check",
+                input {
+                    r#type: "checkbox",
+                    checked: settings.accept_on_start,
+                    disabled: !running,
+                    onchange: move |event: FormEvent| save(StreamSettings { accept_on_start: event.checked(), ..settings }),
+                }
+                "Accept cheers when a stream starts"
             }
         }
     }

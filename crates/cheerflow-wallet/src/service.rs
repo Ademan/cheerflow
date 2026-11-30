@@ -37,8 +37,8 @@ use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::{LEDGER_FILE, Service};
 use cheerflow_service::streamlabs::{self, Account, Streamlabs};
 use cheerflow_service::user_value::{
-    AlertCreatedAt, BackupFolder, BalanceFirst, BalanceUnit, RefreshOnPause, RefreshWhileAccepting,
-    RestoredAt, WordsSavedAt,
+    AcceptOnStreamStart, AlertCreatedAt, BackupFolder, BalanceFirst, BalanceUnit, RefreshOnPause,
+    RefreshWhileAccepting, RestoredAt, SessionsFollowObs, WordsSavedAt,
 };
 use cheerflow_service::wallet::{self, Setup};
 use nostr::key::Keys;
@@ -47,7 +47,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::quit::Risk;
 use crate::settings::{self, Form};
-use crate::state::{self, Balance, Cheer, Name, Restore, Saving, Update};
+use crate::state::{self, Balance, Cheer, Name, Restore, Saving, StreamSettings, Update};
 
 /// How often the balance is read besides after credits: payments that
 /// aren't cheers, and refreshes, change it too.
@@ -76,6 +76,8 @@ pub enum Request {
     /// Start or end a stream, or choose about a continued one
     /// (`stream-sessions-proposal.md`).
     Stream(StreamCommand),
+    /// Settings › Streams.
+    SetStreamSettings(StreamSettings),
     Accept,
     Pause,
     /// Apply the settings form.
@@ -350,6 +352,10 @@ async fn run_session(
     let _ = updates.send(Update::Settings(Form::from_settings(&settings)));
     let thresholds = Thresholds::read(&service.ledger)?;
     let _ = updates.send(Update::Thresholds(thresholds));
+    let _ = updates.send(Update::StreamSettings(StreamSettings {
+        follow_obs: service.ledger.user_value(SessionsFollowObs)?,
+        accept_on_start: service.ledger.user_value(AcceptOnStreamStart)?,
+    }));
     let _ = updates.send(Update::BalanceFirst(
         service.ledger.user_value(BalanceFirst)?,
     ));
@@ -775,6 +781,17 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                     });
                 }
                 Some(Request::Stream(command)) => commands.send(Command::Stream(command)).await?,
+                Some(Request::SetStreamSettings(settings)) => {
+                    let saved = async {
+                        run::set_user_value(&commands, SessionsFollowObs, settings.follow_obs).await?;
+                        run::set_user_value(&commands, AcceptOnStreamStart, settings.accept_on_start).await
+                    }
+                    .await;
+                    let _ = updates.send(match saved {
+                        Ok(()) => Update::StreamSettings(settings),
+                        Err(error) => Update::Notice(format!("Couldn't save that: {error:#}")),
+                    });
+                }
                 Some(Request::RestoreNoted) => {
                     let saved = run::set_user_value(&commands, RestoredAt, None).await;
                     let _ = updates.send(match saved {
@@ -1320,6 +1337,14 @@ mod tests {
         };
         assert!(name.derived, "{name:?}");
         assert_eq!(name.name.split(' ').count(), 2, "{name:?}");
+        // Settings › Streams, both on by default.
+        let defaults = StreamSettings {
+            follow_obs: true,
+            accept_on_start: true,
+        };
+        wait_for(&mut updates, "the stream settings", |u| {
+            *u == Update::StreamSettings(defaults)
+        });
         let started = wait_for(&mut updates, "the cheer link", |u| {
             matches!(u, Update::Started { .. })
         });
@@ -1340,6 +1365,17 @@ mod tests {
             *u == Update::Review(Vec::new())
         });
         wait_for(&mut updates, "paused", |u| *u == Update::Accepting(false));
+        // Settings › Streams: saved.
+        let off = StreamSettings {
+            follow_obs: false,
+            accept_on_start: false,
+        };
+        requests.send(Request::SetStreamSettings(off)).unwrap();
+        wait_for(&mut updates, "saved", |u| *u == Update::StreamSettings(off));
+        requests.send(Request::SetStreamSettings(defaults)).unwrap();
+        wait_for(&mut updates, "saved", |u| {
+            *u == Update::StreamSettings(defaults)
+        });
         // Starting a stream accepts cheers (stream-sessions-proposal.md §3);
         // ending it leaves them accepted.
         requests

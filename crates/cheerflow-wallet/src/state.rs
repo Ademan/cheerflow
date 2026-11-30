@@ -325,7 +325,27 @@ pub struct Stream {
     pub continued_from: Option<Timestamp>,
 }
 
+/// Settings › Streams (`stream-sessions-proposal.md` §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamSettings {
+    /// OBS's streaming starts and ends stream sessions.
+    pub follow_obs: bool,
+    /// A stream starting accepts cheers.
+    pub accept_on_start: bool,
+}
+
 impl Stream {
+    /// What the main screen says about the stream, at `now`.
+    pub fn describe(&self, now: Timestamp) -> Option<String> {
+        match self.started_at {
+            Some(at) => Some(format!("Stream started {}", crate::review::ago(at, now))),
+            None if self.obs_live => Some(
+                "OBS is streaming, but streams don't follow it (Settings › Streams).".to_owned(),
+            ),
+            None => None,
+        }
+    }
+
     /// Live: a session is open, or OBS says it's streaming.
     pub fn live(&self) -> bool {
         self.started_at.is_some() || self.obs_live
@@ -425,6 +445,7 @@ pub struct State {
     pub restored: bool,
     /// `None` until the service reports it.
     pub stream: Option<Stream>,
+    pub stream_settings: Option<StreamSettings>,
 }
 
 /// A change to what the window shows.
@@ -484,6 +505,7 @@ pub enum Update {
     /// Whether to say what to do after a restore.
     Restored(bool),
     Stream(Stream),
+    StreamSettings(StreamSettings),
     Stopped(Option<String>),
 }
 
@@ -565,6 +587,7 @@ impl State {
             Update::Restore(restore) => self.restore = Some(restore),
             Update::Restored(restored) => self.restored = restored,
             Update::Stream(stream) => self.stream = Some(stream),
+            Update::StreamSettings(settings) => self.stream_settings = Some(settings),
             Update::Stopped(error) => {
                 self.phase = Phase::Stopped(error);
                 self.accepting = None;
@@ -1121,6 +1144,32 @@ mod tests {
                 unreached: Vec::new()
             })
         );
+    }
+
+    #[test]
+    fn describes_the_stream() {
+        let now = Timestamp::from_secs(10_000);
+        let open = Stream {
+            started_at: Some(Timestamp::from_secs(10_000 - 720)),
+            obs_live: true,
+            continued_from: None,
+        };
+        assert_eq!(
+            open.describe(now).as_deref(),
+            Some("Stream started 12 min ago")
+        );
+        let not_followed = Stream {
+            started_at: None,
+            obs_live: true,
+            continued_from: None,
+        };
+        assert!(
+            not_followed
+                .describe(now)
+                .unwrap()
+                .starts_with("OBS is streaming")
+        );
+        assert_eq!(Stream::default().describe(now), None);
     }
 
     #[test]
