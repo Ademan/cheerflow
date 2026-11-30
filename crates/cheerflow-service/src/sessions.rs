@@ -12,6 +12,7 @@
 
 use nostr::types::Timestamp;
 
+pub use crate::ledger::ContinuedSession as Continued;
 use crate::ledger::{Ledger, SessionBy, StreamSession};
 
 /// How long after a session ends a new start continues it. A first pass.
@@ -28,18 +29,6 @@ pub enum Started {
     AlreadyOpen(StreamSession),
 }
 
-/// A session continued by a start within [`GAP`]: what [`split`] needs to
-/// undo it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Continued {
-    pub session: StreamSession,
-    /// When, and by what, it had ended.
-    pub ended_at: u64,
-    pub ended_by: String,
-    /// When it was continued.
-    pub resumed_at: u64,
-}
-
 /// Starts a stream at `now`: continues the last session if it ended less
 /// than [`GAP`] ago, else starts a new one.
 pub fn start(ledger: &Ledger, now: Timestamp, by: SessionBy) -> anyhow::Result<Started> {
@@ -53,13 +42,9 @@ pub fn start(ledger: &Ledger, now: Timestamp, by: SessionBy) -> anyhow::Result<S
         && now_secs >= ended_at
         && now_secs - ended_at < GAP
     {
-        let (session, ended_at, ended_by) = ledger.resume_session(last.id)?;
-        return Ok(Started::Continued(Continued {
-            session,
-            ended_at,
-            ended_by,
-            resumed_at: now_secs,
-        }));
+        return Ok(Started::Continued(
+            ledger.resume_session(last.id, now_secs)?,
+        ));
     }
     Ok(Started::New(ledger.start_session(now, by)?))
 }
@@ -75,22 +60,14 @@ pub fn end(
 
 /// Splits a continued session again: it ends as it had, and a new one
 /// starts when it was continued, so nothing paid since moves out of "this
-/// stream". `None` if it's no longer the open one (ended meanwhile).
-pub fn split(
-    ledger: &mut Ledger,
-    continued: &Continued,
-    by: SessionBy,
-) -> anyhow::Result<Option<StreamSession>> {
-    if ledger.current_session()?.map(|open| open.id) != Some(continued.session.id) {
-        return Ok(None);
-    }
-    Ok(Some(ledger.split_session(
-        continued.session.id,
-        continued.ended_at,
-        &continued.ended_by,
-        continued.resumed_at,
-        by,
-    )?))
+/// stream". `None` if none is waiting (ended, kept, or split already).
+pub fn split(ledger: &mut Ledger, by: SessionBy) -> anyhow::Result<Option<StreamSession>> {
+    ledger.split_session(by)
+}
+
+/// Keeps a continued session as it is; whether one was waiting.
+pub fn keep(ledger: &Ledger) -> anyhow::Result<bool> {
+    ledger.keep_session()
 }
 
 /// At startup: ends a session left open if the service was last active
@@ -123,7 +100,7 @@ mod tests {
     #[test]
     fn a_start_within_the_gap_continues_the_last_session() {
         let temp = TempLedger::new("sessions-gap");
-        let mut ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         let Started::New(first) = start(&ledger, at(NOW), SessionBy::Obs).unwrap() else {
             panic!("a new session")
         };
@@ -146,20 +123,36 @@ mod tests {
             (NOW + 3600, "obs")
         );
 
+        // It's in the ledger, so it survives a restart.
+        drop(ledger);
+        let mut ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        assert_eq!(ledger.continued_session().unwrap(), Some(continued.clone()));
+
         // The streamer splits it: the old one ends as it had, and a new
         // one starts when it was continued.
-        let new = split(&mut ledger, &continued, SessionBy::App)
-            .unwrap()
-            .unwrap();
+        let new = split(&mut ledger, SessionBy::App).unwrap().unwrap();
         assert_ne!(new.id, first.id);
         assert_eq!(new.started_at, NOW + 3600 + GAP - 1);
         let listed = ledger.sessions(2).unwrap();
         assert_eq!(listed[1].ended_at, Some(NOW + 3600));
         // Splitting twice does nothing.
-        assert_eq!(
-            split(&mut ledger, &continued, SessionBy::App).unwrap(),
-            None
-        );
+        assert_eq!(split(&mut ledger, SessionBy::App).unwrap(), None);
+        assert_eq!(ledger.continued_session().unwrap(), None);
+
+        // Continued again, then kept: nothing left to choose.
+        end(&ledger, at(NOW + 5000), SessionBy::Obs).unwrap();
+        assert!(matches!(
+            start(&ledger, at(NOW + 5060), SessionBy::Obs).unwrap(),
+            Started::Continued(_)
+        ));
+        assert!(keep(&ledger).unwrap());
+        assert!(!keep(&ledger).unwrap());
+        assert_eq!(ledger.continued_session().unwrap(), None);
+        // Continued again, then ended: the choice goes with it.
+        end(&ledger, at(NOW + 6000), SessionBy::Obs).unwrap();
+        start(&ledger, at(NOW + 6060), SessionBy::Obs).unwrap();
+        end(&ledger, at(NOW + 6500), SessionBy::App).unwrap();
+        assert_eq!(ledger.continued_session().unwrap(), None);
 
         // Back after the gap: a new session.
         end(&ledger, at(NOW + 7200), SessionBy::App).unwrap();

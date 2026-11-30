@@ -27,7 +27,7 @@ use crate::delivery::{self, Undelivered};
 use crate::instrument::Admission;
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 16;
+const SCHEMA_VERSION: i64 = 17;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -617,6 +617,18 @@ pub struct StreamSession {
     pub ended_at: Option<u64>,
 }
 
+/// A session continued by a start within the gap, waiting for the
+/// streamer to keep it or split it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContinuedSession {
+    pub session: StreamSession,
+    /// When, and by what, it had ended.
+    pub ended_at: u64,
+    pub ended_by: String,
+    /// When it was continued.
+    pub resumed_at: u64,
+}
+
 /// What started or ended a stream session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionBy {
@@ -657,6 +669,17 @@ pub(crate) fn sessions(conn: &Connection, limit: u32) -> anyhow::Result<Vec<Stre
         .collect::<Result<_, _>>()?;
     Ok(sessions)
 }
+
+/// Version 17: how a continued stream session had ended, so the streamer
+/// can still split it after a restart (`phase-e-findings.md` E32).
+const CONTINUED_SESSIONS: &str = "
+-- When a start within the gap continued this session, and how it had
+-- ended; NULL unless it's open, continued, and the streamer hasn't chosen.
+ALTER TABLE stream_sessions ADD COLUMN resumed_at INTEGER;
+ALTER TABLE stream_sessions ADD COLUMN previous_ended_at INTEGER;
+ALTER TABLE stream_sessions ADD COLUMN previous_ended_by TEXT
+    CHECK (previous_ended_by IN ('obs', 'app', 'startup'));
+";
 
 /// Tables whose changes don't make a backup due: the log, which grows with
 /// every status and pass; the outbox and the overlay's commands, which are
@@ -973,6 +996,7 @@ impl Ledger {
                 tx.execute_batch(BACKUPS)?;
                 tx.execute_batch(BACKUP_SETUP)?;
                 tx.execute_batch(STREAM_SESSIONS)?;
+                tx.execute_batch(CONTINUED_SESSIONS)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -1035,6 +1059,9 @@ impl Ledger {
                     }
                     if version < 16 {
                         tx.execute_batch(STREAM_SESSIONS)?;
+                    }
+                    if version < 17 {
+                        tx.execute_batch(CONTINUED_SESSIONS)?;
                     }
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
@@ -1173,8 +1200,12 @@ impl Ledger {
             return Ok(None);
         };
         let at = at.as_secs().max(open.started_at);
+        // Ending it settles a continue the streamer didn't choose about.
         self.conn.execute(
-            "UPDATE stream_sessions SET ended_at = ?1, ended_by = ?2 WHERE id = ?3",
+            "UPDATE stream_sessions
+             SET ended_at = ?1, ended_by = ?2,
+                 resumed_at = NULL, previous_ended_at = NULL, previous_ended_by = NULL
+             WHERE id = ?3",
             params![at as i64, by.name(), open.id],
         )?;
         Ok(Some(StreamSession {
@@ -1183,52 +1214,87 @@ impl Ledger {
         }))
     }
 
-    /// Opens the ended session `id` again, if none is open, and returns it
-    /// with when and by what it had ended.
-    pub fn resume_session(&self, id: i64) -> anyhow::Result<(StreamSession, u64, String)> {
+    /// Opens the ended session `id` again at `at`, if none is open,
+    /// remembering how it had ended, so the streamer can still split it
+    /// ([`Ledger::split_session`]), even after a restart.
+    pub fn resume_session(&self, id: i64, at: u64) -> anyhow::Result<ContinuedSession> {
         anyhow::ensure!(
             self.current_session()?.is_none(),
             "a stream session is already open"
         );
-        let (ended_at, ended_by): (i64, String) = self.conn.query_row(
-            "SELECT ended_at, ended_by FROM stream_sessions WHERE id = ?1 AND ended_at IS NOT NULL",
-            params![id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+        let changed = self.conn.execute(
+            "UPDATE stream_sessions
+             SET previous_ended_at = ended_at, previous_ended_by = ended_by, resumed_at = ?2,
+                 ended_at = NULL, ended_by = NULL
+             WHERE id = ?1 AND ended_at IS NOT NULL",
+            params![id, at as i64],
         )?;
-        self.conn.execute(
-            "UPDATE stream_sessions SET ended_at = NULL, ended_by = NULL WHERE id = ?1",
-            params![id],
-        )?;
-        let session = self
-            .current_session()?
-            .context("the resumed session isn't open")?;
-        Ok((session, ended_at as u64, ended_by))
+        anyhow::ensure!(changed == 1, "session {id} hasn't ended");
+        self.continued_session()?
+            .context("the resumed session isn't open")
     }
 
-    /// Undoes [`Ledger::resume_session`] the other way: the open session
-    /// `id` ends as it had (`ended_at`, `ended_by`), and a new one starts at
-    /// `started_at`, by `by`, in one transaction.
-    pub fn split_session(
-        &mut self,
-        id: i64,
-        ended_at: u64,
-        ended_by: &str,
-        started_at: u64,
-        by: SessionBy,
-    ) -> anyhow::Result<StreamSession> {
+    /// The open session, if a start within the gap continued it and the
+    /// streamer hasn't chosen yet.
+    pub fn continued_session(&self) -> anyhow::Result<Option<ContinuedSession>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, started_at, previous_ended_at, previous_ended_by, resumed_at
+                 FROM stream_sessions WHERE ended_at IS NULL AND resumed_at IS NOT NULL",
+                [],
+                |row| {
+                    Ok(ContinuedSession {
+                        session: StreamSession {
+                            id: row.get(0)?,
+                            started_at: row.get::<_, i64>(1)? as u64,
+                            ended_at: None,
+                        },
+                        ended_at: row.get::<_, i64>(2)? as u64,
+                        ended_by: row.get(3)?,
+                        resumed_at: row.get::<_, i64>(4)? as u64,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// The streamer keeps a continued session as it is. Whether one was
+    /// waiting.
+    pub fn keep_session(&self) -> anyhow::Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE stream_sessions
+             SET resumed_at = NULL, previous_ended_at = NULL, previous_ended_by = NULL
+             WHERE ended_at IS NULL AND resumed_at IS NOT NULL",
+            [],
+        )? == 1)
+    }
+
+    /// Splits a continued session again, in one transaction: it ends as it
+    /// had, and a new one, by `by`, starts when it was continued. `None` if
+    /// none is waiting.
+    pub fn split_session(&mut self, by: SessionBy) -> anyhow::Result<Option<StreamSession>> {
+        let Some(continued) = self.continued_session()? else {
+            return Ok(None);
+        };
         let tx = self.conn.transaction()?;
-        let changed = tx.execute(
-            "UPDATE stream_sessions SET ended_at = ?2, ended_by = ?3 WHERE id = ?1 AND ended_at IS NULL",
-            params![id, ended_at as i64, ended_by],
+        tx.execute(
+            "UPDATE stream_sessions
+             SET ended_at = ?2, ended_by = ?3,
+                 resumed_at = NULL, previous_ended_at = NULL, previous_ended_by = NULL
+             WHERE id = ?1",
+            params![
+                continued.session.id,
+                continued.ended_at as i64,
+                continued.ended_by
+            ],
         )?;
-        anyhow::ensure!(changed == 1, "session {id} isn't the open one");
         tx.execute(
             "INSERT INTO stream_sessions (started_at, started_by) VALUES (?1, ?2)",
-            params![started_at as i64, by.name()],
+            params![continued.resumed_at as i64, by.name()],
         )?;
         tx.commit()?;
-        self.current_session()?
-            .context("the session just started isn't open")
+        self.current_session()
     }
 
     /// When the service last did anything it logs, or took a backup: for
@@ -4144,6 +4210,35 @@ pub(crate) mod tests {
     const UNDO_BACKUP_SETUP: &str = "ALTER TABLE app_settings DROP COLUMN backup_folder;
          ALTER TABLE app_setup DROP COLUMN backup_folder_declined_at;
          ALTER TABLE app_setup DROP COLUMN restored_at;";
+
+    /// Undoes schema version 17.
+    const UNDO_CONTINUED: &str = "ALTER TABLE stream_sessions DROP COLUMN resumed_at;
+         ALTER TABLE stream_sessions DROP COLUMN previous_ended_at;
+         ALTER TABLE stream_sessions DROP COLUMN previous_ended_by;";
+
+    /// A version 16 ledger keeps its sessions, and can continue them.
+    #[test]
+    fn migrates_a_version_16_ledger() {
+        let temp = TempLedger::new("migrate-16");
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger
+            .start_session(Timestamp::from_secs(NOW), SessionBy::Obs)
+            .unwrap();
+        ledger
+            .end_session(Timestamp::from_secs(NOW + 60), SessionBy::Obs)
+            .unwrap();
+        ledger
+            .conn
+            .execute_batch(&format!("{UNDO_CONTINUED} PRAGMA user_version = 16;"))
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        assert_eq!(ledger.sessions(5).unwrap().len(), 1);
+        assert_eq!(ledger.continued_session().unwrap(), None);
+        let id = ledger.sessions(1).unwrap()[0].id;
+        ledger.resume_session(id, NOW + 120).unwrap();
+        assert!(ledger.continued_session().unwrap().is_some());
+    }
 
     /// Undoes schema version 16.
     const UNDO_SESSIONS: &str = "DROP TABLE stream_sessions;

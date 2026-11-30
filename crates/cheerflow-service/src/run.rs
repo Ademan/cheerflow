@@ -31,7 +31,7 @@ use crate::reconcile;
 use crate::refresh::{self, OutOfRound, Thresholds};
 use crate::relay::{HEARTBEAT_INTERVAL, Published, Relays};
 use crate::review::{self, Then};
-use crate::sessions::{self, Continued, Started};
+use crate::sessions::{self, Started};
 use crate::sink::{self, Delivered, Delivery, Sink};
 use crate::startup::Service;
 use crate::user_value::{AcceptOnStreamStart, SessionsFollowObs, UserValue};
@@ -304,7 +304,6 @@ pub async fn run(
         last_status: Timestamp::from_secs(0),
         session,
         obs_live: false,
-        continued: None,
         in_review: HashSet::new(),
         out_of_round: OutOfRound::default(),
         tally: Tally::default(),
@@ -456,8 +455,6 @@ struct Runner<R, S> {
     session: Option<StreamSession>,
     /// Whether OBS says it's streaming.
     obs_live: bool,
-    /// The open session, if a start within the gap continued it.
-    continued: Option<Continued>,
     /// The review queue as last seen, by label, to report only arrivals.
     in_review: HashSet<String>,
     /// Which VTXOs came out of round, as found so far.
@@ -806,19 +803,17 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             StreamCommand::Start => (Some(true), SessionBy::App),
             StreamCommand::End => (Some(false), SessionBy::App),
             StreamCommand::NewStream => {
-                let Some(continued) = self.continued.take() else {
+                let Some(new) = sessions::split(&mut self.service.ledger, SessionBy::App)? else {
                     return Ok(None);
                 };
-                if sessions::split(&mut self.service.ledger, &continued, SessionBy::App)?.is_none()
-                {
-                    return Ok(None);
-                }
-                self.log("stream", json!({ "split": continued.session.id }));
+                self.log("stream", json!({ "split": new.id }));
                 self.set_session()?;
                 return Ok(Some(StreamChange::Split));
             }
             StreamCommand::KeepStream => {
-                self.continued = None;
+                if sessions::keep(&self.service.ledger)? {
+                    self.log("stream", json!({ "kept": true }));
+                }
                 return Ok(None);
             }
         };
@@ -827,7 +822,6 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             Some(true) => match sessions::start(&self.service.ledger, now, by)? {
                 Started::AlreadyOpen(_) => None,
                 Started::New(session) => {
-                    self.continued = None;
                     self.log("stream", json!({ "started": session.id, "by": by.name() }));
                     let accepted = self.accept_on_start().await?;
                     Some(StreamChange::Started { by, accepted })
@@ -837,7 +831,6 @@ impl<R: Rates, S: Sink> Runner<R, S> {
                         "stream",
                         json!({ "continued": continued.session.id, "by": by.name(), "ended_at": continued.ended_at }),
                     );
-                    self.continued = Some(continued);
                     let accepted = self.accept_on_start().await?;
                     Some(StreamChange::Continued { by, accepted })
                 }
@@ -845,7 +838,6 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             Some(false) => match sessions::end(&self.service.ledger, now, by)? {
                 None => None,
                 Some(session) => {
-                    self.continued = None;
                     self.log("stream", json!({ "ended": session.id, "by": by.name() }));
                     Some(StreamChange::Ended { by })
                 }
@@ -886,7 +878,13 @@ impl<R: Rates, S: Sink> Runner<R, S> {
         self.report(Report::Stream(StreamReport {
             session: self.session,
             obs_live: self.obs_live,
-            continued_from: self.continued.as_ref().map(|continued| continued.ended_at),
+            continued_from: self
+                .service
+                .ledger
+                .continued_session()
+                .ok()
+                .flatten()
+                .map(|continued| continued.ended_at),
             happened,
         }));
     }
