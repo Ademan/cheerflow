@@ -905,10 +905,18 @@ async fn prepare(
 }
 
 fn incomplete(prepared: &Prepared) -> Restore {
+    let recovery = &prepared.recovery;
+    // Undecided ones are missing only once the recovery is done; given up
+    // on, they are either way.
+    let (undecided_sats, undecided) = if recovery.in_progress {
+        (0, 0)
+    } else {
+        (recovery.failed_sats, recovery.failed)
+    };
     Restore::Incomplete {
-        failed_sats: prepared.recovery.failed_sats,
-        failed: prepared.recovery.failed,
-        foreign: prepared.recovery.foreign,
+        failed_sats: undecided_sats + recovery.abandoned_sats,
+        failed: undecided + recovery.abandoned,
+        foreign: recovery.foreign,
     }
 }
 
