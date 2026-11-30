@@ -4,11 +4,12 @@
 use cheerflow_proto::amount::Rate;
 use cheerflow_proto::currency::Currency;
 use cheerflow_service::delivery;
+use cheerflow_service::ledger::SessionBy;
 use cheerflow_service::overlay::server::Event as OverlayEvent;
 use cheerflow_service::pipeline::{Dropped, Outcome};
 use cheerflow_service::refresh::Thresholds;
 use cheerflow_service::review::{Candidate, Item};
-use cheerflow_service::run::Report;
+use cheerflow_service::run::{Report, StreamChange};
 use cheerflow_service::user_value::BalanceUnit;
 use nostr::types::Timestamp;
 use serde_json::Value;
@@ -312,6 +313,25 @@ impl Backups {
     }
 }
 
+/// The stream, as the service last reported it
+/// (`stream-sessions-proposal.md`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stream {
+    /// When the open session started; `None` between streams.
+    pub started_at: Option<Timestamp>,
+    /// Whether OBS says it's streaming.
+    pub obs_live: bool,
+    /// The open session was continued, having ended at this time.
+    pub continued_from: Option<Timestamp>,
+}
+
+impl Stream {
+    /// Live: a session is open, or OBS says it's streaming.
+    pub fn live(&self) -> bool {
+        self.started_at.is_some() || self.obs_live
+    }
+}
+
 /// Where a restore is (`restore-proposal.md` §2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Restore {
@@ -403,6 +423,8 @@ pub struct State {
     /// Restored from a backup, and the streamer hasn't yet read what to do
     /// next.
     pub restored: bool,
+    /// `None` until the service reports it.
+    pub stream: Option<Stream>,
 }
 
 /// A change to what the window shows.
@@ -461,6 +483,7 @@ pub enum Update {
     Restore(Restore),
     /// Whether to say what to do after a restore.
     Restored(bool),
+    Stream(Stream),
     Stopped(Option<String>),
 }
 
@@ -541,6 +564,7 @@ impl State {
             Update::BackupNote(note) => self.backup_note = Some(note),
             Update::Restore(restore) => self.restore = Some(restore),
             Update::Restored(restored) => self.restored = restored,
+            Update::Stream(stream) => self.stream = Some(stream),
             Update::Stopped(error) => {
                 self.phase = Phase::Stopped(error);
                 self.accepting = None;
@@ -664,6 +688,19 @@ pub fn from_report(report: &Report) -> Vec<Update> {
             ))]
         }
         Report::BackedUp(taken) => vec![Update::BackupTaken(Timestamp::from_secs(taken.at))],
+        Report::Stream(stream) => {
+            let mut updates = vec![Update::Stream(Stream {
+                started_at: stream
+                    .session
+                    .map(|session| Timestamp::from_secs(session.started_at)),
+                obs_live: stream.obs_live,
+                continued_from: stream.continued_from.map(Timestamp::from_secs),
+            })];
+            if let Some(happened) = stream.happened {
+                updates.push(Update::Notice(stream_notice(happened)));
+            }
+            updates
+        }
         Report::Failed {
             task: "backup",
             error,
@@ -680,6 +717,35 @@ pub fn from_report(report: &Report) -> Vec<Update> {
     }
 }
 
+/// What a change to the stream says in Activity.
+fn stream_notice(happened: StreamChange) -> String {
+    let accepting = |accepted: bool| if accepted { " Accepting cheers." } else { "" };
+    match happened {
+        StreamChange::Started {
+            by: SessionBy::Obs,
+            accepted,
+        } => format!(
+            "OBS started streaming: a new stream.{}",
+            accepting(accepted)
+        ),
+        StreamChange::Started { accepted, .. } => {
+            format!("Stream started.{}", accepting(accepted))
+        }
+        StreamChange::Continued { accepted, .. } => format!(
+            "Stream continued: it had ended less than 15 minutes ago.{}",
+            accepting(accepted)
+        ),
+        StreamChange::Ended { by: SessionBy::Obs } => {
+            "OBS stopped streaming: the stream ended.".to_owned()
+        }
+        StreamChange::Ended {
+            by: SessionBy::Startup,
+        } => "The stream open when Cheerflow last stopped was ended then.".to_owned(),
+        StreamChange::Ended { .. } => "Stream ended.".to_owned(),
+        StreamChange::Split => "Started a new stream.".to_owned(),
+    }
+}
+
 /// What to fetch again after a report: (the balance, the recent cheers).
 pub fn refreshes(report: &Report) -> (bool, bool) {
     match report {
@@ -689,13 +755,11 @@ pub fn refreshes(report: &Report) -> (bool, bool) {
     }
 }
 
-/// What an overlay event tells the streamer. `accepting`: whether cheers
-/// are being taken.
-pub fn from_overlay(event: &OverlayEvent, accepting: bool) -> Option<String> {
+/// What an overlay event tells the streamer.
+pub fn from_overlay(event: &OverlayEvent) -> Option<String> {
     match event {
-        OverlayEvent::Streaming { started: true, .. } if !accepting => Some(
-            "OBS started streaming, but cheers are paused: press Accept to take them.".to_owned(),
-        ),
+        // The loop hears of it, and the stream's report says what happened
+        // (and the status strip, if live while paused).
         OverlayEvent::Streaming { .. } => None,
         OverlayEvent::Failed(error) => Some(format!("The overlay: {error}")),
     }
@@ -1060,12 +1124,53 @@ mod tests {
     }
 
     #[test]
-    fn warns_of_streaming_while_paused() {
+    fn follows_the_stream() {
+        use cheerflow_service::ledger::StreamSession;
+        use cheerflow_service::run::StreamReport;
+
+        // OBS streaming goes to the loop; its report says what happened.
         let started = OverlayEvent::Streaming {
             started: true,
             instance: "alert".to_owned(),
         };
-        assert!(from_overlay(&started, false).is_some());
-        assert_eq!(from_overlay(&started, true), None);
+        assert_eq!(from_overlay(&started), None);
+
+        let report = Report::Stream(StreamReport {
+            session: Some(StreamSession {
+                id: 1,
+                started_at: 1_000,
+                ended_at: None,
+            }),
+            obs_live: true,
+            continued_from: None,
+            happened: Some(StreamChange::Started {
+                by: SessionBy::Obs,
+                accepted: true,
+            }),
+        });
+        let mut state = State::default();
+        for update in from_report(&report) {
+            state.apply(update);
+        }
+        assert_eq!(
+            state.stream,
+            Some(Stream {
+                started_at: Some(Timestamp::from_secs(1_000)),
+                obs_live: true,
+                continued_from: None,
+            })
+        );
+        assert_eq!(
+            state.activity[0].text(),
+            "OBS started streaming: a new stream. Accepting cheers."
+        );
+        // At start, with nothing new: no notice.
+        let quiet = Report::Stream(StreamReport {
+            session: None,
+            obs_live: false,
+            continued_from: None,
+            happened: None,
+        });
+        assert_eq!(from_report(&quiet).len(), 1);
     }
 }

@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use clap::Parser;
+use cheerflow_service::run::StreamCommand;
 use cheerflow_service::wallet::{self, Network, RegtestStack, Setup};
 use dioxus::desktop::tao::event::{Event, WindowEvent};
 use dioxus::desktop::trayicon::menu::{Menu, MenuId, MenuItem};
@@ -627,7 +628,7 @@ fn App() -> Element {
                             key: "{entry.key}",
                             class: if entry.severity == Severity::Warning { "warning" } else { "info" },
                             span { "{entry.text}" }
-                            if let Some((fix, label)) = entry.fix {
+                            for (fix, label) in entry.fixes.iter().copied() {
                                 button {
                                     onclick: {
                                         let requests = requests.clone();
@@ -636,6 +637,15 @@ fn App() -> Element {
                                             Fix::Settings => view.set(View::Settings),
                                             Fix::RestoreNoted => {
                                                 let _ = requests.send(Request::RestoreNoted);
+                                            }
+                                            Fix::Accept => {
+                                                let _ = requests.send(Request::Accept);
+                                            }
+                                            Fix::NewStream => {
+                                                let _ = requests.send(Request::Stream(StreamCommand::NewStream));
+                                            }
+                                            Fix::KeepStream => {
+                                                let _ = requests.send(Request::Stream(StreamCommand::KeepStream));
                                             }
                                         }
                                     },

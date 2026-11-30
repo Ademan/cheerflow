@@ -32,7 +32,7 @@ use cheerflow_service::profile;
 use cheerflow_service::refresh::Thresholds;
 use cheerflow_service::restore::{self, Prepared};
 use cheerflow_service::review::{Action, Answer};
-use cheerflow_service::run::{self, Command, NewSettings, Report};
+use cheerflow_service::run::{self, Command, NewSettings, Report, StreamCommand};
 use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::{LEDGER_FILE, Service};
 use cheerflow_service::streamlabs::{self, Account, Streamlabs};
@@ -73,6 +73,9 @@ pub enum Request {
     SetBackupFolder(Option<PathBuf>),
     /// The streamer has read what to do after a restore.
     RestoreNoted,
+    /// Start or end a stream, or choose about a continued one
+    /// (`stream-sessions-proposal.md`).
+    Stream(StreamCommand),
     Accept,
     Pause,
     /// Apply the settings form.
@@ -576,7 +579,15 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                 }
             }
             Some(event) = events.recv() => {
-                if let Some(notice) = state::from_overlay(&event, accepting) {
+                if let OverlayEvent::Streaming { started, .. } = &event {
+                    let command = if *started {
+                        StreamCommand::ObsStarted
+                    } else {
+                        StreamCommand::ObsStopped
+                    };
+                    commands.send(Command::Stream(command)).await?;
+                }
+                if let Some(notice) = state::from_overlay(&event) {
                     let _ = updates.send(Update::Notice(notice));
                 }
             }
@@ -763,6 +774,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                         Err(why) => Update::BackupNote(format!("Not saved: {why}")),
                     });
                 }
+                Some(Request::Stream(command)) => commands.send(Command::Stream(command)).await?,
                 Some(Request::RestoreNoted) => {
                     let saved = run::set_user_value(&commands, RestoredAt, None).await;
                     let _ = updates.send(match saved {
@@ -1328,8 +1340,33 @@ mod tests {
             *u == Update::Review(Vec::new())
         });
         wait_for(&mut updates, "paused", |u| *u == Update::Accepting(false));
-        requests.send(Request::Accept).unwrap();
+        // Starting a stream accepts cheers (stream-sessions-proposal.md §3);
+        // ending it leaves them accepted.
+        requests
+            .send(Request::Stream(StreamCommand::Start))
+            .unwrap();
         wait_for(&mut updates, "accepting", |u| *u == Update::Accepting(true));
+        wait_for(
+            &mut updates,
+            "the stream",
+            |u| matches!(u, Update::Stream(stream) if stream.started_at.is_some()),
+        );
+        requests.send(Request::Stream(StreamCommand::End)).unwrap();
+        wait_for(
+            &mut updates,
+            "the stream ended",
+            |u| matches!(u, Update::Stream(stream) if stream.started_at.is_none()),
+        );
+        // No pause follows.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match updates.try_recv() {
+                Ok(update) => {
+                    assert_ne!(update, Update::Accepting(false), "ending a stream paused")
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
         wait_for(&mut updates, "the balance", |u| {
             matches!(u, Update::Balance(_))
         });

@@ -25,6 +25,12 @@ pub enum Fix {
     Settings,
     /// The streamer has read what to do after a restore.
     RestoreNoted,
+    /// Accept cheers.
+    Accept,
+    /// Make a continued stream a new one.
+    NewStream,
+    /// Keep a continued stream as it is.
+    KeepStream,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,8 +39,8 @@ pub struct Entry {
     pub key: String,
     pub severity: Severity,
     pub text: String,
-    /// The fix's button: where it goes, and its label.
-    pub fix: Option<(Fix, &'static str)>,
+    /// The fixes' buttons: where each goes or what it does, and its label.
+    pub fixes: Vec<(Fix, &'static str)>,
 }
 
 /// The conditions that hold in `state`, warnings first.
@@ -45,14 +51,28 @@ pub fn entries(state: &State) -> Vec<Entry> {
 /// [`entries`], at `now`.
 pub fn entries_at(state: &State, now: Timestamp) -> Vec<Entry> {
     let mut entries = Vec::new();
-    let mut add = |key: String, severity, text: String, fix| {
+    let mut add = |key: String, severity, text: String, fix: Option<(Fix, &'static str)>| {
         entries.push(Entry {
             key,
             severity,
             text,
-            fix,
+            fixes: fix.into_iter().collect(),
         })
     };
+
+    // Live while paused: viewers who cheer get no answer, and only the
+    // streamer can notice (`stream-sessions-proposal.md` §3).
+    if let Some(stream) = &state.stream
+        && stream.live()
+        && state.accepting == Some(false)
+    {
+        add(
+            "live-paused".to_owned(),
+            Severity::Warning,
+            "You're live, but cheers are paused: viewers who cheer get no answer.".to_owned(),
+            Some((Fix::Accept, "Accept cheers")),
+        );
+    }
 
     // Accepting, but cheers wouldn't show on stream (`browser-source.md`
     // §5.4). As of the overlays' last refresh: on Accept and every 30 s.
@@ -159,6 +179,24 @@ pub fn entries_at(state: &State, now: Timestamp) -> Vec<Entry> {
             Some((Fix::Settings, "Set your name")),
         );
     }
+    // A start within the gap continued the last stream: offer the other
+    // choice.
+    if let Some(stream) = &state.stream
+        && let Some(ended) = stream.continued_from
+    {
+        entries.push(Entry {
+            key: "stream-continued".to_owned(),
+            severity: Severity::Info,
+            text: format!(
+                "Continuing the stream that ended {}, so \"This stream\" carries on.",
+                review::ago(ended, now)
+            ),
+            fixes: vec![
+                (Fix::NewStream, "Start a new stream"),
+                (Fix::KeepStream, "Keep it"),
+            ],
+        });
+    }
     entries.sort_by_key(|entry| entry.severity != Severity::Warning);
     entries
 }
@@ -168,7 +206,7 @@ mod tests {
     use cheerflow_service::refresh::Thresholds;
 
     use super::*;
-    use crate::state::{Backups, Overlay, Update};
+    use crate::state::{Backups, Overlay, Stream, Update};
 
     fn overlay(alerts: bool, pages: usize) -> Overlay {
         Overlay {
@@ -268,13 +306,62 @@ mod tests {
         assert!(keys_at(&state, 1_764_400_000).is_empty());
     }
 
+    fn stream(session: bool, obs_live: bool, continued_from: Option<u64>) -> Stream {
+        Stream {
+            started_at: session.then(|| Timestamp::from_secs(1_000)),
+            obs_live,
+            continued_from: continued_from.map(Timestamp::from_secs),
+        }
+    }
+
+    #[test]
+    fn warns_while_live_and_paused() {
+        let mut state = State::default();
+        state.apply(Update::Accepting(false));
+        state.apply(Update::Stream(stream(false, false, None)));
+        assert!(entries(&state).is_empty(), "not live");
+        for live in [stream(true, false, None), stream(false, true, None)] {
+            state.apply(Update::Stream(live));
+            let shown = entries(&state);
+            assert_eq!(shown[0].key, "live-paused", "a session, or OBS live");
+            assert_eq!(shown[0].fixes, [(Fix::Accept, "Accept cheers")]);
+        }
+        state.apply(Update::Accepting(true));
+        assert!(entries(&state).is_empty(), "accepting");
+    }
+
+    #[test]
+    fn offers_a_new_stream_when_one_was_continued() {
+        const NOW: u64 = 1_764_400_000;
+        let mut state = State::default();
+        state.apply(Update::Accepting(true));
+        state.apply(Update::Stream(stream(true, true, Some(NOW - 720))));
+        let shown = entries_at(&state, Timestamp::from_secs(NOW));
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert_eq!(shown[0].key, "stream-continued");
+        assert!(
+            shown[0].text.contains("ended 12 min ago"),
+            "{}",
+            shown[0].text
+        );
+        assert_eq!(
+            shown[0].fixes,
+            [
+                (Fix::NewStream, "Start a new stream"),
+                (Fix::KeepStream, "Keep it")
+            ]
+        );
+        state.apply(Update::Stream(stream(true, true, None)));
+        assert!(entries(&state).is_empty(), "chosen");
+    }
+
     #[test]
     fn says_what_to_do_after_a_restore() {
         let mut state = State::default();
         state.apply(Update::Restored(true));
         let shown = entries(&state);
         assert_eq!(shown[0].key, "restored");
-        assert_eq!(shown[0].fix, Some((Fix::RestoreNoted, "Got it")));
+        assert_eq!(shown[0].fixes, [(Fix::RestoreNoted, "Got it")]);
         state.apply(Update::Restored(false));
         assert!(entries(&state).is_empty());
     }
