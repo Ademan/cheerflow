@@ -718,6 +718,23 @@ fn print_report(report: &Report) {
             }
             println!("[{now}] `review` lists the queue");
         }
+        Report::Recovery(progress) => {
+            if let Some(pending) = progress.pending {
+                println!(
+                    "[{now}] recovery from the words in progress: {} VTXOs ({} sats) still missing, {} ({} sats) given up on",
+                    pending.missing,
+                    pending.missing_sats,
+                    pending.abandoned,
+                    pending.abandoned_sats
+                );
+            }
+            if let Some(last) = progress.finished {
+                println!(
+                    "[{now}] recovery from the words done; {} VTXOs ({} sats) given up on",
+                    last.abandoned, last.abandoned_sats
+                );
+            }
+        }
         Report::BackedUp(taken) => println!(
             "[{now}] backed up ({}): {:?}, pruned {:?}",
             taken.why.name(),
