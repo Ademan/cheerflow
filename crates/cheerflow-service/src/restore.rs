@@ -128,6 +128,34 @@ impl Recovery {
     }
 }
 
+/// A recovery from the words still in progress in a running wallet: Bark
+/// (0.9) resumes it on every sync until the Ark server has decided on
+/// every VTXO it found.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Recovering {
+    /// VTXOs it's still trying, and their sats where Bark knows them.
+    pub missing: usize,
+    pub missing_sats: u64,
+    /// VTXOs it gave up on so far. Funds may be missing.
+    pub abandoned: usize,
+    pub abandoned_sats: u64,
+}
+
+impl Recovering {
+    /// The recovery in progress in `wallet`, if any.
+    pub async fn read(wallet: &bark::Wallet) -> anyhow::Result<Option<Recovering>> {
+        Ok(wallet.pending_recovery().await?.map(|recovery| {
+            let report = &recovery.report;
+            Recovering {
+                missing: report.failed().len(),
+                missing_sats: report.failed().total_amount().to_sat(),
+                abandoned: report.abandoned().len(),
+                abandoned_sats: report.abandoned().total_amount().to_sat(),
+            }
+        }))
+    }
+}
+
 /// A restore ready to [`install`].
 #[derive(Debug)]
 pub struct Prepared {

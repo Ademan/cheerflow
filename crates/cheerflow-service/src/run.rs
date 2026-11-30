@@ -30,6 +30,7 @@ use crate::pool::{self, PoolSize};
 use crate::reconcile;
 use crate::refresh::{self, OutOfRound, Thresholds};
 use crate::relay::{HEARTBEAT_INTERVAL, Published, Relays};
+use crate::restore::Recovering;
 use crate::review::{self, Then};
 use crate::sessions::{self, Started};
 use crate::sink::{self, Delivered, Delivery, Sink};
@@ -120,6 +121,17 @@ pub struct StreamReport {
     /// streamer may split it ([`StreamCommand::NewStream`]).
     pub continued_from: Option<u64>,
     pub happened: Option<StreamChange>,
+}
+
+/// What [`Report::Recovery`] says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryProgress {
+    /// The recovery still in progress, if any.
+    pub pending: Option<Recovering>,
+    /// The recovery just finished, as it last was in progress: what it
+    /// gave up on then is missing. (Bark keeps the final report to
+    /// itself.)
+    pub finished: Option<Recovering>,
 }
 
 /// What a [`Command::Stream`], or startup, changed.
@@ -253,6 +265,9 @@ pub enum Report {
     BackedUp(Taken),
     /// The stream: at start, and after each [`Command::Stream`].
     Stream(StreamReport),
+    /// A recovery from the words in progress: at start, and whenever it
+    /// changes, until it's done.
+    Recovery(RecoveryProgress),
     /// A task failed; it is retried on the next occasion.
     Failed {
         task: &'static str,
@@ -304,6 +319,7 @@ pub async fn run(
         last_status: Timestamp::from_secs(0),
         session,
         obs_live: false,
+        recovering: None,
         in_review: HashSet::new(),
         out_of_round: OutOfRound::default(),
         tally: Tally::default(),
@@ -325,6 +341,7 @@ pub async fn run(
     runner.report_stream(ended_at_startup.map(|_| StreamChange::Ended {
         by: SessionBy::Startup,
     }));
+    runner.check_recovery(true).await;
     // The levels as the service starts.
     runner.instrument().await;
     runner.publish_status().await;
@@ -353,6 +370,7 @@ pub async fn run(
             }
             _ = maintenance.tick() => {
                 runner.maintain().await;
+                runner.check_recovery(false).await;
                 runner.refresh().await;
                 runner.instrument().await;
                 runner.back_up_if_due();
@@ -455,6 +473,8 @@ struct Runner<R, S> {
     session: Option<StreamSession>,
     /// Whether OBS says it's streaming.
     obs_live: bool,
+    /// A recovery from the words in progress, as last read.
+    recovering: Option<Recovering>,
     /// The review queue as last seen, by label, to report only arrivals.
     in_review: HashSet<String>,
     /// Which VTXOs came out of round, as found so far.
@@ -872,6 +892,27 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             }
         }
         Ok(())
+    }
+
+    /// Reads the recovery in progress, if any, and reports it at `start` or
+    /// if it changed; logs its end.
+    async fn check_recovery(&mut self, start: bool) {
+        let pending = match Recovering::read(&self.service.wallet).await {
+            Ok(pending) => pending,
+            Err(error) => return self.fail("recovery", error),
+        };
+        if !start && pending == self.recovering {
+            return;
+        }
+        let finished = self.recovering.filter(|_| pending.is_none());
+        if let Some(last) = finished {
+            self.log(
+                "recovery_finished",
+                json!({ "abandoned": last.abandoned, "abandoned_sats": last.abandoned_sats }),
+            );
+        }
+        self.recovering = pending;
+        self.report(Report::Recovery(RecoveryProgress { pending, finished }));
     }
 
     fn report_stream(&self, happened: Option<StreamChange>) {
