@@ -76,10 +76,21 @@ pub async fn run(datadir: &Path, network: Network, args: Args) -> anyhow::Result
         recovery.recovered_sats,
         prepared.keys_stored_to,
     );
+    if recovery.in_progress {
+        println!(
+            "Still recovering {} VTXOs ({} sats): the restored wallet's syncs carry on until the Ark server decides on them",
+            recovery.failed, recovery.failed_sats
+        );
+    }
     if !recovery.complete() {
         println!(
-            "Incomplete: {} VTXOs ({} sats) undecided, {} found beyond the gap limit, {} exited",
-            recovery.failed, recovery.failed_sats, recovery.foreign, recovery.exited
+            "Incomplete: {} VTXOs ({} sats) undecided, {} ({} sats) given up on, {} found beyond the gap limit, {} exited",
+            recovery.failed,
+            recovery.failed_sats,
+            recovery.abandoned,
+            recovery.abandoned_sats,
+            recovery.foreign,
+            recovery.exited
         );
         if !args.incomplete_ok {
             anyhow::bail!(
