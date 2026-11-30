@@ -8,6 +8,8 @@
 //! loop ([`crate::run::user_value`], [`crate::run::set_user_value`]) while it
 //! does.
 
+use std::path::PathBuf;
+
 use nostr::types::Timestamp;
 use rusqlite::params;
 
@@ -49,6 +51,18 @@ pub struct RefreshWhileAccepting;
 /// streamer's currency) unless set.
 pub struct BalanceFirst;
 
+/// A second folder backups are written to, besides the data directory's
+/// (`backups-proposal.md` §2.5): an absolute path, or `None`.
+pub struct BackupFolder;
+
+/// When the streamer said they don't want a second backup folder, so the
+/// reminder stops; `None` until then.
+pub struct BackupFolderDeclinedAt;
+
+/// When this ledger was restored from a backup ([`crate::restore`]), until
+/// the streamer has read what to do next; `None` otherwise.
+pub struct RestoredAt;
+
 /// A unit for the balance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BalanceUnit {
@@ -63,6 +77,69 @@ impl sealed::Sealed for BalanceFirst {}
 impl sealed::Sealed for AlertCreatedAt {}
 impl sealed::Sealed for RefreshOnPause {}
 impl sealed::Sealed for RefreshWhileAccepting {}
+impl sealed::Sealed for BackupFolder {}
+impl sealed::Sealed for BackupFolderDeclinedAt {}
+impl sealed::Sealed for RestoredAt {}
+
+impl UserValue for BackupFolder {
+    type Value = Option<PathBuf>;
+
+    fn read(ledger: &Ledger) -> anyhow::Result<Self::Value> {
+        let folder: Option<String> =
+            ledger
+                .conn
+                .query_row("SELECT backup_folder FROM app_settings", [], |row| {
+                    row.get(0)
+                })?;
+        Ok(folder.map(PathBuf::from))
+    }
+
+    fn write(ledger: &mut Ledger, value: &Self::Value) -> anyhow::Result<()> {
+        let folder = match value {
+            Some(folder) => {
+                anyhow::ensure!(
+                    folder.is_absolute(),
+                    "a backup folder must be an absolute path"
+                );
+                Some(
+                    folder
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("the folder's path isn't valid Unicode"))?,
+                )
+            }
+            None => None,
+        };
+        ledger.conn.execute(
+            "UPDATE app_settings SET backup_folder = ?1",
+            params![folder],
+        )?;
+        Ok(())
+    }
+}
+
+impl UserValue for BackupFolderDeclinedAt {
+    type Value = Option<Timestamp>;
+
+    fn read(ledger: &Ledger) -> anyhow::Result<Self::Value> {
+        read_setup_time(ledger, "backup_folder_declined_at")
+    }
+
+    fn write(ledger: &mut Ledger, value: &Self::Value) -> anyhow::Result<()> {
+        write_setup_time(ledger, "backup_folder_declined_at", *value)
+    }
+}
+
+impl UserValue for RestoredAt {
+    type Value = Option<Timestamp>;
+
+    fn read(ledger: &Ledger) -> anyhow::Result<Self::Value> {
+        read_setup_time(ledger, "restored_at")
+    }
+
+    fn write(ledger: &mut Ledger, value: &Self::Value) -> anyhow::Result<()> {
+        write_setup_time(ledger, "restored_at", *value)
+    }
+}
 
 impl UserValue for RefreshOnPause {
     type Value = u64;

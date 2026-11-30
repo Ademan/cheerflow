@@ -35,6 +35,7 @@ use crate::host::{ACCOUNT, ROTATION};
 use crate::keys;
 use crate::ledger::{Identity, Ledger};
 use crate::startup::{LEDGER_FILE, Service};
+use crate::user_value::RestoredAt;
 use crate::wallet::{self, Setup};
 
 /// Written in the restore's directory once it's complete.
@@ -216,7 +217,7 @@ async fn prepare_in(
         bark_fingerprint: wallet.fingerprint(),
         service_pubkey: keys.service.public_key(),
     };
-    let ledger = Ledger::open(&dir.join(LEDGER_FILE), &identity)?;
+    let mut ledger = Ledger::open(&dir.join(LEDGER_FILE), &identity)?;
 
     // Before any sync: Bark accepts a payment only to a key it stores, and
     // the pool may have handed out keys past Bark's highest VTXO.
@@ -226,6 +227,10 @@ async fn prepare_in(
             wallet.derive_store_next_keypair().await?;
         }
     }
+    let now = Timestamp::now();
+    // So the app says what to do next (reconnect Streamlabs, never run the
+    // old installation again) until the streamer has read it.
+    ledger.set_user_value(RestoredAt, Some(now))?;
     ledger.log_event(
         "restored",
         None,
@@ -240,7 +245,7 @@ async fn prepare_in(
             "exited": recovery.exited,
             "keys_stored_to": keys_stored_to,
         }),
-        Timestamp::now(),
+        now,
     )?;
     drop(ledger);
     drop(wallet);

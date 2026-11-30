@@ -906,6 +906,14 @@ async fn restores_from_a_backup_file() {
         request_state(&fresh_ledger, &cheer),
         ("paid".to_owned(), 21_000)
     );
+    // Marked, so the app says what to do next.
+    assert!(
+        restored
+            .ledger
+            .user_value(cheerflow_service::user_value::RestoredAt)
+            .unwrap()
+            .is_some()
+    );
     assert_eq!(
         serve_until(&mut restored, &fresh_ledger, &late_cheer, 12_000, 30).await,
         ("paid".to_owned(), 12_000)

@@ -27,7 +27,7 @@ use crate::delivery::{self, Undelivered};
 use crate::instrument::Admission;
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -570,6 +570,20 @@ CREATE TABLE backups (
 );
 ";
 
+/// Version 15: where else backups go, and what the app says after a
+/// restore (`restore-proposal.md` §2, `backups-proposal.md` §2.5), read and
+/// written as [`crate::user_value`]s.
+const BACKUP_SETUP: &str = "
+-- A second folder backups are written to, as an absolute path; NULL for
+-- none.
+ALTER TABLE app_settings ADD COLUMN backup_folder TEXT;
+-- When the streamer said they don't want a second folder; NULL until then.
+ALTER TABLE app_setup ADD COLUMN backup_folder_declined_at INTEGER;
+-- When this ledger was restored from a backup, until the streamer has read
+-- what to do next; NULL otherwise.
+ALTER TABLE app_setup ADD COLUMN restored_at INTEGER;
+";
+
 /// Tables whose changes don't make a backup due: the log, which grows with
 /// every status and pass; the outbox and the overlay's commands, which are
 /// in flight and done with in seconds; and the backups' own bookkeeping.
@@ -883,6 +897,7 @@ impl Ledger {
                 tx.execute_batch(BALANCE_FIRST)?;
                 tx.execute_batch(PAYMENTS)?;
                 tx.execute_batch(BACKUPS)?;
+                tx.execute_batch(BACKUP_SETUP)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -939,6 +954,9 @@ impl Ledger {
                     }
                     if version < 14 {
                         tx.execute_batch(BACKUPS)?;
+                    }
+                    if version < 15 {
+                        tx.execute_batch(BACKUP_SETUP)?;
                     }
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
@@ -2482,6 +2500,7 @@ pub(crate) mod tests {
     use nostr::key::Keys;
 
     use super::*;
+    use crate::user_value::{BackupFolder, BackupFolderDeclinedAt, RestoredAt};
 
     /// A ledger file in a fresh temporary directory, removed on drop.
     pub(crate) struct TempLedger {
@@ -3904,8 +3923,10 @@ pub(crate) mod tests {
         )
     }
 
-    /// Undoes schema version 14: the backups' tables and their triggers.
+    /// Undoes schema versions 15 and 14: the backups' settings, then their
+    /// tables and triggers.
     fn undo_backups(ledger: &Ledger) {
+        ledger.conn.execute_batch(UNDO_BACKUP_SETUP).unwrap();
         let triggers: Vec<String> = ledger
             .conn
             .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'backup_changes_%'")
@@ -3924,6 +3945,38 @@ pub(crate) mod tests {
             .conn
             .execute_batch("DROP TABLE backups; DROP TABLE backup_changes;")
             .unwrap();
+    }
+
+    /// Undoes schema version 15.
+    const UNDO_BACKUP_SETUP: &str = "ALTER TABLE app_settings DROP COLUMN backup_folder;
+         ALTER TABLE app_setup DROP COLUMN backup_folder_declined_at;
+         ALTER TABLE app_setup DROP COLUMN restored_at;";
+
+    /// A version 14 ledger gains the backups' settings, none set.
+    #[test]
+    fn migrates_a_version_14_ledger() {
+        let temp = TempLedger::new("migrate-14");
+        let mut ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger
+            .conn
+            .execute_batch(&format!("{UNDO_BACKUP_SETUP} PRAGMA user_version = 14;"))
+            .unwrap();
+        drop(ledger);
+        ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        assert_eq!(ledger.user_value(BackupFolder).unwrap(), None);
+        assert_eq!(ledger.user_value(BackupFolderDeclinedAt).unwrap(), None);
+        assert_eq!(ledger.user_value(RestoredAt).unwrap(), None);
+        let folder = PathBuf::from("/media/stick/cheerflow");
+        let before = ledger.backup_changes().unwrap();
+        ledger
+            .set_user_value(BackupFolder, Some(folder.clone()))
+            .unwrap();
+        assert_eq!(ledger.user_value(BackupFolder).unwrap(), Some(folder));
+        assert_eq!(
+            ledger.backup_changes().unwrap(),
+            before + 1,
+            "a change to back up"
+        );
     }
 
     /// A version 13 ledger keeps its payments, gains the backups' tables, and

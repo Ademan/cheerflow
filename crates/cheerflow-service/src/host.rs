@@ -101,8 +101,8 @@ pub struct Opened {
 /// `create` allows, derives the installation's keys from its seed and
 /// starts the service ([`startup::start`]).
 pub async fn open(datadir: &Path, setup: &Setup, create: bool) -> anyhow::Result<Opened> {
-    // A restore a crash interrupted is finished, or undone, before anything
-    // could make a new wallet in its place.
+    // A restore a crash interrupted is finished before anything could make
+    // a new wallet in its place.
     restore::finish_interrupted(datadir)?;
     let created = create && wallet::mnemonic(datadir).is_err();
     if created {

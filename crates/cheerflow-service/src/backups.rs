@@ -7,8 +7,8 @@
 //!   anything changed; and at least every [`DAILY`], changed or not, so a
 //!   backup's age says how much could be missing. The numbers are a first
 //!   pass, to revisit and tune.
-//! - **Where:** `backups/` in the data directory. A second folder the
-//!   streamer picks comes later (§2.5).
+//! - **Where:** `backups/` in the data directory, and a second folder the
+//!   streamer picks ([`BackupFolder`]), read at each backup (§2.5).
 //! - **Kept:** every backup from the last day, then the newest of each day
 //!   for 30 days, then the newest of each month. The newest is never
 //!   deleted.
@@ -22,6 +22,7 @@ use bitcoin::Network;
 
 use crate::backup::{self, BackupKey};
 use crate::ledger::{BackupAttempt, BackupWhy, Ledger};
+use crate::user_value::BackupFolder;
 
 /// How long the ledger must be quiet before a backup, and the least time
 /// between two.
@@ -107,7 +108,6 @@ impl Schedule {
 /// Backups for one wallet's data directory.
 pub struct Backups {
     datadir: PathBuf,
-    folders: Vec<PathBuf>,
     key: BackupKey,
     network: Network,
     schedule: Schedule,
@@ -135,7 +135,6 @@ impl Backups {
         let status = ledger.backup_status()?;
         Ok(Backups {
             datadir: datadir.to_owned(),
-            folders: vec![datadir.join(FOLDER)],
             key,
             network,
             schedule: Schedule::new(status.last_ok, status.last_attempt.map(|(at, _)| at)),
@@ -152,6 +151,18 @@ impl Backups {
     pub fn due_on_quit(&mut self, ledger: &Ledger, now: u64) -> anyhow::Result<bool> {
         self.schedule.observe(ledger.backup_changes()?, now);
         Ok(self.schedule.changed())
+    }
+
+    /// The folders backups go to now: the data directory's, then the
+    /// streamer's, if set and not the same.
+    pub fn folders(&self, ledger: &Ledger) -> anyhow::Result<Vec<PathBuf>> {
+        let mut folders = vec![self.datadir.join(FOLDER)];
+        if let Some(second) = ledger.user_value(BackupFolder)?
+            && second != folders[0]
+        {
+            folders.push(second);
+        }
+        Ok(folders)
     }
 
     /// Takes a backup into every folder, prunes each, and records the
@@ -194,19 +205,29 @@ impl Backups {
         snapshot: &Path,
         now: u64,
     ) -> anyhow::Result<(Vec<PathBuf>, Vec<PathBuf>, Vec<String>)> {
+        let folders = self.folders(ledger)?;
         // A snapshot left by a crash would make `VACUUM INTO` fail.
         let _ = fs::remove_file(snapshot);
         ledger.snapshot(snapshot)?;
         let overlay = self.datadir.join("overlay");
         let (mut files, mut pruned, mut errors) = (Vec::new(), Vec::new(), Vec::new());
-        for folder in &self.folders {
-            let written = fs::create_dir_all(folder)
-                .with_context(|| format!("couldn't create {}", folder.display()))
-                .and_then(|()| {
-                    let out = free_name(folder, self.network, now);
-                    backup::write(&out, &self.key, self.network, now, snapshot, &overlay)?;
-                    Ok(out)
-                });
+        for (i, folder) in folders.iter().enumerate() {
+            // The streamer's folder is never created: on a drive that isn't
+            // mounted, that would put it on the system disk instead.
+            let ready = match i {
+                0 => fs::create_dir_all(folder)
+                    .with_context(|| format!("couldn't create {}", folder.display())),
+                _ if folder.is_dir() => Ok(()),
+                _ => Err(anyhow::anyhow!(
+                    "{} isn't there (is its drive connected?)",
+                    folder.display()
+                )),
+            };
+            let written = ready.and_then(|()| {
+                let out = free_name(folder, self.network, now);
+                backup::write(&out, &self.key, self.network, now, snapshot, &overlay)?;
+                Ok(out)
+            });
             match written {
                 Ok(out) => {
                     files.push(out);
@@ -585,6 +606,51 @@ mod tests {
                 .1
                 .unwrap()
                 .contains("couldn't create")
+        );
+    }
+
+    #[test]
+    fn a_second_folder_gets_every_backup_too() {
+        let temp = TempLedger::new("backups-second");
+        let ledger = &mut Ledger::open(&temp.path(), &identity()).unwrap();
+        let datadir = temp.path().parent().unwrap().to_owned();
+        let mut backups = Backups::new(&datadir, key(), Network::Regtest, ledger).unwrap();
+        assert_eq!(backups.folders(ledger).unwrap(), [datadir.join(FOLDER)]);
+
+        // The same folder as the data directory's counts once.
+        ledger
+            .set_user_value(BackupFolder, Some(datadir.join(FOLDER)))
+            .unwrap();
+        assert_eq!(backups.folders(ledger).unwrap().len(), 1);
+
+        let second = datadir.join("stick").join("cheerflow");
+        fs::create_dir_all(&second).unwrap();
+        ledger
+            .set_user_value(BackupFolder, Some(second.clone()))
+            .unwrap();
+        let taken = backups.take(ledger, BackupWhy::Quit, NOW).unwrap();
+        assert_eq!(taken.files.len(), 2, "{:?}", taken.files);
+        assert!(taken.files[1].starts_with(&second), "{:?}", taken.files);
+        for file in &taken.files {
+            backup::open(file, &key(), Network::Regtest).unwrap();
+        }
+
+        // The stick is gone: the data directory still gets its copy, and
+        // the attempt fails, saying which folder.
+        fs::remove_dir_all(datadir.join("stick")).unwrap();
+        let error = backups
+            .take(ledger, BackupWhy::Quit, NOW + QUIET)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("isn't there"), "{error}");
+        assert!(!second.exists(), "not created");
+        let status = ledger.backup_status().unwrap();
+        assert_eq!(status.last_ok.map(|(at, _)| at), Some(NOW));
+        assert_eq!(
+            listed(&datadir.join(FOLDER), Network::Regtest)
+                .unwrap()
+                .len(),
+            2
         );
     }
 }
