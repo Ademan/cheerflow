@@ -8,6 +8,7 @@ use cheerflow_service::ledger::SessionBy;
 use cheerflow_service::overlay::server::Event as OverlayEvent;
 use cheerflow_service::pipeline::{Dropped, Outcome};
 use cheerflow_service::refresh::Thresholds;
+use cheerflow_service::restore::Recovering;
 use cheerflow_service::review::{Candidate, Item};
 use cheerflow_service::run::{Report, StreamChange};
 use cheerflow_service::user_value::BalanceUnit;
@@ -443,6 +444,8 @@ pub struct State {
     /// Restored from a backup, and the streamer hasn't yet read what to do
     /// next.
     pub restored: bool,
+    /// A recovery from the words still in progress, after a restore.
+    pub recovering: Option<Recovering>,
     /// `None` until the service reports it.
     pub stream: Option<Stream>,
     pub stream_settings: Option<StreamSettings>,
@@ -504,6 +507,7 @@ pub enum Update {
     Restore(Restore),
     /// Whether to say what to do after a restore.
     Restored(bool),
+    Recovering(Option<Recovering>),
     Stream(Stream),
     StreamSettings(StreamSettings),
     Stopped(Option<String>),
@@ -586,6 +590,7 @@ impl State {
             Update::BackupNote(note) => self.backup_note = Some(note),
             Update::Restore(restore) => self.restore = Some(restore),
             Update::Restored(restored) => self.restored = restored,
+            Update::Recovering(recovering) => self.recovering = recovering,
             Update::Stream(stream) => self.stream = Some(stream),
             Update::StreamSettings(settings) => self.stream_settings = Some(settings),
             Update::Stopped(error) => {
@@ -711,6 +716,13 @@ pub fn from_report(report: &Report) -> Vec<Update> {
             ))]
         }
         Report::BackedUp(taken) => vec![Update::BackupTaken(Timestamp::from_secs(taken.at))],
+        Report::Recovery(progress) => {
+            let mut updates = vec![Update::Recovering(progress.pending)];
+            if let Some(last) = progress.finished {
+                updates.push(Update::Notice(recovery_finished(&last)));
+            }
+            updates
+        }
         Report::Stream(stream) => {
             let mut updates = vec![Update::Stream(Stream {
                 started_at: stream
@@ -737,6 +749,35 @@ pub fn from_report(report: &Report) -> Vec<Update> {
             ))]
         }
         _ => Vec::new(),
+    }
+}
+
+/// What a recovery from the words finishing says in Activity: what it last
+/// gave up on is missing.
+fn recovery_finished(last: &Recovering) -> String {
+    if last.abandoned == 0 {
+        "The recovery from your words is done: everything the Ark server could find is back."
+            .to_owned()
+    } else {
+        format!(
+            "The recovery from your words is done, but the Ark server never answered for {}, which may be lost.",
+            payments(last.abandoned, last.abandoned_sats)
+        )
+    }
+}
+
+/// "3 payments worth 1,200 sats", or without the worth if Bark doesn't
+/// know it.
+pub fn payments(count: usize, sats: u64) -> String {
+    let what = if count == 1 {
+        "one payment".to_owned()
+    } else {
+        format!("{count} payments")
+    };
+    if sats > 0 {
+        format!("{what} worth {} sats", group(sats))
+    } else {
+        what
     }
 }
 
@@ -1221,5 +1262,36 @@ mod tests {
             happened: None,
         });
         assert_eq!(from_report(&quiet).len(), 1);
+    }
+
+    #[test]
+    fn says_when_a_recovery_finishes() {
+        use cheerflow_service::run::RecoveryProgress;
+        let last = |abandoned, abandoned_sats| Recovering {
+            missing: 1,
+            missing_sats: 500,
+            abandoned,
+            abandoned_sats,
+        };
+        let still = from_report(&Report::Recovery(RecoveryProgress {
+            pending: Some(last(0, 0)),
+            finished: None,
+        }));
+        assert_eq!(still, [Update::Recovering(Some(last(0, 0)))]);
+        let done = from_report(&Report::Recovery(RecoveryProgress {
+            pending: None,
+            finished: Some(last(0, 0)),
+        }));
+        assert_eq!(done[0], Update::Recovering(None));
+        assert!(
+            matches!(&done[1], Update::Notice(text) if text.contains("everything the Ark server could find is back"))
+        );
+        let lost = from_report(&Report::Recovery(RecoveryProgress {
+            pending: None,
+            finished: Some(last(3, 2_100)),
+        }));
+        assert!(
+            matches!(&lost[1], Update::Notice(text) if text.contains("never answered for 3 payments worth 2,100 sats"))
+        );
     }
 }

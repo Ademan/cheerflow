@@ -6,7 +6,7 @@
 use nostr::types::Timestamp;
 
 use crate::review;
-use crate::state::{Name, State, group};
+use crate::state::{Name, State, group, payments};
 
 /// A backup older than this is warned of: one is taken at least daily
 /// while Cheerflow runs.
@@ -99,6 +99,35 @@ pub fn entries_at(state: &State, now: Timestamp) -> Vec<Entry> {
             "Restored from a backup. Never run Cheerflow with these recovery words anywhere else again: two wallets on the same words answer the same cheers and spend the same funds."
                 .to_owned(),
             Some((Fix::RestoreNoted, "Got it")),
+        );
+    }
+    // Bark resumes a recovery from the words on every sync until the Ark
+    // server has answered for every payment it found.
+    if let Some(recovering) = &state.recovering {
+        let mut text = format!(
+            "Still recovering {} from the Ark server: {} back in your balance once it answers.",
+            payments(recovering.missing, recovering.missing_sats),
+            if recovering.missing == 1 {
+                "it comes"
+            } else {
+                "they come"
+            },
+        );
+        if recovering.abandoned > 0 {
+            text.push_str(&format!(
+                " It never answered for {}, which may be lost.",
+                payments(recovering.abandoned, recovering.abandoned_sats)
+            ));
+        }
+        add(
+            "recovering".to_owned(),
+            if recovering.abandoned > 0 {
+                Severity::Warning
+            } else {
+                Severity::Info
+            },
+            text,
+            None,
         );
     }
     if let Some(backups) = &state.backups {
@@ -207,6 +236,7 @@ mod tests {
 
     use super::*;
     use crate::state::{Backups, Overlay, Stream, Update};
+    use cheerflow_service::restore::Recovering;
 
     fn overlay(alerts: bool, pages: usize) -> Overlay {
         Overlay {
@@ -363,6 +393,38 @@ mod tests {
         assert_eq!(shown[0].key, "restored");
         assert_eq!(shown[0].fixes, [(Fix::RestoreNoted, "Got it")]);
         state.apply(Update::Restored(false));
+        assert!(entries(&state).is_empty());
+    }
+
+    #[test]
+    fn says_a_recovery_is_still_in_progress() {
+        let mut state = State::default();
+        state.apply(Update::Recovering(Some(Recovering {
+            missing: 2,
+            missing_sats: 1_500,
+            abandoned: 0,
+            abandoned_sats: 0,
+        })));
+        let shown = entries(&state);
+        assert_eq!(shown[0].key, "recovering");
+        assert_eq!(shown[0].severity, Severity::Info);
+        assert_eq!(
+            shown[0].text,
+            "Still recovering 2 payments worth 1,500 sats from the Ark server: they come back in your balance once it answers."
+        );
+        state.apply(Update::Recovering(Some(Recovering {
+            missing: 1,
+            missing_sats: 0,
+            abandoned: 1,
+            abandoned_sats: 700,
+        })));
+        let shown = entries(&state);
+        assert_eq!(shown[0].severity, Severity::Warning);
+        assert_eq!(
+            shown[0].text,
+            "Still recovering one payment from the Ark server: it comes back in your balance once it answers. It never answered for one payment worth 700 sats, which may be lost."
+        );
+        state.apply(Update::Recovering(None));
         assert!(entries(&state).is_empty());
     }
 }
