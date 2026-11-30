@@ -1183,6 +1183,65 @@ impl Ledger {
         }))
     }
 
+    /// Opens the ended session `id` again, if none is open, and returns it
+    /// with when and by what it had ended.
+    pub fn resume_session(&self, id: i64) -> anyhow::Result<(StreamSession, u64, String)> {
+        anyhow::ensure!(
+            self.current_session()?.is_none(),
+            "a stream session is already open"
+        );
+        let (ended_at, ended_by): (i64, String) = self.conn.query_row(
+            "SELECT ended_at, ended_by FROM stream_sessions WHERE id = ?1 AND ended_at IS NOT NULL",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        self.conn.execute(
+            "UPDATE stream_sessions SET ended_at = NULL, ended_by = NULL WHERE id = ?1",
+            params![id],
+        )?;
+        let session = self
+            .current_session()?
+            .context("the resumed session isn't open")?;
+        Ok((session, ended_at as u64, ended_by))
+    }
+
+    /// Undoes [`Ledger::resume_session`] the other way: the open session
+    /// `id` ends as it had (`ended_at`, `ended_by`), and a new one starts at
+    /// `started_at`, by `by`, in one transaction.
+    pub fn split_session(
+        &mut self,
+        id: i64,
+        ended_at: u64,
+        ended_by: &str,
+        started_at: u64,
+        by: SessionBy,
+    ) -> anyhow::Result<StreamSession> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE stream_sessions SET ended_at = ?2, ended_by = ?3 WHERE id = ?1 AND ended_at IS NULL",
+            params![id, ended_at as i64, ended_by],
+        )?;
+        anyhow::ensure!(changed == 1, "session {id} isn't the open one");
+        tx.execute(
+            "INSERT INTO stream_sessions (started_at, started_by) VALUES (?1, ?2)",
+            params![started_at as i64, by.name()],
+        )?;
+        tx.commit()?;
+        self.current_session()?
+            .context("the session just started isn't open")
+    }
+
+    /// When the service last did anything it logs, or took a backup: for
+    /// guessing when it stopped.
+    pub fn last_activity(&self) -> anyhow::Result<Option<u64>> {
+        let at: Option<i64> = self.conn.query_row(
+            "SELECT max(at) FROM (SELECT max(at) AS at FROM events UNION ALL SELECT max(at) FROM backups)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(at.map(|at| at as u64))
+    }
+
     /// The open stream session, if any.
     pub fn current_session(&self) -> anyhow::Result<Option<StreamSession>> {
         Ok(self

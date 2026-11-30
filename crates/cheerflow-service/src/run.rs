@@ -20,7 +20,7 @@ use crate::backups::{Backups, Taken};
 use crate::endpoints::{self, EndpointSettings, PublishTo};
 use crate::host;
 use crate::instrument::{Failures, KeyUse, LevelsLog, Tally};
-use crate::ledger::{BackupWhy, Credit, Ledger, StreamSession};
+use crate::ledger::{BackupWhy, Credit, Ledger, SessionBy, StreamSession};
 use crate::outbox::{self, Flushed};
 use crate::overlay::Feeder;
 use crate::overlay::feed::Prepared;
@@ -31,9 +31,10 @@ use crate::reconcile;
 use crate::refresh::{self, OutOfRound, Thresholds};
 use crate::relay::{HEARTBEAT_INTERVAL, Published, Relays};
 use crate::review::{self, Then};
+use crate::sessions::{self, Continued, Started};
 use crate::sink::{self, Delivered, Delivery, Sink};
 use crate::startup::Service;
-use crate::user_value::UserValue;
+use crate::user_value::{AcceptOnStreamStart, SessionsFollowObs, UserValue};
 use serde_json::json;
 
 /// How often the ledger is reconciled with Bark, the pool topped up and
@@ -85,6 +86,60 @@ pub enum Command {
     /// not. Only a first look, before a restore is prepared: the check
     /// that counts is made again once the service has stopped.
     Replaceable(oneshot::Sender<anyhow::Result<Result<(), String>>>),
+    /// A stream started or ended, or the streamer chose about a continued
+    /// one (`stream-sessions-proposal.md` §3); answered with
+    /// [`Report::Stream`].
+    Stream(StreamCommand),
+}
+
+/// What [`Command::Stream`] says happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamCommand {
+    /// OBS started streaming, as an overlay page saw it.
+    ObsStarted,
+    /// OBS stopped streaming.
+    ObsStopped,
+    /// The streamer pressed "Start stream".
+    Start,
+    /// The streamer pressed "End stream".
+    End,
+    /// A continued session should be a new one after all.
+    NewStream,
+    /// A continued session is right as it is.
+    KeepStream,
+}
+
+/// The stream as the loop sees it, and what just changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamReport {
+    /// The open session, if any.
+    pub session: Option<StreamSession>,
+    /// Whether OBS says it's streaming, sessions followed or not.
+    pub obs_live: bool,
+    /// The open session was continued, having ended at this time; the
+    /// streamer may split it ([`StreamCommand::NewStream`]).
+    pub continued_from: Option<u64>,
+    pub happened: Option<StreamChange>,
+}
+
+/// What a [`Command::Stream`], or startup, changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamChange {
+    /// A session started; `accepted`: cheers were paused and now aren't.
+    Started {
+        by: SessionBy,
+        accepted: bool,
+    },
+    /// The last session continued.
+    Continued {
+        by: SessionBy,
+        accepted: bool,
+    },
+    Ended {
+        by: SessionBy,
+    },
+    /// A continued session was split into a new one.
+    Split,
 }
 
 /// What the loop gives back once it stops: the service, and the overlay's
@@ -196,6 +251,8 @@ pub enum Report {
     },
     /// A backup was taken (`backups`).
     BackedUp(Taken),
+    /// The stream: at start, and after each [`Command::Stream`].
+    Stream(StreamReport),
     /// A task failed; it is retried on the next occasion.
     Failed {
         task: &'static str,
@@ -230,6 +287,8 @@ pub async fn run(
 ) -> anyhow::Result<Stopped> {
     let relays = Relays::connect(&keys, &pipeline.relays(), Timestamp::now()).await?;
     let mut notifications = service.wallet.subscribe_notifications();
+    // Before anything is logged, which counts as activity.
+    let ended_at_startup = sessions::at_startup(&service.ledger, Timestamp::now())?;
     let session = service.ledger.current_session()?;
     let mut runner = Runner {
         service,
@@ -244,6 +303,8 @@ pub async fn run(
         reports,
         last_status: Timestamp::from_secs(0),
         session,
+        obs_live: false,
+        continued: None,
         in_review: HashSet::new(),
         out_of_round: OutOfRound::default(),
         tally: Tally::default(),
@@ -259,6 +320,12 @@ pub async fn run(
             "accepting": !runner.pipeline.is_paused(),
         }),
     );
+    if let Some(ended) = ended_at_startup {
+        runner.log("stream", json!({ "ended": ended.id, "by": "startup" }));
+    }
+    runner.report_stream(ended_at_startup.map(|_| StreamChange::Ended {
+        by: SessionBy::Startup,
+    }));
     // The levels as the service starts.
     runner.instrument().await;
     runner.publish_status().await;
@@ -326,6 +393,10 @@ pub async fn run(
                 Some(Command::Balance(reply)) => {
                     let _ = reply.send(runner.balance().await);
                 }
+                Some(Command::Stream(command)) => match runner.stream(command).await {
+                    Ok(happened) => runner.report_stream(happened),
+                    Err(error) => runner.fail("stream", error),
+                },
                 Some(Command::Replaceable(reply)) => {
                     let replaceable = crate::restore::check_replaceable(&runner.service)
                         .await
@@ -383,6 +454,10 @@ struct Runner<R, S> {
     last_status: Timestamp,
     /// The open stream session, as the overlay is told.
     session: Option<StreamSession>,
+    /// Whether OBS says it's streaming.
+    obs_live: bool,
+    /// The open session, if a start within the gap continued it.
+    continued: Option<Continued>,
     /// The review queue as last seen, by label, to report only arrivals.
     in_review: HashSet<String>,
     /// Which VTXOs came out of round, as found so far.
@@ -711,6 +786,109 @@ impl<R: Rates, S: Sink> Runner<R, S> {
         self.top_up().await;
         self.flush().await;
         self.deliver().await;
+    }
+
+    /// [`Command::Stream`]: applies `command` to the sessions
+    /// (`stream-sessions-proposal.md` §3), and tells the overlay.
+    async fn stream(&mut self, command: StreamCommand) -> anyhow::Result<Option<StreamChange>> {
+        let now = Timestamp::now();
+        let follow = self.service.ledger.user_value(SessionsFollowObs)?;
+        // Some(true): a stream starts; Some(false): it ends.
+        let (start, by) = match command {
+            StreamCommand::ObsStarted => {
+                self.obs_live = true;
+                (follow.then_some(true), SessionBy::Obs)
+            }
+            StreamCommand::ObsStopped => {
+                self.obs_live = false;
+                (follow.then_some(false), SessionBy::Obs)
+            }
+            StreamCommand::Start => (Some(true), SessionBy::App),
+            StreamCommand::End => (Some(false), SessionBy::App),
+            StreamCommand::NewStream => {
+                let Some(continued) = self.continued.take() else {
+                    return Ok(None);
+                };
+                if sessions::split(&mut self.service.ledger, &continued, SessionBy::App)?.is_none()
+                {
+                    return Ok(None);
+                }
+                self.log("stream", json!({ "split": continued.session.id }));
+                self.set_session()?;
+                return Ok(Some(StreamChange::Split));
+            }
+            StreamCommand::KeepStream => {
+                self.continued = None;
+                return Ok(None);
+            }
+        };
+        let happened = match start {
+            None => None,
+            Some(true) => match sessions::start(&self.service.ledger, now, by)? {
+                Started::AlreadyOpen(_) => None,
+                Started::New(session) => {
+                    self.continued = None;
+                    self.log("stream", json!({ "started": session.id, "by": by.name() }));
+                    let accepted = self.accept_on_start().await?;
+                    Some(StreamChange::Started { by, accepted })
+                }
+                Started::Continued(continued) => {
+                    self.log(
+                        "stream",
+                        json!({ "continued": continued.session.id, "by": by.name(), "ended_at": continued.ended_at }),
+                    );
+                    self.continued = Some(continued);
+                    let accepted = self.accept_on_start().await?;
+                    Some(StreamChange::Continued { by, accepted })
+                }
+            },
+            Some(false) => match sessions::end(&self.service.ledger, now, by)? {
+                None => None,
+                Some(session) => {
+                    self.continued = None;
+                    self.log("stream", json!({ "ended": session.id, "by": by.name() }));
+                    Some(StreamChange::Ended { by })
+                }
+            },
+        };
+        self.set_session()?;
+        Ok(happened)
+    }
+
+    /// Accepts cheers when a stream starts, if paused and the setting says
+    /// so; whether it did.
+    async fn accept_on_start(&mut self) -> anyhow::Result<bool> {
+        if !self.pipeline.is_paused() || !self.service.ledger.user_value(AcceptOnStreamStart)? {
+            return Ok(false);
+        }
+        self.pipeline.set_paused(false);
+        self.log("accepting", json!({ "accepting": true, "by": "stream" }));
+        self.publish_status().await;
+        Ok(true)
+    }
+
+    /// Reads the open session again, and tells the overlay if it changed.
+    fn set_session(&mut self) -> anyhow::Result<()> {
+        let session = self.service.ledger.current_session()?;
+        if session != self.session {
+            self.session = session;
+            if let Some(overlay) = &self.overlay {
+                overlay.status.send_replace(OverlayStatus {
+                    accepting: !self.pipeline.is_paused(),
+                    session,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn report_stream(&self, happened: Option<StreamChange>) {
+        self.report(Report::Stream(StreamReport {
+            session: self.session,
+            obs_live: self.obs_live,
+            continued_from: self.continued.as_ref().map(|continued| continued.ended_at),
+            happened,
+        }));
     }
 
     fn report(&self, report: Report) {

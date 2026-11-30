@@ -1197,6 +1197,31 @@ async fn the_service_runs() {
     );
     assert_eq!(first.identifier, identifier(&[5; 32], &payer.public_key()));
 
+    // A stream (stream-sessions-proposal.md §3): OBS starts one while
+    // accepting, and the overlay hears of it; a pause doesn't end it; OBS
+    // stopping ends it, and cheers stay paused.
+    let mut overlay_status = receivers.status;
+    commands
+        .send(run::Command::Stream(run::StreamCommand::ObsStarted))
+        .await
+        .unwrap();
+    let live = *overlay_status
+        .wait_for(|status| status.session.is_some())
+        .await
+        .unwrap();
+    commands.send(run::Command::Pause).await.unwrap();
+    wait_for(&mut notifications, status(false)).await;
+    assert_eq!(overlay_status.borrow().session, live.session, "a pause doesn't end it");
+    commands
+        .send(run::Command::Stream(run::StreamCommand::ObsStopped))
+        .await
+        .unwrap();
+    overlay_status
+        .wait_for(|status| status.session.is_none())
+        .await
+        .unwrap();
+    assert!(!overlay_status.borrow().accepting, "still paused");
+
     commands.send(run::Command::Shutdown).await.unwrap();
     wait_for(&mut notifications, status(false)).await;
     let service = running.await.unwrap().unwrap().service;
@@ -1206,8 +1231,10 @@ async fn the_service_runs() {
     let mut handled = Vec::new();
     let mut credited = Vec::new();
     let mut backed_up = Vec::new();
+    let mut streams = Vec::new();
     while let Ok(report) = reports.try_recv() {
         match report {
+            Report::Stream(stream) => streams.push(stream.happened),
             Report::Handled(outcome) => handled.push(outcome),
             Report::Credited(credits) => credited.extend(credits),
             Report::BackedUp(taken) => backed_up.push(taken),
@@ -1216,6 +1243,20 @@ async fn the_service_runs() {
         }
     }
     assert_eq!(handled, [Outcome::Invoiced(id)]);
+    use cheerflow_service::ledger::SessionBy;
+    use run::StreamChange;
+    assert_eq!(
+        streams,
+        [
+            None,
+            Some(StreamChange::Started {
+                by: SessionBy::Obs,
+                accepted: false
+            }),
+            Some(StreamChange::Ended { by: SessionBy::Obs }),
+        ],
+        "at start, then started (already accepting) and ended"
+    );
     // A cheer came in, and the run was shorter than the quiet period: one
     // backup, on quit, holding the cheer.
     assert_eq!(backed_up.len(), 1, "{backed_up:?}");
@@ -1276,7 +1317,17 @@ async fn the_service_runs() {
     assert_eq!(keys["trailing_run"], keys["revealed"], "{keys}");
     assert_eq!(levels[0]["pool"]["free"], 2);
     assert_eq!(levels[0]["unpaid"], 0);
-    assert_eq!(of("accepting"), [&serde_json::json!({ "accepting": true })]);
+    assert_eq!(
+        of("accepting"),
+        [
+            &serde_json::json!({ "accepting": true }),
+            &serde_json::json!({ "accepting": false })
+        ]
+    );
+    let stream = of("stream");
+    assert_eq!(stream.len(), 2, "{stream:?}");
+    assert_eq!((&stream[0]["by"], &stream[1]["by"]), (&serde_json::json!("obs"), &serde_json::json!("obs")));
+    assert!(stream[0]["started"].is_i64() && stream[1]["ended"].is_i64(), "{stream:?}");
     assert_eq!(of("invoiced")[0]["admission"]["required"], 0);
     let paid = of("payment");
     assert!(!paid.is_empty());
