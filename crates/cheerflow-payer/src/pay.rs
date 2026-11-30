@@ -207,22 +207,36 @@ pub fn describe_quote(quote: &Quote, now: Timestamp) -> String {
 
 /// The time left to pay, counted from when the invoice arrived on the
 /// page's monotonic clock, so a wrong local clock doesn't matter. The
-/// invoice's own `expiration − created_at` gives its validity.
+/// invoice's own `expiration − created_at` gives its validity: how long
+/// payments count towards the request, Ark ones included. The Lightning
+/// invoice in it has an expiry of its own, set by whoever made it (the Ark
+/// server, for Bark), measured the same way: when it comes first, only
+/// Lightning goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Countdown {
     validity: u64,
+    /// The Lightning invoice's, if there is one.
+    lightning_validity: Option<u64>,
     /// Seconds on the page's monotonic clock.
     arrived: f64,
 }
 
 impl Countdown {
     pub fn new(checked: &Checked, arrived: f64) -> Countdown {
+        let created_at = checked.created_at.as_secs();
+        let lightning_validity = checked.invoice.bolt11.as_ref().map(|bolt11| {
+            let invoice = bolt11.invoice();
+            (invoice.duration_since_epoch() + invoice.expiry_time())
+                .as_secs()
+                .saturating_sub(created_at)
+        });
         Countdown {
             validity: checked
                 .invoice
                 .expiration
                 .as_secs()
-                .saturating_sub(checked.created_at.as_secs()),
+                .saturating_sub(created_at),
+            lightning_validity,
             arrived,
         }
     }
@@ -230,8 +244,20 @@ impl Countdown {
     /// Whole seconds until the invoice expires, at `now` on the same clock
     /// as `arrived`.
     pub fn remaining(&self, now: f64) -> u64 {
+        self.left(self.validity, now)
+    }
+
+    /// Whether the Lightning invoice is still offered: withdrawn
+    /// [`WITHDRAW_BEFORE`] seconds before its own expiry. With none, as the
+    /// invoice as a whole ([`Countdown::payable`] decides that).
+    pub fn lightning_payable(&self, now: f64) -> bool {
+        self.lightning_validity
+            .is_none_or(|validity| self.left(validity, now) > WITHDRAW_BEFORE)
+    }
+
+    fn left(&self, validity: u64, now: f64) -> u64 {
         let elapsed = (now - self.arrived).max(0.0);
-        (self.validity as f64 - elapsed).max(0.0).ceil() as u64
+        (validity as f64 - elapsed).max(0.0).ceil() as u64
     }
 
     /// Whether the QR is still shown: withdrawn [`WITHDRAW_BEFORE`] seconds
@@ -366,5 +392,35 @@ mod tests {
         assert_eq!(countdown.remaining(5_000.0), 0);
         // A clock that steps back doesn't add time.
         assert_eq!(countdown.remaining(900.0), 600);
+        // The Lightning invoice's own expiry, an hour, comes later: it's
+        // offered as long as the invoice is.
+        assert!(countdown.lightning_payable(1_570.0));
+    }
+
+    #[test]
+    fn lightning_goes_alone_when_its_own_invoice_expires_first() {
+        use lightning_invoice::Currency as LnNetwork;
+
+        let mut short = checked();
+        short.invoice.bolt11 = Some(crate::verify::tests::bolt11_expiring(
+            LnNetwork::Bitcoin,
+            2_100,
+            Some(300),
+        ));
+        let countdown = Countdown::new(&short, 1_000.0);
+        assert!(countdown.lightning_payable(1_269.5));
+        assert!(
+            !countdown.lightning_payable(1_270.0),
+            "30 s before its expiry"
+        );
+        assert!(
+            countdown.payable(1_270.0),
+            "Ark still counts until the invoice expires"
+        );
+        assert_eq!(countdown.remaining(1_270.0), 330);
+
+        let mut none = checked();
+        none.invoice.bolt11 = None;
+        assert!(Countdown::new(&none, 1_000.0).lightning_payable(5_000.0));
     }
 }

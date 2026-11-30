@@ -227,15 +227,26 @@ pub(crate) mod tests {
     pub(crate) const CREATED: u64 = 1_761_068_700;
 
     fn bolt11(network: LnNetwork, sats: u64) -> Bolt11 {
+        bolt11_expiring(network, sats, None)
+    }
+
+    /// A Lightning invoice created at [`CREATED`], expiring `expiry` seconds
+    /// later (BOLT 11's default, an hour, if `None`).
+    pub(crate) fn bolt11_expiring(network: LnNetwork, sats: u64, expiry: Option<u64>) -> Bolt11 {
         let secp = Secp256k1::new();
         let node_key = SecretKey::from_slice(&[0x11; 32]).unwrap();
-        let text = InvoiceBuilder::new(network)
+        let builder = InvoiceBuilder::new(network)
             .description("cheer".to_owned())
             .payment_hash(sha256::Hash::hash(&[1; 32]))
             .payment_secret(PaymentSecret([2; 32]))
             .duration_since_epoch(Duration::from_secs(CREATED))
             .min_final_cltv_expiry_delta(144)
-            .amount_milli_satoshis(sats * 1000)
+            .amount_milli_satoshis(sats * 1000);
+        let builder = match expiry {
+            Some(expiry) => builder.expiry_time(Duration::from_secs(expiry)),
+            None => builder,
+        };
+        let text = builder
             .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &node_key))
             .unwrap()
             .to_string();
