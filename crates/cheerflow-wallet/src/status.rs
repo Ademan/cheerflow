@@ -98,16 +98,8 @@ pub fn entries_at(state: &State, now: Timestamp) -> Vec<Entry> {
             ),
             _ => {}
         }
-        // A reminder, until set or declined (`backups-proposal.md` §2.5).
-        if backups.second.is_none() && !backups.declined {
-            add(
-                "backup-folder".to_owned(),
-                Severity::Info,
-                "Your settings and cheer history are backed up only on this computer. You can keep a copy somewhere else too."
-                    .to_owned(),
-                Some((Fix::Settings, "Choose a folder")),
-            );
-        }
+        // No reminder of a second folder: the words alone recover the
+        // funds, so it's suggested only in Settings.
     }
     if !state.review.is_empty() {
         let n = state.review.len();
@@ -235,7 +227,6 @@ mod tests {
             failed: failed.map(str::to_owned),
             local: "/data/backups".to_owned(),
             second: second.then(|| "/media/stick".to_owned()),
-            declined: false,
         }
     }
 
@@ -269,19 +260,10 @@ mod tests {
     }
 
     #[test]
-    fn reminds_of_a_second_folder_until_set_or_declined() {
-        const NOW: u64 = 1_764_400_000;
+    fn says_nothing_of_a_missing_second_folder_or_no_backup_yet() {
         let mut state = State::default();
         state.apply(Update::Backups(backups(None, None, false)));
-        let shown = entries_at(&state, Timestamp::from_secs(NOW));
-        assert_eq!(shown.len(), 1, "no backup yet isn't a warning: {shown:?}");
-        assert_eq!(shown[0].key, "backup-folder");
-        assert_eq!(shown[0].severity, Severity::Info);
-        state.apply(Update::Backups(Backups {
-            declined: true,
-            ..backups(None, None, false)
-        }));
-        assert!(keys_at(&state, NOW).is_empty(), "declined");
+        assert!(keys_at(&state, 1_764_400_000).is_empty());
     }
 
     #[test]

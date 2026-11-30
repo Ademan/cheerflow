@@ -300,8 +300,6 @@ pub struct Backups {
     pub local: String,
     /// The streamer's second folder, if set.
     pub second: Option<String>,
-    /// The streamer said they don't want a second folder.
-    pub declined: bool,
 }
 
 impl Backups {
@@ -456,11 +454,8 @@ pub enum Update {
     BackupTaken(Timestamp),
     /// A backup failed, for this reason.
     BackupFailed(String),
-    /// The second backup folder changed, or was declined.
-    BackupFolder {
-        second: Option<String>,
-        declined: bool,
-    },
+    /// The second backup folder changed.
+    BackupFolder(Option<String>),
     /// What a change to the backup folder did.
     BackupNote(String),
     Restore(Restore),
@@ -538,10 +533,9 @@ impl State {
                     backups.failed = Some(why);
                 }
             }
-            Update::BackupFolder { second, declined } => {
+            Update::BackupFolder(second) => {
                 if let Some(backups) = &mut self.backups {
                     backups.second = second;
-                    backups.declined = declined;
                 }
             }
             Update::BackupNote(note) => self.backup_note = Some(note),
@@ -760,10 +754,7 @@ mod tests {
         );
         assert_eq!(state.unread(), 1);
 
-        state.apply(Update::BackupFolder {
-            second: Some("/media/stick".to_owned()),
-            declined: false,
-        });
+        state.apply(Update::BackupFolder(Some("/media/stick".to_owned())));
         assert_eq!(
             state.backups.as_ref().unwrap().second.as_deref(),
             Some("/media/stick")

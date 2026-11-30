@@ -1367,12 +1367,6 @@ fn BackupsView(backups: Option<Backups>, note: Option<String>, running: bool) ->
                         onclick: { let send = send.clone(); move |_| send(Request::SetBackupFolder(None)) },
                         "Stop using it"
                     }
-                } else if !backups.declined {
-                    button {
-                        disabled: !running,
-                        onclick: { let send = send.clone(); move |_| send(Request::DeclineBackupFolder) },
-                        "Not now"
-                    }
                 }
                 if let Some(note) = &note {
                     output { "{note}" }

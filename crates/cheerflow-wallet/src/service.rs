@@ -37,8 +37,8 @@ use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::{LEDGER_FILE, Service};
 use cheerflow_service::streamlabs::{self, Account, Streamlabs};
 use cheerflow_service::user_value::{
-    AlertCreatedAt, BackupFolder, BackupFolderDeclinedAt, BalanceFirst, BalanceUnit,
-    RefreshOnPause, RefreshWhileAccepting, RestoredAt, WordsSavedAt,
+    AlertCreatedAt, BackupFolder, BalanceFirst, BalanceUnit, RefreshOnPause, RefreshWhileAccepting,
+    RestoredAt, WordsSavedAt,
 };
 use cheerflow_service::wallet::{self, Setup};
 use nostr::key::Keys;
@@ -71,8 +71,6 @@ pub enum Request {
     RestoreAnyway,
     /// Back up to this folder as well, or to none but the data directory's.
     SetBackupFolder(Option<PathBuf>),
-    /// The streamer doesn't want a second backup folder.
-    DeclineBackupFolder,
     /// The streamer has read what to do after a restore.
     RestoreNoted,
     Accept,
@@ -754,23 +752,15 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                     };
                     let _ = updates.send(match set {
                         Ok(()) => {
-                            let _ = updates.send(Update::BackupFolder {
-                                second: folder.as_ref().map(|f| f.display().to_string()),
-                                declined: false,
-                            });
+                            let _ = updates.send(Update::BackupFolder(
+                                folder.as_ref().map(|f| f.display().to_string()),
+                            ));
                             Update::BackupNote(match folder {
                                 Some(_) => "Saved: the next backup goes there too, within 5 minutes.".to_owned(),
                                 None => "Saved: backups go only to this computer's folder.".to_owned(),
                             })
                         }
                         Err(why) => Update::BackupNote(format!("Not saved: {why}")),
-                    });
-                }
-                Some(Request::DeclineBackupFolder) => {
-                    let saved = run::set_user_value(&commands, BackupFolderDeclinedAt, Some(Timestamp::now())).await;
-                    let _ = updates.send(match saved {
-                        Ok(()) => Update::BackupFolder { second: None, declined: true },
-                        Err(error) => Update::Notice(format!("Couldn't save that: {error:#}")),
                     });
                 }
                 Some(Request::RestoreNoted) => {
@@ -944,7 +934,6 @@ fn backups_shown(datadir: &Path, ledger: &Ledger) -> anyhow::Result<state::Backu
         second: ledger
             .user_value(BackupFolder)?
             .map(|folder| folder.display().to_string()),
-        declined: ledger.user_value(BackupFolderDeclinedAt)?.is_some(),
     })
 }
 
@@ -1569,10 +1558,7 @@ mod tests {
             .send(Request::SetBackupFolder(Some(second.clone())))
             .unwrap();
         wait_for(&mut updates, "the second folder", |u| {
-            *u == Update::BackupFolder {
-                second: Some(second.display().to_string()),
-                declined: false,
-            }
+            *u == Update::BackupFolder(Some(second.display().to_string()))
         });
         let named = Form {
             name: "Ada".to_owned(),
