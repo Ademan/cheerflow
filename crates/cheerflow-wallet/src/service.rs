@@ -1275,7 +1275,10 @@ mod tests {
 
     use super::*;
 
-    /// Held by each test that runs the overlay, on its fixed port.
+    /// Held by each test that runs the overlay, on its fixed port. It also
+    /// keeps their wallets' Bark recoveries apart: Bark 0.9 runs one
+    /// recovery from seed per process, not per wallet, and refuses another
+    /// started meanwhile.
     static OVERLAY_PORT: Mutex<()> = Mutex::new(());
 
     /// Waits up to 60 s for an update matching `wanted`, failing on a stop.
