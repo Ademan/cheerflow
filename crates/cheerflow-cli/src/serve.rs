@@ -677,6 +677,14 @@ fn print_report(report: &Report) {
             }
         }
         Report::Flushed(flushed) => println!("[{now}] replies: {flushed:?}"),
+        Report::AcknowledgementShort(settled) => println!(
+            "[{now}] acknowledgement {} for request {}: taken by {:?}, refused by {:?}, unanswered by {:?}",
+            settled.outbox_id,
+            settled.request_id,
+            settled.accepted,
+            settled.refused,
+            settled.unanswered
+        ),
         Report::Fed(fed) => println!(
             "[{now}] overlay feed: {} cheers changed",
             fed.versions.len()
