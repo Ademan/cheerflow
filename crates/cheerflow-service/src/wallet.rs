@@ -134,6 +134,16 @@ pub struct RegtestStack {
 }
 
 impl RegtestStack {
+    /// The `env` file tests read: `REGTEST_ENV` if set (e.g.
+    /// `target/regtest-0.9.0/env`), else the default stack's.
+    pub fn test_env() -> PathBuf {
+        std::env::var_os("REGTEST_ENV")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/regtest/env")
+            })
+    }
+
     /// Reads the stack's `env` file (`KEY=value` lines).
     pub fn read(env: &Path) -> anyhow::Result<RegtestStack> {
         let text = std::fs::read_to_string(env).with_context(|| {

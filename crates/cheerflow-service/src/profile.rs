@@ -426,8 +426,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs the regtest stack"]
     async fn publishes_only_what_changed() {
-        let env = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/regtest/env");
-        let stack = crate::wallet::RegtestStack::read(std::path::Path::new(env))
+        let stack = crate::wallet::RegtestStack::read(&crate::wallet::RegtestStack::test_env())
             .expect("the regtest stack is up");
         let relays = vec![RelayUrl::parse(&stack.relay).unwrap()];
         let keys = Keys::generate();

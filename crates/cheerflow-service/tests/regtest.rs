@@ -1,5 +1,6 @@
 //! Tests against the local regtest stack (`contrib/regtest/regtest up`),
-//! which writes `target/regtest/env`. Ignored by default; run with
+//! which writes `target/regtest/env` (`REGTEST_ENV` names another stack's).
+//! Ignored by default; run with
 //! `cargo test -p cheerflow-service --test regtest -- --ignored`.
 
 use std::collections::HashMap;
@@ -45,9 +46,9 @@ use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::client::{Client, ClientNotification};
 use nostr_sdk::prelude::StreamExt;
 
-/// The stack's settings, from `target/regtest/env`.
+/// The stack's settings, from `target/regtest/env` (or `REGTEST_ENV`).
 fn stack() -> HashMap<String, String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/regtest/env");
+    let path = cheerflow_service::wallet::RegtestStack::test_env();
     let env = std::fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!(
             "{}: {error}; start the stack with `contrib/regtest/regtest up`",

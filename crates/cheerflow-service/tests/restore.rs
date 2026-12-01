@@ -21,9 +21,9 @@ use bark::secret::Secret;
 use bark::{Config, OpenWalletArgs, Wallet, WalletSeed};
 use bitcoin::{Amount, Network};
 
-/// The stack's settings, from `target/regtest/env`.
+/// The stack's settings, from `target/regtest/env` (or `REGTEST_ENV`).
 fn stack() -> HashMap<String, String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/regtest/env");
+    let path = cheerflow_service::wallet::RegtestStack::test_env();
     let env = std::fs::read_to_string(&path).unwrap_or_else(|error| {
         panic!(
             "{}: {error}; start the stack with `contrib/regtest/regtest up`",
