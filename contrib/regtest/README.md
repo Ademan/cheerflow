@@ -18,6 +18,19 @@ contrib/regtest/regtest down
 
 `regtest help` lists the rest. Everything lives in `target/regtest`, and the ports start at 28000 (`REGTEST_PORT_BASE`). `up` writes `target/regtest/env` for tests.
 
+### A Bark 0.9.0 stack
+
+`BARK_VERSION=0.9.0` runs a second stack beside the first, with captaind and bark 0.9.0, its state in `target/regtest-0.9.0` and its ports from 29000. Everything else is the same parts. Bark's own 0.9.0 dev shell moved to Core Lightning 26.06.10, Second's fork of the `hold` plugin and bitcoind 32.1. This stack keeps the pinned flake's versions, since 0.9.0's `hold.proto` is unchanged and the newer flake inputs postdate the Nix advisory.
+
+```
+git -C ../bark worktree add --detach ../bark-0.9.0 bark-0.9.0
+BARK_VERSION=0.9.0 contrib/regtest/regtest deps
+BARK_VERSION=0.9.0 contrib/regtest/regtest up
+BARK_VERSION=0.9.0 contrib/regtest/regtest smoke
+```
+
+Each stack's `env` names a wrapper (`REGTEST_SCRIPT`) that keeps commands on that stack.
+
 ## Testing the cheer page
 
 `cheerflow serve --regtest` runs the service on the stack: its Ark server, bitcoind and relay, with a wallet of its own in `target/regtest/data/cheerflow-serve` (created on first run, removed by `reset`). No signet funds needed. The endpoint's settings (`--relay`, `--currency`, `--min`, `--max`, `--name`) are saved in that wallet's ledger, so later runs need only the flags that change something.
@@ -43,7 +56,7 @@ The page must be built for regtest, or its invoice checks warn about the network
 |---|---|---|
 | bitcoind | 31.1 | a local build, `BITCOIN_BIN` (default `../bitcoin/build-v31.1/bin`) |
 | Postgres, Core Lightning, `hold`, `cln-grpc` | 17.11, 26.06.6, 0.3.3 | Bark's Nix flake at a pinned commit |
-| captaind, bark | 0.8.0 | `cargo build --locked` in a checkout of the `bark-0.8.0` tag |
+| captaind, bark | 0.8.0, or 0.9.0 | `cargo build --locked` in a checkout of the `bark-0.8.0` or `bark-0.9.0` tag |
 | strfry | 1.1.3 | `strfry.nix`: the same nixpkgs as the flake, with the source overridden |
 
 The flake is Bark's repository (`BARK_REPO`, default `../bark`) at commit `626c9b24`, pinned by narHash. That commit and every input in its `flake.lock` were fetched before the Nix and Lix security advisory of 2026-10-13. `deps` evaluates it without updating or writing the lock file, without `--impure`, and without accepting the flake's `nixConfig`, which would add Bark's binary cache. It builds only the derivations behind the dev shell's `POSTGRES_BINS`, `LIGHTNINGD_EXEC` and `LIGHTNINGD_PLUGIN_DIR`, not the whole shell. The `hold` plugin needs the dev shell's `LD_LIBRARY_PATH`, so `deps` writes a wrapper that sets only that for it.

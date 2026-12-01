@@ -18,18 +18,32 @@ BARK_FLAKE_REV=626c9b241dd25d73212915d8fca959ab5e3b8f1f
 BARK_FLAKE_NARHASH=sha256-6Ngb0UyF5hofkLkyTtow5yHrLx0eNyTNwMrH8WgbMBg=
 BARK_REPO=${BARK_REPO:-$repo/../bark}
 
-# captaind and bark are built with cargo from the bark-0.8.0 tag, the
-# release cheerflow depends on.
-BARK_RELEASE_REV=959a489ff4934b181783b41c7d3ee68d85b95cbf
-BARK_SRC=${BARK_SRC:-$repo/../bark-0.8.0}
+# captaind and bark are built with cargo from a Bark release tag:
+# BARK_VERSION picks which, and each has its own stack (state and ports), so
+# both can run side by side. Postgres, CLN and strfry are the same for both.
+BARK_VERSION=${BARK_VERSION:-0.8.0}
+case "$BARK_VERSION" in
+	0.8.0)
+		BARK_RELEASE_REV=959a489ff4934b181783b41c7d3ee68d85b95cbf
+		default_state=$repo/target/regtest
+		default_base=28000
+		;;
+	0.9.0)
+		BARK_RELEASE_REV=c84367fecb63dc122125dcb685ab86475698124a
+		default_state=$repo/target/regtest-0.9.0
+		default_base=29000
+		;;
+	*) echo "regtest: unknown BARK_VERSION $BARK_VERSION (0.8.0 or 0.9.0)" >&2; exit 1 ;;
+esac
+BARK_SRC=${BARK_SRC:-$repo/../bark-$BARK_VERSION}
 
 BITCOIN_BIN=${BITCOIN_BIN:-$repo/../bitcoin/build-v31.1/bin}
 
-state=${REGTEST_DIR:-$repo/target/regtest}
+state=${REGTEST_DIR:-$default_state}
 deps=$state/deps
 data=$state/data
 
-base=${REGTEST_PORT_BASE:-28000}
+base=${REGTEST_PORT_BASE:-$default_base}
 btc_rpc_port=$((base + 443))
 btc_p2p_port=$((base + 444))
 btc_zmq_port=$((base + 332))
@@ -156,7 +170,7 @@ cmd_deps() {
 	nix_cmd build "${nix_flags[@]}" --out-link "$deps/strfry" -f "$here/strfry.nix"
 
 	[ "$(git -C "$BARK_SRC" rev-parse HEAD)" = "$BARK_RELEASE_REV" ] \
-		|| die "$BARK_SRC is not at $BARK_RELEASE_REV"
+		|| die "$BARK_SRC is not at bark-$BARK_VERSION ($BARK_RELEASE_REV)"
 	log "building captaind and bark in $BARK_SRC"
 	(cd "$BARK_SRC" && cargo build --locked --release \
 		-p bark-server --bin captaind -p bark-cli --bin bark)
@@ -446,15 +460,22 @@ init_bark_payer() {
 }
 
 # What a test needs to reach the stack; tests can run the rest through
-# REGTEST_SCRIPT (mine, round, pay-invoice, pay-ark).
+# REGTEST_SCRIPT (mine, round, pay-invoice, pay-ark), a wrapper that keeps
+# to this stack whatever the caller's environment says.
 write_env() {
+	cat > "$state/regtest" <<-EOF
+		#!/bin/sh
+		BARK_VERSION=$BARK_VERSION BARK_SRC=$BARK_SRC REGTEST_DIR=$state REGTEST_PORT_BASE=$base exec $here/regtest "\$@"
+	EOF
+	chmod +x "$state/regtest"
 	cat > "$state/env" <<-EOF
 		REGTEST_BITCOIND_URL=http://127.0.0.1:$btc_rpc_port
 		REGTEST_BITCOIND_USER=$btc_user
 		REGTEST_BITCOIND_PASS=$btc_pass
 		REGTEST_ARK_URL=http://127.0.0.1:$ark_port
 		REGTEST_RELAY_URL=ws://127.0.0.1:$relay_port
-		REGTEST_SCRIPT=$here/regtest
+		REGTEST_SCRIPT=$state/regtest
+		BARK_VERSION=$BARK_VERSION
 	EOF
 	log "wrote $state/env"
 }
@@ -522,7 +543,7 @@ cmd_down() {
 
 cmd_reset() {
 	cmd_down
-	rm -rf "$data" "$state/env"
+	rm -rf "$data" "$state/env" "$state/regtest"
 	log "removed $data"
 }
 
@@ -593,6 +614,7 @@ usage() {
 		  bark ...        run bark with the payer's wallet
 		  captaind-rpc .. run captaind rpc against the server
 
+		Bark $BARK_VERSION (BARK_VERSION: 0.8.0 or 0.9.0, each a stack of its own).
 		State lives in $state; ports start at $base (REGTEST_PORT_BASE).
 	EOF
 }
