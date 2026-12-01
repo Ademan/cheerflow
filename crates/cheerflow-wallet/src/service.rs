@@ -415,6 +415,7 @@ async fn run_session(
         risk: options.risk.clone(),
         datadir: datadir.clone(),
         setup: options.setup.clone(),
+        late_answers: published.late,
     };
     match account {
         Some(account) => {
@@ -458,6 +459,8 @@ struct Parts<'a> {
     risk: Arc<Mutex<Risk>>,
     datadir: PathBuf,
     setup: Setup,
+    /// The slower relays' answers to the endpoint published at start.
+    late_answers: mpsc::UnboundedReceiver<host::LateAnswer>,
 }
 
 /// The endpoint as the streamer has set it, and its renewal.
@@ -523,6 +526,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
             backups.ok(),
         )
     };
+    host::forward_late(parts.late_answers, commands.clone());
     let renew = host::signer(&parts.keys, &parts.settings, parts.streamlabs);
     let mut current = Current {
         renewal: host::spawn_renewal(commands.clone(), parts.created_at, renew),

@@ -708,6 +708,10 @@ pub fn from_report(report: &Report) -> Vec<Update> {
             waiting: *waiting,
             refreshing: *refreshing,
         }],
+        Report::EndpointRefused(rejected) => vec![Update::Notice(format!(
+            "{} didn't take the cheer link: {}",
+            rejected.relay, rejected.reason
+        ))],
         Report::Endpoint { rejected } if !rejected.is_empty() => {
             let relays: Vec<&str> = rejected.iter().map(|r| r.relay.as_str()).collect();
             vec![Update::Notice(format!(
@@ -831,6 +835,21 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_relay_refusing_the_link_late_is_a_notice() {
+        let rejected = cheerflow_service::host::Rejected {
+            relay: nostr::types::RelayUrl::parse("wss://relay.example").unwrap(),
+            reason: "timeout".to_owned(),
+            listed: true,
+        };
+        assert_eq!(
+            from_report(&Report::EndpointRefused(rejected)),
+            vec![Update::Notice(
+                "wss://relay.example didn't take the cheer link: timeout".to_owned()
+            )]
+        );
+    }
 
     #[test]
     fn follows_the_backups() {
