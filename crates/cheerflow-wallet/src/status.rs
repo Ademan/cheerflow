@@ -101,16 +101,16 @@ pub fn entries_at(state: &State, now: Timestamp) -> Vec<Entry> {
             Some((Fix::RestoreNoted, "Got it")),
         );
     }
-    // Bark resumes a recovery from the words on every sync until the Ark
-    // server has answered for every VTXO it found.
+    // Bark resumes a recovery from the words until it has checked every
+    // VTXO it found, with the Ark server and the chain: either can stall it.
     if let Some(recovering) = &state.recovering {
         let mut text = format!(
-            "Still recovering {} from the Ark server: they come back in your balance once it answers.",
+            "Still recovering {}: they come back in your balance once they can be checked.",
             funds(recovering.missing_sats),
         );
         if recovering.abandoned > 0 {
             text.push_str(&format!(
-                " It never answered for {}, which may be lost.",
+                " The Ark server never answered for {}, which may be lost.",
                 funds(recovering.abandoned_sats)
             ));
         }
@@ -405,7 +405,7 @@ mod tests {
         assert_eq!(shown[0].severity, Severity::Info);
         assert_eq!(
             shown[0].text,
-            "Still recovering 1,500 sats from the Ark server: they come back in your balance once it answers."
+            "Still recovering 1,500 sats: they come back in your balance once they can be checked."
         );
         state.apply(Update::Recovering(Some(Recovering {
             missing: 1,
@@ -417,7 +417,7 @@ mod tests {
         assert_eq!(shown[0].severity, Severity::Warning);
         assert_eq!(
             shown[0].text,
-            "Still recovering some funds from the Ark server: they come back in your balance once it answers. It never answered for 700 sats, which may be lost."
+            "Still recovering some funds: they come back in your balance once they can be checked. The Ark server never answered for 700 sats, which may be lost."
         );
         state.apply(Update::Recovering(None));
         assert!(entries(&state).is_empty());
