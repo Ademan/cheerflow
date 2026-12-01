@@ -31,6 +31,12 @@ BARK_VERSION=0.9.0 contrib/regtest/regtest smoke
 
 Each stack's `env` names a wrapper (`REGTEST_SCRIPT`) that keeps commands on that stack.
 
+The tests read `target/regtest/env` unless `REGTEST_ENV` names another:
+
+```
+REGTEST_ENV=$PWD/target/regtest-0.9.0/env cargo test -p cheerflow-service --test regtest -- --ignored
+```
+
 ## Testing the cheer page
 
 `cheerflow serve --regtest` runs the service on the stack: its Ark server, bitcoind and relay, with a wallet of its own in `target/regtest/data/cheerflow-serve` (created on first run, removed by `reset`). No signet funds needed. The endpoint's settings (`--relay`, `--currency`, `--min`, `--max`, `--name`) are saved in that wallet's ledger, so later runs need only the flags that change something.
