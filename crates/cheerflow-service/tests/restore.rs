@@ -47,6 +47,17 @@ fn config() -> Config {
     }
 }
 
+/// Bark 0.9 runs one recovery from seed per process, not per wallet: its
+/// action locks are keyed by name only, in a process-wide table. It starts a
+/// recovery whenever it creates a wallet, and every sync takes the same lock
+/// to resume one. Two tests doing either at once refuse the other's recovery
+/// ("a recovery from seed is already running", or a wallet created with
+/// nothing recovered). So creating or restoring a wallet and starting the
+/// service, which syncs, take turns. Plain syncs don't: they hold Bark's lock
+/// for moments, and waiting behind a refresh's turn made Lightning payments
+/// time out. Refreshes take turns too (see where they do).
+static BARK_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A fresh directory under `target/regtest`, removed on drop.
 struct TempDir(PathBuf);
 
@@ -77,6 +88,7 @@ async fn open(datadir: &Path, mnemonic: &bip39::Mnemonic, create: bool) -> Walle
     let onchain = OnchainWallet::load_or_create(Network::Regtest, mnemonic.to_seed(""), db.clone())
         .await
         .unwrap();
+    let _turn = BARK_TURN.lock().await;
     Wallet::open(
         Network::Regtest,
         WalletSeed::new_from_mnemonic(Network::Regtest, mnemonic),
@@ -135,6 +147,42 @@ fn payer_address() -> ark::Address {
     let output = script(&["bark", "address"]).output().unwrap();
     assert!(output.status.success());
     ark::Address::from_str(String::from_utf8(output.stdout).unwrap().trim()).unwrap()
+}
+
+/// `work` in turn ([`BARK_TURN`]): for creating or restoring a wallet, so
+/// Bark runs a recovery, and for starting the service, which syncs. Boxed:
+/// `startup::start`'s future is large, and held inline it overflows a test
+/// thread's stack.
+async fn in_turn<F: std::future::Future>(work: std::pin::Pin<Box<F>>) -> F::Output {
+    let _turn = BARK_TURN.lock().await;
+    work.await
+}
+
+/// [`restore::prepare`] in turn, tried again while Bark refuses its
+/// recovery because another wallet in this process holds the lock: a running
+/// service's daemon syncs once as it starts, outside any turn. The app tells
+/// the streamer to try again in this case; nothing was kept.
+///
+/// [`restore::prepare`]: cheerflow_service::restore::prepare
+async fn prepare_retrying(
+    dir: &Path,
+    setup: &cheerflow_service::wallet::Setup,
+    mnemonic: &bip39::Mnemonic,
+    file: &Path,
+) -> Result<cheerflow_service::restore::Prepared, cheerflow_service::restore::Failed> {
+    use cheerflow_service::restore::{self, Failed};
+    let mut tries = 0;
+    loop {
+        let prepared = in_turn(Box::pin(restore::prepare(dir, setup, mnemonic, file))).await;
+        tries += 1;
+        match prepared {
+            Err(Failed::Recovery(why)) if why.contains("already running") && tries < 5 => {
+                eprintln!("restore refused ({why}); trying again");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            prepared => return prepared,
+        }
+    }
 }
 
 async fn spendable(wallet: &Wallet) -> u64 {
@@ -241,6 +289,10 @@ async fn restore_keeps_spent_vtxos_until_asked() {
     eprintln!("live: {after_send} sat after sending 5000");
 
     let vtxos = wallet.spendable_vtxos().await.unwrap();
+    // Each refresh has a round to itself: two of this process's wallets in
+    // one round both failed it, Bark finding the round's funding tx neither
+    // confirmed nor acceptable to the mempool.
+    let turn = BARK_TURN.lock().await;
     let refreshing = {
         let wallet = wallet.clone();
         tokio::spawn(async move { wallet.refresh_vtxos(vtxos).await })
@@ -252,6 +304,7 @@ async fn restore_keeps_spent_vtxos_until_asked() {
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
     refreshing.await.unwrap().unwrap();
+    drop(turn);
     script(&["mine", "6"])
         .stdout(Stdio::null())
         .status()
@@ -422,6 +475,10 @@ async fn restore_with_journal_gets_everything_back() {
     journal.record(&wallet, &reader).await;
 
     let vtxos = wallet.spendable_vtxos().await.unwrap();
+    // Each refresh has a round to itself: two of this process's wallets in
+    // one round both failed it, Bark finding the round's funding tx neither
+    // confirmed nor acceptable to the mempool.
+    let turn = BARK_TURN.lock().await;
     let refreshing = {
         let wallet = wallet.clone();
         tokio::spawn(async move { wallet.refresh_vtxos(vtxos).await })
@@ -433,6 +490,7 @@ async fn restore_with_journal_gets_everything_back() {
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
     refreshing.await.unwrap().unwrap();
+    drop(turn);
     script(&["mine", "6"])
         .stdout(Stdio::null())
         .status()
@@ -656,8 +714,8 @@ async fn restore_ledger_and_recover_bark_from_words() {
 
     let live = dir.0.join("live");
     let live_ledger = live.join(LEDGER_FILE);
-    drop(wallet::create_with(&live, &setup).await.unwrap());
-    let (mut service, _) = startup::start(&live, &setup, service_key, size)
+    drop(in_turn(Box::pin(wallet::create_with(&live, &setup))).await.unwrap());
+    let (mut service, _) = in_turn(Box::pin(startup::start(&live, &setup, service_key, size)))
         .await
         .unwrap();
 
@@ -730,7 +788,7 @@ async fn restore_ledger_and_recover_bark_from_words() {
         eprintln!("restored: keys stored up to the pool's {pooled}; next key {next}");
     }
     std::fs::write(restored.join("mnemonic"), mnemonic.to_string()).unwrap();
-    let (mut service, repairs) = startup::start(&restored, &setup, service_key, size)
+    let (mut service, repairs) = in_turn(Box::pin(startup::start(&restored, &setup, service_key, size)))
         .await
         .unwrap();
     eprintln!(
@@ -835,11 +893,11 @@ async fn restores_from_a_backup_file() {
     // paid; then a backup.
     let live = dir.0.join("live");
     let live_ledger = live.join(LEDGER_FILE);
-    drop(wallet::create_with(&live, &setup).await.unwrap());
+    drop(in_turn(Box::pin(wallet::create_with(&live, &setup))).await.unwrap());
     let mnemonic = wallet::mnemonic(&live).unwrap();
     let derived = keys::derive(&mnemonic, Network::Regtest, ACCOUNT, ROTATION).unwrap();
     let service_key = derived.service.public_key();
-    let (mut service, _) = startup::start(&live, &setup, service_key, size)
+    let (mut service, _) = in_turn(Box::pin(startup::start(&live, &setup, service_key, size)))
         .await
         .unwrap();
     let address = service.ledger.free_address().unwrap().unwrap().address;
@@ -874,7 +932,7 @@ async fn restores_from_a_backup_file() {
     let fresh = dir.0.join("fresh");
     let restoring = restore::restoring_dir(&fresh).unwrap();
     let other = bip39::Mnemonic::generate(12).unwrap();
-    let wrong = restore::prepare(&fresh, &setup, &other, &file).await;
+    let wrong = in_turn(Box::pin(restore::prepare(&fresh, &setup, &other, &file))).await;
     assert!(matches!(wrong, Err(Failed::Backup(_))), "{wrong:?}");
     assert!(!restoring.exists());
     let unreachable = Setup {
@@ -884,11 +942,11 @@ async fn restores_from_a_backup_file() {
             ..config()
         },
     };
-    let offline = restore::prepare(&fresh, &unreachable, &mnemonic, &file).await;
+    let offline = in_turn(Box::pin(restore::prepare(&fresh, &unreachable, &mnemonic, &file))).await;
     assert!(matches!(offline, Err(Failed::Recovery(_))), "{offline:?}");
     assert!(!restoring.exists());
 
-    let prepared = restore::prepare(&fresh, &setup, &mnemonic, &file)
+    let prepared = prepare_retrying(&fresh, &setup, &mnemonic, &file)
         .await
         .unwrap();
     eprintln!("prepared: {prepared:?}");
@@ -899,7 +957,7 @@ async fn restores_from_a_backup_file() {
     pay_ark(&late, 12_000);
     assert_eq!(restore::install(&fresh, None).unwrap().replaced, None);
     let fresh_ledger = fresh.join(LEDGER_FILE);
-    let (mut restored, _) = startup::start(&fresh, &setup, service_key, size)
+    let (mut restored, _) = in_turn(Box::pin(startup::start(&fresh, &setup, service_key, size)))
         .await
         .unwrap();
     assert_eq!(
@@ -923,16 +981,16 @@ async fn restores_from_a_backup_file() {
 
     // A wallet that has never received anything is replaced, and kept.
     let empty = dir.0.join("empty");
-    drop(wallet::create_with(&empty, &setup).await.unwrap());
+    drop(in_turn(Box::pin(wallet::create_with(&empty, &setup))).await.unwrap());
     let empty_words = wallet::mnemonic(&empty).unwrap();
     let empty_key = keys::derive(&empty_words, Network::Regtest, ACCOUNT, ROTATION)
         .unwrap()
         .service
         .public_key();
-    let (service, _) = startup::start(&empty, &setup, empty_key, size)
+    let (service, _) = in_turn(Box::pin(startup::start(&empty, &setup, empty_key, size)))
         .await
         .unwrap();
-    let prepared = restore::prepare(&empty, &setup, &mnemonic, &file)
+    let prepared = prepare_retrying(&empty, &setup, &mnemonic, &file)
         .await
         .unwrap();
     assert!(prepared.recovery.complete(), "{:?}", prepared.recovery);

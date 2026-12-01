@@ -61,6 +61,22 @@ fn stack() -> HashMap<String, String> {
         .collect()
 }
 
+/// Bark 0.9 runs one recovery from seed per process, not per wallet: its
+/// action locks are keyed by name only, in a process-wide table. It starts a
+/// recovery whenever it creates a wallet, and every sync takes the same lock
+/// to resume one. Two tests doing either at once refuse the other's recovery
+/// ("a recovery from seed is already running", or a wallet created with
+/// nothing recovered), so creating or restoring a wallet and starting the
+/// service, which syncs, take turns.
+static BARK_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `work` in turn ([`BARK_TURN`]), boxed: `startup::start`'s future is
+/// large, and held inline it overflows a test thread's stack.
+async fn in_turn<F: std::future::Future>(work: std::pin::Pin<Box<F>>) -> F::Output {
+    let _turn = BARK_TURN.lock().await;
+    work.await
+}
+
 fn setup() -> Setup {
     let stack = stack();
     Setup {
@@ -97,7 +113,7 @@ impl Drop for TempDir {
 
 /// A fresh regtest wallet and its ledger, and the ledger's path.
 async fn wallet_and_ledger(dir: &TempDir) -> (Wallet, Ledger, PathBuf) {
-    let wallet = wallet::create_with(&dir.0.join("bark"), &setup())
+    let wallet = in_turn(Box::pin(wallet::create_with(&dir.0.join("bark"), &setup())))
         .await
         .unwrap();
     let ledger_path = dir.0.join("cheerflow.sqlite3");
@@ -512,9 +528,9 @@ async fn startup_repairs_what_happened_while_down() {
     let ledger_path = datadir.join(LEDGER_FILE);
     let service_key = Keys::generate().public_key();
     let size = PoolSize::new(2, 2, 250).unwrap();
-    drop(wallet::create_with(&datadir, &setup()).await.unwrap());
+    drop(in_turn(Box::pin(wallet::create_with(&datadir, &setup()))).await.unwrap());
 
-    let (mut service, repairs) = startup::start(&datadir, &setup(), service_key, size)
+    let (mut service, repairs) = in_turn(Box::pin(startup::start(&datadir, &setup(), service_key, size)))
         .await
         .unwrap();
     assert_eq!(repairs.pooled, 2);
@@ -529,7 +545,7 @@ async fn startup_repairs_what_happened_while_down() {
     // Paid while the service is down.
     pay_ark(&address, 21_000);
 
-    let (mut service, repairs) = startup::start(&datadir, &setup(), service_key, size)
+    let (mut service, repairs) = in_turn(Box::pin(startup::start(&datadir, &setup(), service_key, size)))
         .await
         .unwrap();
     assert_eq!(repairs.cancels.cancelled, 1);
@@ -560,7 +576,7 @@ async fn startup_repairs_what_happened_while_down() {
 
     let other_key = Keys::generate().public_key();
     assert!(
-        startup::start(&datadir, &setup(), other_key, size)
+        in_turn(Box::pin(startup::start(&datadir, &setup(), other_key, size)))
             .await
             .is_err()
     );
@@ -969,8 +985,8 @@ async fn the_service_runs() {
     let ledger_path = datadir.join(LEDGER_FILE);
     let service_keys = Keys::generate();
     let size = PoolSize::new(2, 2, 250).unwrap();
-    drop(wallet::create_with(&datadir, &setup()).await.unwrap());
-    let (service, _) = startup::start(&datadir, &setup(), service_keys.public_key(), size)
+    drop(in_turn(Box::pin(wallet::create_with(&datadir, &setup()))).await.unwrap());
+    let (service, _) = in_turn(Box::pin(startup::start(&datadir, &setup(), service_keys.public_key(), size)))
         .await
         .unwrap();
 
@@ -1360,8 +1376,8 @@ async fn a_payer_cheers_from_a_link() {
     let datadir = dir.0.join("bark");
     let service_keys = Keys::generate();
     let size = PoolSize::new(2, 2, 250).unwrap();
-    drop(wallet::create_with(&datadir, &setup()).await.unwrap());
-    let (service, _) = startup::start(&datadir, &setup(), service_keys.public_key(), size)
+    drop(in_turn(Box::pin(wallet::create_with(&datadir, &setup()))).await.unwrap());
+    let (service, _) = in_turn(Box::pin(startup::start(&datadir, &setup(), service_keys.public_key(), size)))
         .await
         .unwrap();
 
@@ -1635,8 +1651,8 @@ async fn refreshes_out_of_round_funds_on_pause() {
     let datadir = dir.0.join("bark");
     let service_keys = Keys::generate();
     let size = PoolSize::new(2, 2, 250).unwrap();
-    drop(wallet::create_with(&datadir, &setup()).await.unwrap());
-    let (service, _) = startup::start(&datadir, &setup(), service_keys.public_key(), size)
+    drop(in_turn(Box::pin(wallet::create_with(&datadir, &setup()))).await.unwrap());
+    let (service, _) = in_turn(Box::pin(startup::start(&datadir, &setup(), service_keys.public_key(), size)))
         .await
         .unwrap();
     let address = service.wallet.new_address().await.unwrap().to_string();
@@ -1910,11 +1926,11 @@ async fn a_stalled_recovery_is_reported_until_it_finishes() {
 
     // The live wallet: one Ark payment, then a backup.
     let live = dir.0.join("live");
-    drop(wallet::create_with(&live, &setup()).await.unwrap());
+    drop(in_turn(Box::pin(wallet::create_with(&live, &setup()))).await.unwrap());
     let mnemonic = wallet::mnemonic(&live).unwrap();
     let derived = keys::derive(&mnemonic, Network::Regtest, ACCOUNT, ROTATION).unwrap();
     let service_keys = derived.service.clone();
-    let (service, _) = startup::start(&live, &setup(), service_keys.public_key(), size)
+    let (service, _) = in_turn(Box::pin(startup::start(&live, &setup(), service_keys.public_key(), size)))
         .await
         .unwrap();
     let address = service.wallet.new_address().await.unwrap().to_string();
@@ -1948,7 +1964,7 @@ async fn a_stalled_recovery_is_reported_until_it_finishes() {
         gated
     };
     let fresh = dir.0.join("fresh");
-    let prepared = restore::prepare(&fresh, &gated, &mnemonic, &file)
+    let prepared = in_turn(Box::pin(restore::prepare(&fresh, &gated, &mnemonic, &file)))
         .await
         .unwrap();
     eprintln!("prepared: {:?}", prepared.recovery);
@@ -1959,7 +1975,7 @@ async fn a_stalled_recovery_is_reported_until_it_finishes() {
     assert!(prepared.recovery.complete(), "left to the wallet's syncs");
     restore::install(&fresh, None).unwrap();
 
-    let (service, _) = startup::start(&fresh, &gated, service_keys.public_key(), size)
+    let (service, _) = in_turn(Box::pin(startup::start(&fresh, &gated, service_keys.public_key(), size)))
         .await
         .unwrap();
     let missing = Recovering {
