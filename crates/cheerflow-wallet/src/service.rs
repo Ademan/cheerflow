@@ -1275,8 +1275,6 @@ mod tests {
 
     use super::*;
 
-    const ENV: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/regtest/env");
-
     /// Held by each test that runs the overlay, on its fixed port.
     static OVERLAY_PORT: Mutex<()> = Mutex::new(());
 
@@ -1309,7 +1307,7 @@ mod tests {
     fn runs_for_the_window() {
         let _port = OVERLAY_PORT.lock().unwrap_or_else(|e| e.into_inner());
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let stack = RegtestStack::read(Path::new(ENV)).expect("the regtest stack is up");
+        let stack = RegtestStack::read(&RegtestStack::test_env()).expect("the regtest stack is up");
         let datadir =
             std::env::temp_dir().join(format!("cheerflow-app-test-{}", std::process::id()));
         let options = Options {
@@ -1608,7 +1606,7 @@ mod tests {
     fn restores_for_the_window() {
         let _port = OVERLAY_PORT.lock().unwrap_or_else(|e| e.into_inner());
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let stack = RegtestStack::read(Path::new(ENV)).expect("the regtest stack is up");
+        let stack = RegtestStack::read(&RegtestStack::test_env()).expect("the regtest stack is up");
         let dir =
             std::env::temp_dir().join(format!("cheerflow-app-restore-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
