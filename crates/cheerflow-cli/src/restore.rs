@@ -78,7 +78,7 @@ pub async fn run(datadir: &Path, network: Network, args: Args) -> anyhow::Result
     );
     if recovery.in_progress {
         println!(
-            "Still recovering {} VTXOs ({} sats): the restored wallet's syncs carry on until the Ark server decides on them",
+            "Still recovering {} VTXOs ({} sats): the restored wallet's syncs carry on until Bark can check them",
             recovery.failed, recovery.failed_sats
         );
     }
