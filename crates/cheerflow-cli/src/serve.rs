@@ -337,6 +337,7 @@ pub async fn serve(datadir: &Path, network: Network, args: Args) -> anyhow::Resu
         accept: args.accept,
         datadir: datadir.to_owned(),
         overlay,
+        late_answers: published.late,
     };
 
     if let Some(account) = account {
@@ -379,6 +380,8 @@ struct Parts {
     accept: bool,
     datadir: std::path::PathBuf,
     overlay: Option<Overlays>,
+    /// The slower relays' answers to the endpoint published at start.
+    late_answers: mpsc::UnboundedReceiver<host::LateAnswer>,
 }
 
 /// What renews the endpoint while the service runs.
@@ -417,6 +420,7 @@ async fn run_until_stopped<S: Sink + Send + Sync + 'static>(
         parts.pool_size,
         parts.backups,
     );
+    host::forward_late(parts.late_answers, commands.clone());
     let renewal = host::spawn_renewal(
         commands.clone(),
         parts.renewal.created_at,
@@ -691,6 +695,16 @@ fn print_report(report: &Report) {
             if *accepting { "accepting" } else { "paused" },
             published.accepted.len(),
             published.rejected.len()
+        ),
+        Report::EndpointRefused(rejected) => println!(
+            "[{now}] endpoint not published to {}{}: {}",
+            rejected.relay,
+            if rejected.listed {
+                ""
+            } else {
+                " (no longer listed)"
+            },
+            rejected.reason
         ),
         Report::Endpoint { rejected } => {
             println!("[{now}] renewed the endpoint");
