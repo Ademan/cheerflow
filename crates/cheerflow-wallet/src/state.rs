@@ -4,7 +4,7 @@
 use cheerflow_proto::amount::Rate;
 use cheerflow_proto::currency::Currency;
 use cheerflow_service::delivery;
-use cheerflow_service::ledger::SessionBy;
+use cheerflow_service::ledger::{SessionBy, Settled};
 use cheerflow_service::overlay::server::Event as OverlayEvent;
 use cheerflow_service::pipeline::{Dropped, Outcome};
 use cheerflow_service::refresh::Thresholds;
@@ -719,6 +719,7 @@ pub fn from_report(report: &Report) -> Vec<Update> {
                 relays.join(", ")
             ))]
         }
+        Report::AcknowledgementShort(settled) => vec![Update::Notice(receipt_notice(settled))],
         Report::BackedUp(taken) => vec![Update::BackupTaken(Timestamp::from_secs(taken.at))],
         Report::Recovery(progress) => {
             let mut updates = vec![Update::Recovering(progress.pending)];
@@ -754,6 +755,26 @@ pub fn from_report(report: &Report) -> Vec<Update> {
         }
         _ => Vec::new(),
     }
+}
+
+/// What Activity says when too few relays took a cheer's receipt: which
+/// did, and why the others didn't.
+fn receipt_notice(settled: &Settled) -> String {
+    let mut notice = match settled.accepted.as_slice() {
+        [] => "No relay took a cheer's receipt, so the viewer won't find it.".to_owned(),
+        [relay] => format!("Only {relay} took a cheer's receipt, so the viewer may not find it."),
+        relays => format!("Only {} took a cheer's receipt.", relays.join(", ")),
+    };
+    for (relay, reason) in &settled.refused {
+        notice.push_str(&format!(" {relay} refused it: {reason}."));
+    }
+    if !settled.unanswered.is_empty() {
+        notice.push_str(&format!(
+            " {} never answered.",
+            settled.unanswered.join(", ")
+        ));
+    }
+    notice
 }
 
 /// What a recovery from the words finishing says in Activity: what it last
@@ -847,6 +868,28 @@ mod tests {
             from_report(&Report::EndpointRefused(rejected)),
             vec![Update::Notice(
                 "wss://relay.example didn't take the cheer link: timeout".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_receipt_too_few_relays_took_is_a_notice() {
+        let settled = Settled {
+            outbox_id: 7,
+            request_id: "ab".to_owned(),
+            accepted: vec!["wss://a.example".to_owned()],
+            refused: vec![(
+                "wss://b.example".to_owned(),
+                "blocked: not trusted".to_owned(),
+            )],
+            unanswered: vec!["wss://c.example".to_owned()],
+        };
+        assert_eq!(
+            from_report(&Report::AcknowledgementShort(settled)),
+            vec![Update::Notice(
+                "Only wss://a.example took a cheer's receipt, so the viewer may not find it. \
+                 wss://b.example refused it: blocked: not trusted. wss://c.example never answered."
+                    .to_owned()
             )]
         );
     }
