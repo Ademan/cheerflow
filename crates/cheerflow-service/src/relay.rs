@@ -121,8 +121,8 @@ impl Relays {
 
     /// Publishes `event` to `relays`, adding any the client doesn't have yet,
     /// and waits for each relay's `OK`: as long as the slowest relay takes,
-    /// up to nostr-sdk's 10 s. For what needs every relay's answer, such as
-    /// an endpoint, whose relays the ledger records.
+    /// up to nostr-sdk's 10 s. The service uses [`Relays::publish_until`]
+    /// instead, so a slow relay doesn't hold it up.
     pub async fn publish(&self, event: &Event, relays: &[RelayUrl]) -> anyhow::Result<Published> {
         self.add(relays).await?;
         let output = self.client.send_event(event).to(relays).await?;
@@ -141,6 +141,18 @@ impl Relays {
         &self,
         event: &Event,
         relays: &[RelayUrl],
+    ) -> anyhow::Result<Published> {
+        self.publish_until(event, relays, relays).await
+    }
+
+    /// As [`Relays::publish_first`], but returns only once one of `enough`
+    /// accepts it (or every relay has answered): an endpoint needs one of the
+    /// relays it lists, and is also sent to relays it no longer lists.
+    pub async fn publish_until(
+        &self,
+        event: &Event,
+        relays: &[RelayUrl],
+        enough: &[RelayUrl],
     ) -> anyhow::Result<Published> {
         self.add(relays).await?;
         let (sender, mut answers) = mpsc::unbounded_channel();
@@ -176,8 +188,11 @@ impl Relays {
         while let Some(answer) = answers.recv().await {
             match answer.result {
                 Ok(()) => {
+                    let done = enough.contains(&answer.relay);
                     published.accepted.push(answer.relay);
-                    break;
+                    if done {
+                        break;
+                    }
                 }
                 Err(why) => published.rejected.push((answer.relay, why)),
             }

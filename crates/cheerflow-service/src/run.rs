@@ -2,13 +2,13 @@
 //! requests, send replies, keep the status current and keep the ledger in
 //! step with Bark, until told to stop.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::Context;
-use nostr::event::Event;
+use nostr::event::{Event, EventId};
 use nostr::key::Keys;
-use nostr::types::Timestamp;
+use nostr::types::{RelayUrl, Timestamp};
 use nostr_sdk::prelude::StreamExt;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
@@ -58,8 +58,10 @@ pub enum Command {
     Shutdown,
     /// Publish a newer version of an endpoint (renewed, or with changed
     /// settings), signed by the streamer, to the relays it lists and to
-    /// those it no longer lists that took it before, and answer with
-    /// those that didn't take it. Its relays must be ones the service
+    /// those it no longer lists that took it before, and answer once a
+    /// listed relay takes it, with those that hadn't by then. Slower
+    /// relays that don't take it come later, as
+    /// [`Report::EndpointRefused`]. Its relays must be ones the service
     /// already listens on: changing them needs a restart.
     Publish(
         Box<Event>,
@@ -96,6 +98,9 @@ pub enum Command {
     /// one (`stream-sessions-proposal.md` §3); answered with
     /// [`Report::Stream`].
     Stream(StreamCommand),
+    /// A relay's answer to an endpoint published before the loop started,
+    /// after publishing it returned ([`host::forward_late`]).
+    EndpointAnswered(host::LateAnswer),
 }
 
 /// What [`Command::Stream`] says happened.
@@ -252,10 +257,14 @@ pub enum Report {
         published: Published,
     },
     /// A newer endpoint was published ([`Command::Publish`]); these relays
-    /// didn't take it.
+    /// didn't take it by the time a listed relay had.
     Endpoint {
         rejected: Vec<host::Rejected>,
     },
+    /// A relay didn't take an endpoint, refusing it or not answering in
+    /// time, after publishing it had returned: once a listed relay took it,
+    /// the rest answer later.
+    EndpointRefused(host::Rejected),
     /// Items newly in the review queue (`cheerflow-wallet.md` §3.17). At
     /// start, everything already there.
     Review(Vec<review::Item>),
@@ -326,6 +335,7 @@ pub async fn run(
         obs_live: false,
         recovering: None,
         in_review: HashSet::new(),
+        endpoints_answering: HashMap::new(),
         out_of_round: OutOfRound::default(),
         tally: Tally::default(),
         failures: Failures::default(),
@@ -420,6 +430,7 @@ pub async fn run(
                 Some(Command::Balance(reply)) => {
                     let _ = reply.send(runner.balance().await);
                 }
+                Some(Command::EndpointAnswered(late)) => runner.endpoint_answered(late),
                 Some(Command::Stream(command)) => match runner.stream(command).await {
                     Ok(happened) => runner.report_stream(happened),
                     Err(error) => runner.fail("stream", error),
@@ -464,6 +475,14 @@ pub async fn run(
     })
 }
 
+/// An endpoint some relays haven't answered yet ([`Runner::publish_endpoint`]).
+struct Answering {
+    identifier: String,
+    removed: Vec<RelayUrl>,
+    answered: HashSet<RelayUrl>,
+    relays: usize,
+}
+
 struct Runner<R, S> {
     service: Service,
     keys: Keys,
@@ -487,6 +506,9 @@ struct Runner<R, S> {
     recovering: Option<Recovering>,
     /// The review queue as last seen, by label, to report only arrivals.
     in_review: HashSet<String>,
+    /// Endpoints published while the loop runs that some relays haven't
+    /// answered yet.
+    endpoints_answering: HashMap<EventId, Answering>,
     /// Which VTXOs came out of round, as found so far.
     out_of_round: OutOfRound,
     /// What became of wraps since the last `admission` row.
@@ -600,7 +622,24 @@ impl<R: Rates, S: Sink> Runner<R, S> {
                 .removed,
         };
         let all: Vec<_> = to.listed.iter().chain(&to.removed).cloned().collect();
-        let published = self.relays.publish(event, &all).await?;
+        let published = self.relays.publish_until(event, &all, &to.listed).await?;
+        let answered: HashSet<RelayUrl> = published
+            .accepted
+            .iter()
+            .chain(published.rejected.iter().map(|(relay, _)| relay))
+            .cloned()
+            .collect();
+        if answered.len() < all.len() {
+            self.endpoints_answering.insert(
+                event.id,
+                Answering {
+                    identifier: endpoint.identifier.clone(),
+                    removed: to.removed.clone(),
+                    answered,
+                    relays: all.len(),
+                },
+            );
+        }
         let (accepted, rejected) = host::sort_published(published, &to)?;
         self.service.ledger.endpoint_published(
             &endpoint.identifier,
@@ -966,7 +1005,21 @@ impl<R: Rates, S: Sink> Runner<R, S> {
     /// Logs a relay's answer that was slow or a refusal, so a relay holding
     /// things up shows in the ledger without debug logs. Most answers come
     /// within a second and aren't logged.
-    fn relay_answered(&self, answer: Answer) {
+    fn relay_answered(&mut self, answer: Answer) {
+        if let Some(answering) = self.endpoints_answering.get_mut(&answer.event)
+            && answering.answered.insert(answer.relay.clone())
+        {
+            let late = host::LateAnswer {
+                identifier: answering.identifier.clone(),
+                listed: !answering.removed.contains(&answer.relay),
+                relay: answer.relay.clone(),
+                result: answer.result.clone(),
+            };
+            if answering.answered.len() >= answering.relays {
+                self.endpoints_answering.remove(&answer.event);
+            }
+            self.endpoint_answered(late);
+        }
         if answer.result.is_ok() && answer.after < SLOW_RELAY {
             return;
         }
@@ -980,6 +1033,29 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             detail["error"] = json!(why);
         }
         self.log("relay", detail);
+    }
+
+    /// Records a relay's late answer to an endpoint: the ledger notes a
+    /// relay that took it, so a later version reaches it even once it's no
+    /// longer listed; one that didn't is reported.
+    fn endpoint_answered(&mut self, late: host::LateAnswer) {
+        match late.result {
+            Ok(()) => {
+                let recorded = self.service.ledger.endpoint_published(
+                    &late.identifier,
+                    std::slice::from_ref(&late.relay),
+                    Timestamp::now(),
+                );
+                if let Err(error) = recorded {
+                    self.fail("endpoint", error);
+                }
+            }
+            Err(reason) => self.report(Report::EndpointRefused(host::Rejected {
+                relay: late.relay,
+                reason,
+                listed: late.listed,
+            })),
+        }
     }
 
     fn log(&self, kind: &str, detail: serde_json::Value) {

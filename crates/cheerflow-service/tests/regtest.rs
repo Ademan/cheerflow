@@ -802,6 +802,56 @@ async fn a_silent_relay_doesnt_hold_up_a_publish() {
     relays.shutdown().await;
 }
 
+/// The endpoint at startup: `host::publish` returns once a listed relay
+/// takes it, and a silent relay's answer comes later, for the loop to
+/// record.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn an_endpoint_doesnt_wait_for_a_silent_relay() {
+    use cheerflow_service::endpoints::PublishTo;
+    use cheerflow_service::host;
+
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_url = RelayUrl::parse(&format!("ws://{}", silent.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = silent.accept().await {
+            held.push(socket);
+        }
+    });
+    let service = Keys::generate();
+    // Any event will do: what's tested is when publishing returns.
+    let event = service
+        .sign_event(Status::paused(service.public_key(), Timestamp::now()).to_unsigned())
+        .unwrap();
+    let to = PublishTo {
+        listed: vec![silent_url.clone(), relay_url()],
+        removed: Vec::new(),
+    };
+
+    let started = Instant::now();
+    let (accepted, rejected, mut late) = host::publish(&service, &event, "default", &to)
+        .await
+        .unwrap();
+    let took = started.elapsed();
+    eprintln!("published in {took:?}: {accepted:?}, {rejected:?}");
+    assert_eq!(accepted, vec![relay_url()]);
+    assert!(rejected.is_empty(), "{rejected:?}");
+    // Connecting waits up to 10 s for the silent relay; publishing doesn't.
+    assert!(took < Duration::from_secs(15), "{took:?}");
+
+    let answer = tokio::time::timeout(Duration::from_secs(30), late.recv())
+        .await
+        .expect("the silent relay answers within 30 s")
+        .unwrap();
+    eprintln!("late: {answer:?}");
+    assert_eq!(answer.relay, silent_url);
+    assert_eq!(answer.identifier, "default");
+    assert!(answer.listed);
+    assert!(answer.result.is_err(), "{answer:?}");
+    assert_eq!(late.recv().await, None, "one late answer, then closed");
+}
+
 /// $100,000 per BTC, for converting donations.
 struct UsdRates;
 

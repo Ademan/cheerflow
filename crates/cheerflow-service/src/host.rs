@@ -3,9 +3,11 @@
 //! the default endpoint, start the overlay and run the loop. The callers
 //! keep only their own settings and how they show what happens.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Duration;
 
+use anyhow::Context;
 use cheerflow_proto::amount::Denomination;
 use cheerflow_proto::currency::Currency;
 use cheerflow_proto::endpoint::Endpoint;
@@ -234,6 +236,18 @@ pub struct Rejected {
     pub listed: bool,
 }
 
+/// A relay's answer to an endpoint that came after publishing it returned,
+/// once one listed relay took it ([`Relays::publish_until`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LateAnswer {
+    /// The endpoint's identifier (its `d` tag).
+    pub identifier: String,
+    pub relay: RelayUrl,
+    /// Whether the endpoint lists the relay.
+    pub listed: bool,
+    pub result: Result<(), String>,
+}
+
 /// The default endpoint, published.
 pub struct Published {
     pub endpoint: Endpoint,
@@ -241,6 +255,9 @@ pub struct Published {
     /// Its `naddr`, with its relays.
     pub naddr: String,
     pub rejected: Vec<Rejected>,
+    /// The slower relays' answers, as they come: give them to the loop with
+    /// [`forward_late`] once it runs.
+    pub late: mpsc::UnboundedReceiver<LateAnswer>,
 }
 
 /// Builds the default endpoint for `settings` (as [`endpoint`]), signs it
@@ -257,7 +274,8 @@ pub async fn publish_endpoint(
     let event = sign(next_created_at(after, Timestamp::now()))?;
     let endpoint = Endpoint::from_event(&event)?;
     let to = service.ledger.endpoint_publish_to(endpoints::DEFAULT)?;
-    let (accepted, rejected) = publish(&keys.service, &event, &to).await?;
+    let (accepted, rejected, late) =
+        publish(&keys.service, &event, endpoints::DEFAULT, &to).await?;
     service
         .ledger
         .endpoint_published(endpoints::DEFAULT, &accepted, Timestamp::now())?;
@@ -267,6 +285,7 @@ pub async fn publish_endpoint(
         event,
         naddr,
         rejected,
+        late,
     })
 }
 
@@ -281,20 +300,90 @@ pub fn next_created_at(after: Option<Timestamp>, now: Timestamp) -> Timestamp {
     }
 }
 
-/// Publishes an endpoint to its relays before the service starts listening
-/// there, so viewers can find it, and to relays it no longer lists, so old
-/// links find it too. At least one listed relay must take it. Returns the
-/// relays that did, and those that didn't.
+/// How long [`publish`] keeps its client for the slower relays' answers.
+/// Each relay answers or times out within nostr-sdk's 10 s; this is a bound
+/// in case one somehow doesn't.
+const LATE_ANSWERS: Duration = Duration::from_secs(60);
+
+/// Publishes endpoint `identifier` to its relays before the service starts
+/// listening there, so viewers can find it, and to relays it no longer
+/// lists, so old links find it too. Returns once a listed relay takes it,
+/// failing if none does, with the relays that answered by then: those that
+/// took it and those that didn't. The rest answer through the receiver, its
+/// client kept open in the background until they have.
 pub async fn publish(
     service: &Keys,
     event: &Event,
+    identifier: &str,
     to: &PublishTo,
-) -> anyhow::Result<(Vec<RelayUrl>, Vec<Rejected>)> {
+) -> anyhow::Result<(
+    Vec<RelayUrl>,
+    Vec<Rejected>,
+    mpsc::UnboundedReceiver<LateAnswer>,
+)> {
     let all: Vec<RelayUrl> = to.listed.iter().chain(&to.removed).cloned().collect();
-    let client = Relays::connect(service, &all, Timestamp::now()).await?;
-    let published = client.publish(event, &all).await;
-    client.shutdown().await;
-    sort_published(published?, to)
+    let mut client = Relays::connect(service, &all, Timestamp::now()).await?;
+    let mut answers = client
+        .take_answers()
+        .context("the relays' answers were taken")?;
+    let published = match client.publish_until(event, &all, &to.listed).await {
+        Ok(published) => published,
+        Err(error) => {
+            client.shutdown().await;
+            return Err(error);
+        }
+    };
+    let mut answered: HashSet<RelayUrl> = published
+        .accepted
+        .iter()
+        .chain(published.rejected.iter().map(|(relay, _)| relay))
+        .cloned()
+        .collect();
+    let (late_to, late) = mpsc::unbounded_channel();
+    let identifier = identifier.to_owned();
+    let event_id = event.id;
+    let removed = to.removed.clone();
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(LATE_ANSWERS, async {
+            while answered.len() < all.len() {
+                let Some(answer) = answers.recv().await else {
+                    break;
+                };
+                if answer.event != event_id || !answered.insert(answer.relay.clone()) {
+                    continue;
+                }
+                let _ = late_to.send(LateAnswer {
+                    identifier: identifier.clone(),
+                    listed: !removed.contains(&answer.relay),
+                    relay: answer.relay,
+                    result: answer.result,
+                });
+            }
+        })
+        .await;
+        client.shutdown().await;
+    });
+    let (accepted, rejected) = sort_published(published, to)?;
+    Ok((accepted, rejected, late))
+}
+
+/// Passes the slower relays' answers to an endpoint ([`Published::late`])
+/// on to the loop, which records them.
+pub fn forward_late(
+    mut late: mpsc::UnboundedReceiver<LateAnswer>,
+    commands: mpsc::Sender<Command>,
+) {
+    tokio::spawn(async move {
+        while let Some(answer) = late.recv().await {
+            if commands
+                .send(Command::EndpointAnswered(answer))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
 }
 
 /// Where an endpoint went, as [`publish`] returns it: fails unless a relay
