@@ -6,7 +6,7 @@
 use nostr::types::Timestamp;
 
 use crate::review;
-use crate::state::{Name, State, group, payments};
+use crate::state::{Name, State, funds, group};
 
 /// A backup older than this is warned of: one is taken at least daily
 /// while Cheerflow runs.
@@ -102,21 +102,16 @@ pub fn entries_at(state: &State, now: Timestamp) -> Vec<Entry> {
         );
     }
     // Bark resumes a recovery from the words on every sync until the Ark
-    // server has answered for every payment it found.
+    // server has answered for every VTXO it found.
     if let Some(recovering) = &state.recovering {
         let mut text = format!(
-            "Still recovering {} from the Ark server: {} back in your balance once it answers.",
-            payments(recovering.missing, recovering.missing_sats),
-            if recovering.missing == 1 {
-                "it comes"
-            } else {
-                "they come"
-            },
+            "Still recovering {} from the Ark server: they come back in your balance once it answers.",
+            funds(recovering.missing_sats),
         );
         if recovering.abandoned > 0 {
             text.push_str(&format!(
                 " It never answered for {}, which may be lost.",
-                payments(recovering.abandoned, recovering.abandoned_sats)
+                funds(recovering.abandoned_sats)
             ));
         }
         add(
@@ -410,7 +405,7 @@ mod tests {
         assert_eq!(shown[0].severity, Severity::Info);
         assert_eq!(
             shown[0].text,
-            "Still recovering 2 payments worth 1,500 sats from the Ark server: they come back in your balance once it answers."
+            "Still recovering 1,500 sats from the Ark server: they come back in your balance once it answers."
         );
         state.apply(Update::Recovering(Some(Recovering {
             missing: 1,
@@ -422,7 +417,7 @@ mod tests {
         assert_eq!(shown[0].severity, Severity::Warning);
         assert_eq!(
             shown[0].text,
-            "Still recovering one payment from the Ark server: it comes back in your balance once it answers. It never answered for one payment worth 700 sats, which may be lost."
+            "Still recovering some funds from the Ark server: they come back in your balance once it answers. It never answered for 700 sats, which may be lost."
         );
         state.apply(Update::Recovering(None));
         assert!(entries(&state).is_empty());

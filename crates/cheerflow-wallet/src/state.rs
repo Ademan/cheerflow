@@ -761,23 +761,19 @@ fn recovery_finished(last: &Recovering) -> String {
     } else {
         format!(
             "The recovery from your words is done, but the Ark server never answered for {}, which may be lost.",
-            payments(last.abandoned, last.abandoned_sats)
+            funds(last.abandoned_sats)
         )
     }
 }
 
-/// "3 payments worth 1,200 sats", or without the worth if Bark doesn't
-/// know it.
-pub fn payments(count: usize, sats: u64) -> String {
-    let what = if count == 1 {
-        "one payment".to_owned()
-    } else {
-        format!("{count} payments")
-    };
+/// "1,200 sats", or "some funds" if Bark doesn't know the amount. Not a
+/// count: Bark counts VTXOs, and one payment can be several (a payer's
+/// wallet sets dust apart).
+pub fn funds(sats: u64) -> String {
     if sats > 0 {
-        format!("{what} worth {} sats", group(sats))
+        format!("{} sats", group(sats))
     } else {
-        what
+        "some funds".to_owned()
     }
 }
 
@@ -1291,7 +1287,7 @@ mod tests {
             finished: Some(last(3, 2_100)),
         }));
         assert!(
-            matches!(&lost[1], Update::Notice(text) if text.contains("never answered for 3 payments worth 2,100 sats"))
+            matches!(&lost[1], Update::Notice(text) if text.contains("never answered for 2,100 sats,"))
         );
     }
 }
