@@ -1754,6 +1754,8 @@ async fn wait_report(
 struct ChainGate {
     url: String,
     blocked: Arc<std::sync::atomic::AtomicBool>,
+    /// The requests it has refused.
+    refused: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl ChainGate {
@@ -1765,17 +1767,26 @@ impl ChainGate {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let blocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let gate = blocked.clone();
+        let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (gate, count) = (blocked.clone(), refused.clone());
         tokio::spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
                 let upstream = upstream.clone();
-                let blocked = gate.clone();
+                let (blocked, refused) = (gate.clone(), count.clone());
                 tokio::spawn(async move {
-                    let _ = ChainGate::serve(client, &upstream, &blocked).await;
+                    let _ = ChainGate::serve(client, &upstream, &blocked, &refused).await;
                 });
             }
         });
-        ChainGate { url, blocked }
+        ChainGate {
+            url,
+            blocked,
+            refused,
+        }
+    }
+
+    fn refused(&self) -> usize {
+        self.refused.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn unblock(&self) {
@@ -1789,6 +1800,7 @@ impl ChainGate {
         mut client: tokio::net::TcpStream,
         upstream: &str,
         blocked: &std::sync::atomic::AtomicBool,
+        refused: &std::sync::atomic::AtomicUsize,
     ) -> std::io::Result<()> {
         use tokio::io::AsyncWriteExt;
         let mut client_buf = Vec::new();
@@ -1819,6 +1831,7 @@ impl ChainGate {
                     answer.len()
                 );
                 client.write_all(response.as_bytes()).await?;
+                refused.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 continue;
             }
             if bitcoind.is_none() {
@@ -1881,8 +1894,9 @@ async fn read_http(
 /// A recovery from the words that parks (Bark 0.9): restored while the
 /// restored wallet's bitcoind can't give the VTXO's anchor transaction, it
 /// is prepared in progress with the payment still missing, the loop reports
-/// it so at start, and once the chain answers, the wallet's syncs finish it,
-/// the loop reports it finished, and the funds are spendable.
+/// it so at start, and once the chain answers, the loop's maintenance
+/// drives it to the end (Bark's daemon tries only at its start), reports
+/// it finished, and the funds are spendable.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the regtest stack"]
 async fn a_stalled_recovery_is_reported_until_it_finishes() {
@@ -2014,7 +2028,16 @@ async fn a_stalled_recovery_is_reported_until_it_finishes() {
     })
     .await;
 
-    // The loop checks every maintenance interval (30 s).
+    // The chain answers only once Bark has been refused again after the
+    // daemon's start, so only a later attempt can finish it. The loop
+    // drives it every maintenance interval (30 s).
+    let refused = gate.refused();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while gate.refused() == refused {
+        assert!(Instant::now() < deadline, "no attempt after the start");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
     gate.unblock();
     wait_report(&mut reports, "the recovery finished", |report| {
         matches!(report, Report::Recovery(progress)

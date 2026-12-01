@@ -895,8 +895,17 @@ impl<R: Rates, S: Sink> Runner<R, S> {
     }
 
     /// Reads the recovery in progress, if any, and reports it at `start` or
-    /// if it changed; logs its end.
+    /// if it changed; logs its end. After `start`, drives a recovery in
+    /// progress first: Bark 0.9 resumes one only in `Wallet::sync`, which
+    /// its daemon runs once, at its start, so nothing else would until the
+    /// next launch.
     async fn check_recovery(&mut self, start: bool) {
+        if !start
+            && self.recovering.is_some()
+            && let Err(error) = self.service.wallet.sync_pending_recovery().await
+        {
+            self.fail("recovery", error);
+        }
         let pending = match Recovering::read(&self.service.wallet).await {
             Ok(pending) => pending,
             Err(error) => return self.fail("recovery", error),
