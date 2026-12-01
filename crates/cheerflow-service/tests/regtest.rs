@@ -1746,3 +1746,287 @@ async fn wait_report(
         }
     }
 }
+
+/// A proxy in front of the stack's bitcoind that, while `blocked`, answers
+/// `getrawtransaction` with a JSON-RPC error and passes everything else on.
+/// Bark validates a recovered VTXO against its anchor transaction, so a
+/// recovery through it parks until it's unblocked.
+struct ChainGate {
+    url: String,
+    blocked: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ChainGate {
+    async fn start(upstream: &str) -> ChainGate {
+        let upstream = upstream
+            .trim_start_matches("http://")
+            .trim_end_matches('/')
+            .to_owned();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let blocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gate = blocked.clone();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let upstream = upstream.clone();
+                let blocked = gate.clone();
+                tokio::spawn(async move {
+                    let _ = ChainGate::serve(client, &upstream, &blocked).await;
+                });
+            }
+        });
+        ChainGate { url, blocked }
+    }
+
+    fn unblock(&self) {
+        self.blocked
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// One client connection: each request is read whole, then answered
+    /// here or passed to bitcoind over a connection of its own.
+    async fn serve(
+        mut client: tokio::net::TcpStream,
+        upstream: &str,
+        blocked: &std::sync::atomic::AtomicBool,
+    ) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let mut client_buf = Vec::new();
+        let mut bitcoind: Option<tokio::net::TcpStream> = None;
+        let mut bitcoind_buf = Vec::new();
+        loop {
+            let Some(request) = read_http(&mut client, &mut client_buf).await? else {
+                return Ok(());
+            };
+            let body = &request[http_head_len(&request)..];
+            if blocked.load(std::sync::atomic::Ordering::SeqCst)
+                && body
+                    .windows(b"getrawtransaction".len())
+                    .any(|window| window == b"getrawtransaction")
+            {
+                let id = serde_json::from_slice::<serde_json::Value>(body)
+                    .ok()
+                    .and_then(|request| request.get("id").cloned())
+                    .unwrap_or(serde_json::Value::Null);
+                let answer = serde_json::json!({
+                    "result": null,
+                    "error": { "code": -1, "message": "blocked by the test" },
+                    "id": id,
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{answer}",
+                    answer.len()
+                );
+                client.write_all(response.as_bytes()).await?;
+                continue;
+            }
+            if bitcoind.is_none() {
+                bitcoind = Some(tokio::net::TcpStream::connect(upstream).await?);
+                bitcoind_buf.clear();
+            }
+            let stream = bitcoind.as_mut().unwrap();
+            stream.write_all(&request).await?;
+            match read_http(stream, &mut bitcoind_buf).await? {
+                Some(response) => client.write_all(&response).await?,
+                None => return Ok(()),
+            }
+        }
+    }
+}
+
+/// The length of an HTTP message's head, through its blank line.
+fn http_head_len(message: &[u8]) -> usize {
+    message
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|at| at + 4)
+        .unwrap_or(message.len())
+}
+
+/// Reads one HTTP/1.1 message (head and `Content-Length` body) from
+/// `stream`, keeping what follows it in `buf`; `None` at a clean close.
+async fn read_http(
+    stream: &mut tokio::net::TcpStream,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<Option<Vec<u8>>> {
+    use tokio::io::AsyncReadExt;
+    loop {
+        if let Some(at) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..at]).to_ascii_lowercase();
+            assert!(
+                !head.contains("transfer-encoding: chunked"),
+                "the chain gate reads Content-Length bodies only"
+            );
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse::<usize>().unwrap())
+                .unwrap_or(0);
+            let total = at + 4 + length;
+            if buf.len() >= total {
+                let rest = buf.split_off(total);
+                return Ok(Some(std::mem::replace(buf, rest)));
+            }
+        }
+        let mut chunk = [0u8; 16 * 1024];
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        buf.extend_from_slice(&chunk[..read]);
+    }
+}
+
+/// A recovery from the words that parks (Bark 0.9): restored while the
+/// restored wallet's bitcoind can't give the VTXO's anchor transaction, it
+/// is prepared in progress with the payment still missing, the loop reports
+/// it so at start, and once the chain answers, the wallet's syncs finish it,
+/// the loop reports it finished, and the funds are spendable.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn a_stalled_recovery_is_reported_until_it_finishes() {
+    use cheerflow_service::host::{ACCOUNT, ROTATION};
+    use cheerflow_service::keys;
+    use cheerflow_service::ledger::BackupWhy;
+    use cheerflow_service::restore::{self, Recovering};
+
+    let dir = TempDir::new("stalled-recovery");
+    let size = PoolSize::new(2, 2, 250).unwrap();
+
+    // The live wallet: one Ark payment, then a backup.
+    let live = dir.0.join("live");
+    drop(wallet::create_with(&live, &setup()).await.unwrap());
+    let mnemonic = wallet::mnemonic(&live).unwrap();
+    let derived = keys::derive(&mnemonic, Network::Regtest, ACCOUNT, ROTATION).unwrap();
+    let service_keys = derived.service.clone();
+    let (service, _) = startup::start(&live, &setup(), service_keys.public_key(), size)
+        .await
+        .unwrap();
+    let address = service.wallet.new_address().await.unwrap().to_string();
+    pay_ark(&address, 21_000);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while service.wallet.balance().await.unwrap().spendable.to_sat() != 21_000 {
+        assert!(Instant::now() < deadline, "the payment never arrived");
+        service.wallet.sync().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let mut backups = Backups::new(
+        &live,
+        BackupKey::new(derived.backup),
+        Network::Regtest,
+        &service.ledger,
+    )
+    .unwrap();
+    let file = backups
+        .take(&service.ledger, BackupWhy::Quit, Timestamp::now().as_secs())
+        .unwrap()
+        .files
+        .remove(0);
+    service.wallet.stop_daemon_wait().await.unwrap();
+    drop(service);
+
+    // The restore, with the anchor transaction out of reach.
+    let gate = ChainGate::start(&stack()["REGTEST_BITCOIND_URL"]).await;
+    let gated = {
+        let mut gated = setup();
+        gated.config.bitcoind_address = Some(gate.url.clone());
+        gated
+    };
+    let fresh = dir.0.join("fresh");
+    let prepared = restore::prepare(&fresh, &gated, &mnemonic, &file)
+        .await
+        .unwrap();
+    eprintln!("prepared: {:?}", prepared.recovery);
+    assert!(prepared.recovery.in_progress, "{:?}", prepared.recovery);
+    // One payment may be more than one VTXO: a 0.9 payer isolates dust.
+    assert!(prepared.recovery.failed >= 1);
+    assert_eq!(prepared.recovery.failed_sats, 21_000);
+    assert!(prepared.recovery.complete(), "left to the wallet's syncs");
+    restore::install(&fresh, None).unwrap();
+
+    let (service, _) = startup::start(&fresh, &gated, service_keys.public_key(), size)
+        .await
+        .unwrap();
+    let missing = Recovering {
+        missing: prepared.recovery.failed,
+        missing_sats: 21_000,
+        abandoned: 0,
+        abandoned_sats: 0,
+    };
+    assert_eq!(
+        Recovering::read(&service.wallet).await.unwrap(),
+        Some(missing)
+    );
+    assert_eq!(service.wallet.balance().await.unwrap().spendable.to_sat(), 0);
+
+    let (commands, command_receiver) = tokio::sync::mpsc::channel(8);
+    let (report_sender, mut reports) = tokio::sync::mpsc::channel(256);
+    // The loop needs an endpoint, for its relay.
+    let identity = Keys::generate();
+    let endpoint = Endpoint {
+        identity: identity.public_key(),
+        created_at: Timestamp::now(),
+        identifier: "main".to_owned(),
+        service: service_keys.public_key(),
+        relays: vec![relay_url()],
+        methods: vec![Method::Ark],
+        limits: Vec::new(),
+        min_vtxo: Some(VTXO_LIMITS.min),
+        max_vtxos: VTXO_LIMITS.max,
+        currency: None,
+        max_len_message: Some(500),
+        max_len_name: Some(50),
+        pow: None,
+        expiration: None,
+        description: String::new(),
+    };
+    let event = identity.sign_event(endpoint.to_unsigned()).unwrap();
+    let mut pipeline = Pipeline::new(
+        service_keys.clone(),
+        pipeline::Settings::default(),
+        Timestamp::now(),
+    );
+    pipeline.add_endpoint(&event).unwrap();
+    let delivery = Delivery {
+        sink: MockSink::new(),
+        settings: Settings {
+            currency: None,
+            alert_age: ALERT_AGE,
+            salt: [5; 32],
+        },
+    };
+    let running = tokio::spawn(run::run(
+        service,
+        service_keys.clone(),
+        pipeline,
+        UsdRates,
+        delivery,
+        None,
+        size,
+        None,
+        command_receiver,
+        report_sender,
+    ));
+    wait_report(&mut reports, "the recovery in progress", |report| {
+        matches!(report, Report::Recovery(progress)
+            if progress.pending == Some(missing) && progress.finished.is_none())
+    })
+    .await;
+
+    // The loop checks every maintenance interval (30 s).
+    gate.unblock();
+    wait_report(&mut reports, "the recovery finished", |report| {
+        matches!(report, Report::Recovery(progress)
+            if progress.pending.is_none() && progress.finished == Some(missing))
+    })
+    .await;
+
+    commands.send(run::Command::Shutdown).await.unwrap();
+    let service = running.await.unwrap().unwrap().service;
+    assert_eq!(
+        service.wallet.balance().await.unwrap().spendable.to_sat(),
+        21_000
+    );
+    service.wallet.stop_daemon_wait().await.unwrap();
+}
