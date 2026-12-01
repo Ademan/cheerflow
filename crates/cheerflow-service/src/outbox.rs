@@ -66,7 +66,7 @@ pub async fn flush(
     Ok(flushed)
 }
 
-/// Wraps and publishes one reply, returning the relays that accepted it.
+/// Wraps and publishes one reply, returning the first relay that accepted it.
 async fn send(
     reply: &PendingReply,
     relays: &Relays,
@@ -110,7 +110,8 @@ pub fn acknowledgement(ledger: &Ledger, keys: &Keys, credit: i64) -> anyhow::Res
 
 /// Seals `rumor` with the service key, wraps it to `reply_key` and publishes
 /// it to `urls`: in an ephemeral wrap, or in a stored one expiring at
-/// `expiration`. Returns the relays that accepted it; fails if none did.
+/// `expiration`. Returns once a relay accepts it, with that relay; fails if
+/// none did. The others answer in the background ([`Relays::publish_first`]).
 pub async fn send_rumor(
     relays: &Relays,
     keys: &Keys,
@@ -128,7 +129,7 @@ pub async fn send_rumor(
         }
     }
     .sign(&wrap::random_bytes());
-    let published = relays.publish(&wrap, urls).await?;
+    let published = relays.publish_first(&wrap, urls).await?;
     if published.accepted.is_empty() {
         let reasons: Vec<String> = published
             .rejected

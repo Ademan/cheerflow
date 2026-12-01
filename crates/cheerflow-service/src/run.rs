@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
+use anyhow::Context;
 use nostr::event::Event;
 use nostr::key::Keys;
 use nostr::types::Timestamp;
@@ -29,7 +30,7 @@ use crate::pipeline::{self, Outcome, Pipeline, Rates};
 use crate::pool::{self, PoolSize};
 use crate::reconcile;
 use crate::refresh::{self, OutOfRound, Thresholds};
-use crate::relay::{HEARTBEAT_INTERVAL, Published, Relays};
+use crate::relay::{Answer, HEARTBEAT_INTERVAL, Published, Relays};
 use crate::restore::Recovering;
 use crate::review::{self, Then};
 use crate::sessions::{self, Started};
@@ -41,6 +42,10 @@ use serde_json::json;
 /// How often the ledger is reconciled with Bark, the pool topped up and
 /// unsent replies retried, besides when Bark reports a movement.
 pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// A relay's answer that takes this long or longer is logged
+/// ([`Runner::relay_answered`]).
+const SLOW_RELAY: Duration = Duration::from_secs(2);
 
 /// What the streamer, or the app, asks of the loop.
 #[derive(Debug)]
@@ -351,6 +356,10 @@ pub async fn run(
     let mut heartbeat = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
     let mut maintenance = interval_at(Instant::now() + MAINTENANCE_INTERVAL, MAINTENANCE_INTERVAL);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut answers = runner
+        .relays
+        .take_answers()
+        .context("the relays' answers were taken")?;
     maintenance.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
@@ -358,6 +367,7 @@ pub async fn run(
                 Some(wrap) => runner.handle(&wrap).await?,
                 None => anyhow::bail!("the relay client stopped"),
             },
+            Some(answer) = answers.recv() => runner.relay_answered(answer),
             // A movement, or missed ones: either way, read Bark's history.
             notification = notifications.next() => match notification {
                 Some(_) => runner.reconcile().await,
@@ -655,10 +665,10 @@ impl<R: Rates, S: Sink> Runner<R, S> {
             Ok(credits) if credits.is_empty() => {}
             Ok(credits) => {
                 self.report(Report::Credited(credits));
-                // Acknowledge and deliver them now rather than at the next
-                // maintenance.
-                self.flush().await;
+                // Deliver and acknowledge them now rather than at the next
+                // maintenance: delivery first, as it waits on no relay.
                 self.deliver().await;
+                self.flush().await;
             }
             Err(error) => self.fail("reconcile", error),
         }
@@ -953,6 +963,25 @@ impl<R: Rates, S: Sink> Runner<R, S> {
 
     /// Appends a row to the ledger's `events` (`instrument`). Best effort:
     /// the log never stops the loop.
+    /// Logs a relay's answer that was slow or a refusal, so a relay holding
+    /// things up shows in the ledger without debug logs. Most answers come
+    /// within a second and aren't logged.
+    fn relay_answered(&self, answer: Answer) {
+        if answer.result.is_ok() && answer.after < SLOW_RELAY {
+            return;
+        }
+        let mut detail = json!({
+            "relay": answer.relay.as_str(),
+            "event": answer.event.to_hex(),
+            "kind": answer.kind.as_u16(),
+            "ms": answer.after.as_millis() as u64,
+        });
+        if let Err(why) = &answer.result {
+            detail["error"] = json!(why);
+        }
+        self.log("relay", detail);
+    }
+
     fn log(&self, kind: &str, detail: serde_json::Value) {
         let _ = self
             .service

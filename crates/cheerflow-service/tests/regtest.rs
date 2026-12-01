@@ -752,6 +752,56 @@ async fn relays_authenticate_with_the_service_key() {
     relays.shutdown().await;
 }
 
+/// A relay that never answers doesn't hold up a publish another relay takes:
+/// `publish_first` returns at the first `OK`, and the silent relay's answer,
+/// a timeout, comes later through the relays' answers.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn a_silent_relay_doesnt_hold_up_a_publish() {
+    // Accepts connections and never says anything.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_url = RelayUrl::parse(&format!("ws://{}", silent.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = silent.accept().await {
+            held.push(socket);
+        }
+    });
+    let service = Keys::generate();
+    let mut relays = Relays::connect(&service, &[relay_url()], Timestamp::now())
+        .await
+        .unwrap();
+    let mut answers = relays.take_answers().unwrap();
+    let event = service
+        .sign_event(Status::paused(service.public_key(), Timestamp::now()).to_unsigned())
+        .unwrap();
+
+    let started = Instant::now();
+    let published = relays
+        .publish_first(&event, &[silent_url.clone(), relay_url()])
+        .await
+        .unwrap();
+    let took = started.elapsed();
+    eprintln!("published in {took:?}: {published:?}");
+    assert_eq!(published.accepted, vec![relay_url()]);
+    assert!(took < Duration::from_secs(5), "{took:?}");
+
+    let mut heard = Vec::new();
+    while heard.len() < 2 {
+        let answer = tokio::time::timeout(Duration::from_secs(30), answers.recv())
+            .await
+            .expect("every relay answers within 30 s")
+            .unwrap();
+        eprintln!("answer: {answer:?}");
+        assert_eq!(answer.event, event.id);
+        heard.push(answer);
+    }
+    let late = heard.iter().find(|answer| answer.relay == silent_url).unwrap();
+    assert!(late.result.is_err(), "{late:?}");
+    assert!(late.after >= took, "{late:?}");
+    relays.shutdown().await;
+}
+
 /// $100,000 per BTC, for converting donations.
 struct UsdRates;
 
