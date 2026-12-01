@@ -28,7 +28,7 @@ use cheerflow_service::backups::Backups;
 use cheerflow_service::credit::VTXO_LIMITS;
 use cheerflow_service::delivery::{ALERT_AGE, Settings, identifier};
 use cheerflow_service::ledger::{DestinationState, Identity, Ledger, NewRequest};
-use cheerflow_service::outbox;
+use cheerflow_service::outbox::{Flushed, Outbox};
 use cheerflow_service::pipeline::{self, Outcome, Pipeline, Rates};
 use cheerflow_service::pool::{self, PoolSize};
 use cheerflow_service::reconcile;
@@ -173,6 +173,20 @@ fn record_request_to(
     ark: Option<String>,
     bolt11: Option<Bolt11>,
 ) -> String {
+    let relays = [RelayUrl::parse(&stack()["REGTEST_RELAY_URL"]).unwrap()];
+    record_request_on(ledger, service, reply_key, sats, ark, bolt11, &relays)
+}
+
+/// As [`record_request_to`], replying on `relays`.
+fn record_request_on(
+    ledger: &mut Ledger,
+    service: PublicKey,
+    reply_key: PublicKey,
+    sats: u64,
+    ark: Option<String>,
+    bolt11: Option<Bolt11>,
+    relays: &[RelayUrl],
+) -> String {
     let request = Request {
         payer: Keys::generate().public_key(),
         created_at: Timestamp::now(),
@@ -210,7 +224,7 @@ fn record_request_to(
             rumor: &rumor.as_json(),
             received_at: Timestamp::now(),
             reply: &reply,
-            relays: &[RelayUrl::parse(&stack()["REGTEST_RELAY_URL"]).unwrap()],
+            relays,
             min_sats: &[],
             vtxo_limits: VTXO_LIMITS,
             admission: Default::default(),
@@ -676,24 +690,35 @@ async fn outbox_sends_each_reply_once() {
         .kind(kind::WRAP)
         .pubkey(reply_keys.public_key());
     client.subscribe(filter).await.unwrap();
-    let relays = Relays::connect(&service, &[relay_url()], Timestamp::now())
+    let mut relays = Relays::connect(&service, &[relay_url()], Timestamp::now())
         .await
         .unwrap();
+    let mut answers = relays.take_answers().unwrap();
+    let mut outbox = Outbox::default();
 
-    let flushed = outbox::flush(&mut ledger, &relays, &service, Timestamp::now())
-        .await
+    let flushed = outbox
+        .flush(&mut ledger, &relays, &service, Timestamp::now())
         .unwrap();
-    assert_eq!((flushed.sent, flushed.failed), (1, 0));
+    assert_eq!(flushed.sent, 1);
     let wrap = wait_for(&mut notifications, |event| event.kind == kind::WRAP).await;
     let opened = wrap::open(&reply_keys, &wrap).unwrap();
     assert_eq!(opened.author, service.public_key());
     let reply = Reply::from_rumor(&opened.rumor).unwrap();
     assert_eq!(reply.request.to_hex(), request);
-
-    let again = outbox::flush(&mut ledger, &relays, &service, Timestamp::now())
+    // Sending returned at once; the relay's answer comes after.
+    let answer = tokio::time::timeout(Duration::from_secs(10), answers.recv())
         .await
+        .expect("the relay answers")
         .unwrap();
-    assert_eq!((again.sent, again.failed), (0, 0));
+    assert_eq!((answer.event, answer.result.clone()), (wrap.id, Ok(())));
+    outbox
+        .answered(&mut ledger, &answer, Timestamp::now())
+        .unwrap();
+
+    let again = outbox
+        .flush(&mut ledger, &relays, &service, Timestamp::now())
+        .unwrap();
+    assert_eq!(again, Flushed::default());
 
     let published = relays.heartbeat(Timestamp::now()).await.unwrap();
     assert_eq!(
@@ -852,6 +877,469 @@ async fn an_endpoint_doesnt_wait_for_a_silent_relay() {
     assert_eq!(late.recv().await, None, "one late answer, then closed");
 }
 
+/// What a [`scripted_relay`] does with each event it's sent.
+#[derive(Clone, Copy)]
+enum Script {
+    /// Takes it, but says so only after this long.
+    LateOk(Duration),
+    /// Refuses it with this message.
+    Refuse(&'static str),
+}
+
+/// A relay that answers each event as `script` says, and each REQ with
+/// EOSE, keeping nothing. Returns its URL and the ids of the events it got,
+/// in order.
+async fn scripted_relay(script: Script) -> (RelayUrl, Arc<Mutex<Vec<String>>>) {
+    use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+
+    async fn serve(mut socket: WebSocket, script: Script, got: Arc<Mutex<Vec<String>>>) {
+        let (later, mut answers) = tokio::sync::mpsc::unbounded_channel::<String>();
+        loop {
+            tokio::select! {
+                message = socket.recv() => {
+                    let text = match message {
+                        Some(Ok(Message::Text(text))) => text,
+                        // Pings are answered by axum.
+                        Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_))) => continue,
+                        _ => break,
+                    };
+                    let message: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                    match message[0].as_str() {
+                        Some("EVENT") => {
+                            let id = message[1]["id"].as_str().unwrap().to_owned();
+                            got.lock().unwrap().push(id.clone());
+                            match script {
+                                Script::LateOk(delay) => {
+                                    let later = later.clone();
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(delay).await;
+                                        let _ = later.send(serde_json::json!(["OK", id, true, ""]).to_string());
+                                    });
+                                }
+                                Script::Refuse(why) => {
+                                    let _ = later.send(serde_json::json!(["OK", id, false, why]).to_string());
+                                }
+                            }
+                        }
+                        Some("REQ") => {
+                            let _ = later.send(serde_json::json!(["EOSE", message[1]]).to_string());
+                        }
+                        _ => {}
+                    }
+                }
+                Some(answer) = answers.recv() => {
+                    if socket.send(Message::Text(answer.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let events = got.clone();
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::any(move |ws: WebSocketUpgrade| {
+            let got = events.clone();
+            async move { ws.on_upgrade(move |socket| serve(socket, script, got)) }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, got)
+}
+
+/// The relays' answers to what the outbox sent, each passed to it, until
+/// `done` says so of what it's heard; fails after 40 s.
+async fn hear_until(
+    answers: &mut tokio::sync::mpsc::UnboundedReceiver<cheerflow_service::relay::Answer>,
+    outbox: &mut Outbox,
+    ledger: &mut Ledger,
+    heard: &mut Vec<cheerflow_service::relay::Answer>,
+    settled: &mut Vec<cheerflow_service::ledger::Settled>,
+    done: impl Fn(&[cheerflow_service::relay::Answer]) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while !done(heard) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let answer = tokio::time::timeout(left, answers.recv())
+            .await
+            .expect("answers in time")
+            .unwrap();
+        eprintln!("answer: {answer:?}");
+        if let Some(done) = outbox.answered(ledger, &answer, Timestamp::now()).unwrap() {
+            settled.push(done);
+        }
+        heard.push(answer);
+    }
+}
+
+/// An invoice reply goes to every relay at once and returns at once. It's
+/// sent once the first relay takes it; a relay that refuses isn't tried
+/// again; a relay that answers after nostr-sdk stopped waiting counts, and
+/// isn't sent it again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn outbox_hears_each_relay_in_its_own_time() {
+    let dir = TempDir::new("outbox-relays");
+    let service = Keys::generate();
+    let identity = Identity {
+        network: Network::Regtest,
+        bark_fingerprint: Fingerprint::from_hex("01020304").unwrap(),
+        service_pubkey: service.public_key(),
+    };
+    let mut ledger = Ledger::open(&dir.0.join("cheerflow.sqlite3"), &identity).unwrap();
+    let (late, late_got) = scripted_relay(Script::LateOk(Duration::from_secs(13))).await;
+    let (refusing, refusing_got) =
+        scripted_relay(Script::Refuse("blocked: not in our web of trust")).await;
+    let relay_list = [relay_url(), late.clone(), refusing.clone()];
+    record_request_on(
+        &mut ledger,
+        service.public_key(),
+        Keys::generate().public_key(),
+        21_000,
+        None,
+        None,
+        &relay_list,
+    );
+    let mut relays = Relays::connect(&service, &relay_list, Timestamp::now())
+        .await
+        .unwrap();
+    let mut answers = relays.take_answers().unwrap();
+    let mut outbox = Outbox::default();
+
+    let started = Instant::now();
+    let flushed = outbox
+        .flush(&mut ledger, &relays, &service, Timestamp::now())
+        .unwrap();
+    assert_eq!(flushed.sent, 3);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "returns at once"
+    );
+
+    let (mut heard, mut settled) = (Vec::new(), Vec::new());
+    hear_until(
+        &mut answers,
+        &mut outbox,
+        &mut ledger,
+        &mut heard,
+        &mut settled,
+        |heard| {
+            heard
+                .iter()
+                .any(|answer| answer.relay == late && answer.result.is_ok())
+        },
+    )
+    .await;
+    let from = |relay: &RelayUrl| -> Vec<_> {
+        heard
+            .iter()
+            .filter(|answer| &answer.relay == relay)
+            .map(|answer| (answer.result.is_ok(), answer.refused))
+            .collect()
+    };
+    assert_eq!(from(&relay_url()), [(true, false)]);
+    assert_eq!(from(&refusing).last(), Some(&(false, true)), "{heard:?}");
+    assert!(from(&refusing).iter().all(|(ok, _)| !ok));
+    // nostr-sdk gave up at 10 s; the `OK` at 13 s still counted.
+    assert_eq!(from(&late), [(false, false), (true, false)]);
+    let late_ok = heard.iter().rfind(|answer| answer.relay == late).unwrap();
+    assert!(late_ok.after >= Duration::from_secs(12), "{late_ok:?}");
+    assert!(settled.is_empty(), "only acknowledgements settle");
+    assert!(
+        ledger
+            .pending_replies(Timestamp::now(), 120, 3600)
+            .unwrap()
+            .is_empty(),
+        "sent"
+    );
+
+    // Every relay has answered: nothing is sent again.
+    let again = outbox
+        .flush(&mut ledger, &relays, &service, Timestamp::now())
+        .unwrap();
+    assert_eq!(again, Flushed::default());
+    assert_eq!(late_got.lock().unwrap().len(), 1);
+    assert_eq!(refusing_got.lock().unwrap().len(), 1);
+    relays.shutdown().await;
+}
+
+/// An acknowledgement's wrap is stored before it's first sent, so after a
+/// restart it's the same event, sent only to the relays that hadn't
+/// answered. Once the last one does, it's settled, with which relays took
+/// it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn an_acknowledgement_is_the_same_event_after_a_restart() {
+    use cheerflow_service::ledger::{BarkStatus, IncomingMovement, ReceivedOn, ReceivedVtxo};
+
+    let dir = TempDir::new("outbox-restart");
+    let service = Keys::generate();
+    let identity = Identity {
+        network: Network::Regtest,
+        bark_fingerprint: Fingerprint::from_hex("01020304").unwrap(),
+        service_pubkey: service.public_key(),
+    };
+    let mut ledger = Ledger::open(&dir.0.join("cheerflow.sqlite3"), &identity).unwrap();
+    ledger
+        .add_to_pool(0, "tark1test", Timestamp::now())
+        .unwrap();
+    let (late, late_got) = scripted_relay(Script::LateOk(Duration::from_secs(13))).await;
+    let (refusing, _) = scripted_relay(Script::Refuse("blocked: not in our web of trust")).await;
+    let relay_list = [relay_url(), late.clone(), refusing.clone()];
+    let reply_keys = Keys::generate();
+    let request = record_request_on(
+        &mut ledger,
+        service.public_key(),
+        reply_keys.public_key(),
+        21_000,
+        Some("tark1test".to_owned()),
+        None,
+        &relay_list,
+    );
+    let invoice = ledger.pending_replies(Timestamp::now(), 120, 3600).unwrap();
+    ledger
+        .reply_sent(invoice[0].id, &[relay_url().to_string()], Timestamp::now())
+        .unwrap();
+    let paid = IncomingMovement {
+        id: 1,
+        status: BarkStatus::Successful,
+        received_on: vec![ReceivedOn {
+            method: Method::Ark,
+            on: Some("tark1test".to_owned()),
+            sats: 21_000,
+            vtxos: vec![ReceivedVtxo {
+                id: format!("{:064x}:0", 1),
+                sats: 21_000,
+            }],
+        }],
+        created_at: None,
+        json: "{\"id\":1}".to_owned(),
+    };
+    ledger.record_movement(&paid, Timestamp::now()).unwrap();
+    assert_eq!(ledger.credit(Timestamp::now()).unwrap().len(), 1);
+
+    let client = viewer(&reply_keys).await;
+    let mut notifications = client.notifications();
+    client
+        .subscribe(
+            Filter::new()
+                .kind(kind::STORED_WRAP)
+                .pubkey(reply_keys.public_key()),
+        )
+        .await
+        .unwrap();
+    let mut relays = Relays::connect(&service, &relay_list, Timestamp::now())
+        .await
+        .unwrap();
+    let mut answers = relays.take_answers().unwrap();
+    let mut outbox = Outbox::default();
+    assert_eq!(
+        outbox
+            .flush(&mut ledger, &relays, &service, Timestamp::now())
+            .unwrap()
+            .sent,
+        3
+    );
+    let wrap = wait_for(&mut notifications, |event| event.kind == kind::STORED_WRAP).await;
+    let opened = wrap::open(&reply_keys, &wrap).unwrap();
+    assert_eq!(opened.rumor.kind, kind::ACKNOWLEDGEMENT);
+    assert_eq!(opened.author, service.public_key());
+
+    // strfry takes it, one relay refuses, and the late one hasn't answered
+    // when nostr-sdk stops waiting.
+    let (mut heard, mut settled) = (Vec::new(), Vec::new());
+    let (strfry, refuser, slow) = (relay_url(), refusing.clone(), late.clone());
+    hear_until(
+        &mut answers,
+        &mut outbox,
+        &mut ledger,
+        &mut heard,
+        &mut settled,
+        |heard| {
+            heard
+                .iter()
+                .any(|answer| answer.relay == strfry && answer.result.is_ok())
+                && heard
+                    .iter()
+                    .any(|answer| answer.relay == refuser && answer.refused)
+                && heard.iter().any(|answer| answer.relay == slow)
+        },
+    )
+    .await;
+    assert!(settled.is_empty());
+
+    // A restart forgets what's in memory: only the late relay is sent it
+    // again, and it's the same event.
+    let mut outbox = Outbox::default();
+    assert_eq!(
+        outbox
+            .flush(&mut ledger, &relays, &service, Timestamp::now())
+            .unwrap()
+            .sent,
+        1
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        *late_got.lock().unwrap(),
+        [wrap.id.to_hex(), wrap.id.to_hex()]
+    );
+
+    // Its first answer, late, settles it.
+    hear_until(
+        &mut answers,
+        &mut outbox,
+        &mut ledger,
+        &mut heard,
+        &mut settled,
+        |heard| {
+            heard
+                .iter()
+                .any(|answer| answer.relay == late && answer.result.is_ok())
+        },
+    )
+    .await;
+    assert_eq!(settled.len(), 1, "{heard:?}");
+    let settled = &settled[0];
+    assert_eq!(settled.request_id, request);
+    assert_eq!(
+        settled.accepted,
+        [relay_url().to_string(), late.to_string()]
+    );
+    assert_eq!(
+        settled.refused,
+        [(
+            refusing.to_string(),
+            "blocked: not in our web of trust".to_owned()
+        )]
+    );
+    assert!(settled.unanswered.is_empty());
+    assert!(
+        ledger
+            .pending_replies(Timestamp::now(), 120, 3600)
+            .unwrap()
+            .is_empty()
+    );
+    client.shutdown().await;
+    relays.shutdown().await;
+}
+
+/// Quitting doesn't wait for the outbox: a reply to a relay that never
+/// answers is sent in the background, and stays in the outbox for next
+/// time.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn quitting_doesnt_wait_for_the_outbox() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_url = RelayUrl::parse(&format!("ws://{}", silent.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = silent.accept().await {
+            held.push(socket);
+        }
+    });
+    let dir = TempDir::new("quit");
+    let datadir = dir.0.join("bark");
+    let service_keys = Keys::generate();
+    let size = PoolSize::new(2, 2, 250).unwrap();
+    drop(
+        in_turn(Box::pin(wallet::create_with(&datadir, &setup())))
+            .await
+            .unwrap(),
+    );
+    let (mut service, _) = in_turn(Box::pin(startup::start(
+        &datadir,
+        &setup(),
+        service_keys.public_key(),
+        size,
+    )))
+    .await
+    .unwrap();
+    record_request_on(
+        &mut service.ledger,
+        service_keys.public_key(),
+        Keys::generate().public_key(),
+        21_000,
+        None,
+        None,
+        std::slice::from_ref(&silent_url),
+    );
+
+    let identity = Keys::generate();
+    let endpoint = Endpoint {
+        identity: identity.public_key(),
+        created_at: Timestamp::now(),
+        identifier: String::new(),
+        service: service_keys.public_key(),
+        relays: vec![relay_url()],
+        methods: vec![Method::Ark],
+        limits: Vec::new(),
+        min_vtxo: Some(VTXO_LIMITS.min),
+        max_vtxos: VTXO_LIMITS.max,
+        currency: None,
+        max_len_message: None,
+        max_len_name: None,
+        pow: None,
+        expiration: None,
+        description: String::new(),
+    };
+    let started = Timestamp::from_secs(Timestamp::now().as_secs() - 1);
+    let mut pipeline = Pipeline::new(service_keys.clone(), pipeline::Settings::default(), started);
+    pipeline
+        .add_endpoint(&identity.sign_event(endpoint.to_unsigned()).unwrap())
+        .unwrap();
+    let (commands, command_receiver) = tokio::sync::mpsc::channel(8);
+    let (report_sender, mut reports) = tokio::sync::mpsc::channel(256);
+    let delivery = Delivery {
+        sink: Arc::new(MockSink::new()),
+        settings: Settings {
+            currency: None,
+            alert_age: ALERT_AGE,
+            salt: [5; 32],
+        },
+    };
+    let running = tokio::spawn(run::run(
+        service,
+        service_keys.clone(),
+        pipeline,
+        NoRates,
+        delivery,
+        None,
+        size,
+        None,
+        command_receiver,
+        report_sender,
+    ));
+    // The startup flush comes right after the first status.
+    let status = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(Report::Status { .. }) = reports.recv().await {
+                break;
+            }
+        }
+    });
+    status.await.expect("a status in time");
+
+    let quitting = Instant::now();
+    commands.send(run::Command::Shutdown).await.unwrap();
+    let stopped = tokio::time::timeout(Duration::from_secs(3), running)
+        .await
+        .expect("stops without waiting for the silent relay")
+        .unwrap()
+        .unwrap();
+    eprintln!("stopped in {:?}", quitting.elapsed());
+    let pending = stopped
+        .service
+        .ledger
+        .pending_replies(Timestamp::now(), 120, 3600)
+        .unwrap();
+    assert_eq!(pending.len(), 1, "still to send");
+    stopped.service.wallet.stop_daemon_wait().await.unwrap();
+}
+
 /// $100,000 per BTC, for converting donations.
 struct UsdRates;
 
@@ -994,10 +1482,10 @@ async fn pipeline_answers_a_viewer() {
         panic!("not refused");
     };
 
-    let flushed = outbox::flush(&mut ledger, &relays, &service, Timestamp::now())
-        .await
+    let flushed = Outbox::default()
+        .flush(&mut ledger, &relays, &service, Timestamp::now())
         .unwrap();
-    assert_eq!((flushed.sent, flushed.failed), (1, 0));
+    assert_eq!(flushed.sent, 1);
     let opened = wrap::open(
         &reply_keys,
         &wait_for(&mut notifications, |event| event.kind == kind::WRAP).await,
@@ -1021,10 +1509,7 @@ async fn pipeline_answers_a_viewer() {
         .to_string();
     assert!(memo.starts_with("Cheer for Ada #"), "{memo}");
 
-    refused
-        .send(&relays, &service, Timestamp::now())
-        .await
-        .unwrap();
+    refused.send(&relays, &service, Timestamp::now()).unwrap();
     let opened = wrap::open(
         &reply_keys,
         &wait_for(&mut notifications, |event| event.kind == kind::WRAP).await,

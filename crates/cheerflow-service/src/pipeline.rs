@@ -154,25 +154,14 @@ pub struct Refused {
 }
 
 impl Refused {
-    /// Sends the error reply, sealed with the service key. Returns the
-    /// relays that accepted it.
-    pub async fn send(
-        &self,
-        relays: &Relays,
-        keys: &Keys,
-        now: Timestamp,
-    ) -> anyhow::Result<Vec<String>> {
+    /// Sends the error reply, sealed with the service key, to each relay in
+    /// the background, and returns at once. It's sent once: the relays'
+    /// answers are only logged.
+    pub fn send(&self, relays: &Relays, keys: &Keys, now: Timestamp) -> anyhow::Result<()> {
         let rumor = self.reply.to_rumor();
-        outbox::send_rumor(
-            relays,
-            keys,
-            rumor,
-            self.target.reply_key,
-            &self.relays,
-            now,
-            None,
-        )
-        .await
+        let wrap = outbox::wrap_rumor(keys, rumor, self.target.reply_key, now, None)?;
+        relays.send(&wrap, &self.relays);
+        Ok(())
     }
 }
 

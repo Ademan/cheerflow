@@ -21,8 +21,8 @@ use crate::backups::{Backups, Taken};
 use crate::endpoints::{self, EndpointSettings, PublishTo};
 use crate::host;
 use crate::instrument::{Failures, KeyUse, LevelsLog, Tally};
-use crate::ledger::{BackupWhy, Credit, Ledger, SessionBy, StreamSession};
-use crate::outbox::{self, Flushed};
+use crate::ledger::{BackupWhy, Credit, Ledger, SessionBy, Settled, StreamSession};
+use crate::outbox::{Flushed, Outbox, WELL_DELIVERED};
 use crate::overlay::Feeder;
 use crate::overlay::feed::Prepared;
 use crate::overlay::server::Status as OverlayStatus;
@@ -46,6 +46,10 @@ pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
 /// A relay's answer that takes this long or longer is logged
 /// ([`Runner::relay_answered`]).
 const SLOW_RELAY: Duration = Duration::from_secs(2);
+
+/// How long stopping waits for a relay to take the `paused` status, so a
+/// slow relay can't hold up quitting.
+const STOP_STATUS_WAIT: Duration = Duration::from_secs(5);
 
 /// What the streamer, or the app, asks of the loop.
 #[derive(Debug)]
@@ -247,7 +251,12 @@ pub enum Report {
     Handled(Outcome),
     /// Payments credited to their requests.
     Credited(Vec<Credit>),
+    /// Sends started from the outbox, and acknowledgements given up on.
     Flushed(Flushed),
+    /// An acknowledgement is done with, every relay having answered or its
+    /// time being up, but fewer than [`WELL_DELIVERED`] relays took it: the
+    /// viewer may not find their receipt.
+    AcknowledgementShort(Settled),
     /// Donations prepared and posted to the sink.
     Delivered(Delivered),
     /// Credits that entered the overlay's cheers feed, or were skipped.
@@ -258,9 +267,7 @@ pub enum Report {
     },
     /// A newer endpoint was published ([`Command::Publish`]); these relays
     /// didn't take it by the time a listed relay had.
-    Endpoint {
-        rejected: Vec<host::Rejected>,
-    },
+    Endpoint { rejected: Vec<host::Rejected> },
     /// A relay didn't take an endpoint, refusing it or not answering in
     /// time, after publishing it had returned: once a listed relay took it,
     /// the rest answer later.
@@ -271,10 +278,7 @@ pub enum Report {
     /// Funds received out of round (`refresh`): `waiting` for a refresh, and
     /// `refreshing` in a pending round (whose inputs may still count as
     /// waiting until the server issues it).
-    OutOfRound {
-        waiting: u64,
-        refreshing: u64,
-    },
+    OutOfRound { waiting: u64, refreshing: u64 },
     /// A backup was taken (`backups`).
     BackedUp(Taken),
     /// The stream: at start, and after each [`Command::Stream`].
@@ -283,10 +287,7 @@ pub enum Report {
     /// changes, until it's done.
     Recovery(RecoveryProgress),
     /// A task failed; it is retried on the next occasion.
-    Failed {
-        task: &'static str,
-        error: String,
-    },
+    Failed { task: &'static str, error: String },
 }
 
 /// Runs until [`Command::Shutdown`], or until `commands` closes, then
@@ -336,6 +337,7 @@ pub async fn run(
         recovering: None,
         in_review: HashSet::new(),
         endpoints_answering: HashMap::new(),
+        outbox: Outbox::default(),
         out_of_round: OutOfRound::default(),
         tally: Tally::default(),
         failures: Failures::default(),
@@ -360,7 +362,7 @@ pub async fn run(
     // The levels as the service starts.
     runner.instrument().await;
     runner.publish_status().await;
-    runner.flush().await;
+    runner.flush();
     runner.deliver().await;
 
     let mut heartbeat = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
@@ -459,7 +461,15 @@ pub async fn run(
                 }
                 Some(Command::Shutdown) | None => {
                     runner.pipeline.set_paused(true);
-                    runner.publish_status().await;
+                    if tokio::time::timeout(STOP_STATUS_WAIT, runner.publish_status())
+                        .await
+                        .is_err()
+                    {
+                        runner.fail(
+                            "status",
+                            anyhow::anyhow!("no relay took the paused status in time"),
+                        );
+                    }
                     runner.log_admission();
                     runner.back_up_on_quit();
                     runner.log("stopped", json!({}));
@@ -509,6 +519,8 @@ struct Runner<R, S> {
     /// Endpoints published while the loop runs that some relays haven't
     /// answered yet.
     endpoints_answering: HashMap<EventId, Answering>,
+    /// Replies being delivered.
+    outbox: Outbox,
     /// Which VTXOs came out of round, as found so far.
     out_of_round: OutOfRound,
     /// What became of wraps since the last `admission` row.
@@ -536,11 +548,11 @@ impl<R: Rates, S: Sink> Runner<R, S> {
         match &outcome {
             // Reply first; the pool can wait for the viewer.
             Outcome::Invoiced(_) => {
-                self.flush().await;
+                self.flush();
                 self.top_up().await;
             }
             Outcome::Refused(refused) => {
-                if let Err(error) = refused.send(&self.relays, &self.keys, now).await {
+                if let Err(error) = refused.send(&self.relays, &self.keys, now) {
                     failure = Some(error);
                 }
             }
@@ -676,21 +688,34 @@ impl<R: Rates, S: Sink> Runner<R, S> {
         }
     }
 
-    async fn flush(&mut self) {
-        let flushed = outbox::flush(
+    /// Starts sending what's due from the outbox; the relays answer later
+    /// ([`Runner::relay_answered`]).
+    fn flush(&mut self) {
+        let flushed = self.outbox.flush(
             &mut self.service.ledger,
             &self.relays,
             &self.keys,
             Timestamp::now(),
-        )
-        .await;
+        );
         if flushed.is_ok() {
             self.failures.succeeded("outbox");
         }
         match flushed {
             Ok(flushed) if flushed == Flushed::default() => {}
-            Ok(flushed) => self.report(Report::Flushed(flushed)),
+            Ok(flushed) => {
+                for settled in &flushed.given_up {
+                    self.settled(settled.clone());
+                }
+                self.report(Report::Flushed(flushed));
+            }
             Err(error) => self.fail("outbox", error),
+        }
+    }
+
+    /// Reports an acknowledgement done with that too few relays took.
+    fn settled(&self, settled: Settled) {
+        if settled.accepted.len() < WELL_DELIVERED {
+            self.report(Report::AcknowledgementShort(settled));
         }
     }
 
@@ -707,7 +732,7 @@ impl<R: Rates, S: Sink> Runner<R, S> {
                 // Deliver and acknowledge them now rather than at the next
                 // maintenance: delivery first, as it waits on no relay.
                 self.deliver().await;
-                self.flush().await;
+                self.flush();
             }
             Err(error) => self.fail("reconcile", error),
         }
@@ -850,7 +875,7 @@ impl<R: Rates, S: Sink> Runner<R, S> {
     async fn maintain(&mut self) {
         self.reconcile().await;
         self.top_up().await;
-        self.flush().await;
+        self.flush();
         self.deliver().await;
     }
 
@@ -1006,6 +1031,14 @@ impl<R: Rates, S: Sink> Runner<R, S> {
     /// things up shows in the ledger without debug logs. Most answers come
     /// within a second and aren't logged.
     fn relay_answered(&mut self, answer: Answer) {
+        match self
+            .outbox
+            .answered(&mut self.service.ledger, &answer, Timestamp::now())
+        {
+            Ok(Some(settled)) => self.settled(settled),
+            Ok(None) => {}
+            Err(error) => self.fail("outbox", error),
+        }
         if let Some(answering) = self.endpoints_answering.get_mut(&answer.event)
             && answering.answered.insert(answer.relay.clone())
         {

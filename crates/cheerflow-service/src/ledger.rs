@@ -27,7 +27,7 @@ use crate::delivery::{self, Undelivered};
 use crate::instrument::Admission;
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 17;
+const SCHEMA_VERSION: i64 = 18;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -681,12 +681,34 @@ ALTER TABLE stream_sessions ADD COLUMN previous_ended_by TEXT
     CHECK (previous_ended_by IN ('obs', 'app', 'startup'));
 ";
 
+/// Schema version 18: delivering acknowledgements to each relay.
+const RELAY_DELIVERY: &str = "
+-- An acknowledgement's signed wrap, stored before it's first sent: every
+-- resend is the same event, so a relay that has it already says so rather
+-- than keeping another copy, and its expiration counts from the first send.
+ALTER TABLE outbox ADD COLUMN wrap TEXT;
+-- Each relay's answer to an acknowledgement. It's done with once every
+-- relay has accepted or refused it, or once it's too old to send.
+CREATE TABLE outbox_relays (
+    outbox_id      INTEGER NOT NULL REFERENCES outbox,
+    url            TEXT NOT NULL,
+    state          TEXT NOT NULL DEFAULT 'waiting'
+        CHECK (state IN ('waiting', 'accepted', 'refused')),
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    -- Why it refused.
+    reason         TEXT,
+    answered_at    INTEGER,
+    PRIMARY KEY (outbox_id, url)
+);
+";
+
 /// Tables whose changes don't make a backup due: the log, which grows with
 /// every status and pass; the outbox and the overlay's commands, which are
 /// in flight and done with in seconds; and the backups' own bookkeeping.
-const BACKUP_EXEMPT: [&str; 5] = [
+const BACKUP_EXEMPT: [&str; 6] = [
     "events",
     "outbox",
+    "outbox_relays",
     "overlay_commands",
     "backups",
     "backup_changes",
@@ -862,6 +884,38 @@ pub struct PendingReply {
     pub reply_key: String,
     pub relays: Vec<String>,
     pub attempts: u32,
+    /// An acknowledgement's signed wrap, JSON, once built.
+    pub wrap: Option<String>,
+    /// Until when it's worth sending: for an invoice, while it has the
+    /// margin left; for an acknowledgement, the window after its credit.
+    pub until: Timestamp,
+}
+
+/// Where an acknowledgement stands with one relay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToRelay {
+    Waiting,
+    Accepted,
+    Refused(String),
+}
+
+/// One relay's row for an acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayDelivery {
+    pub url: String,
+    pub state: ToRelay,
+    pub attempts: u32,
+}
+
+/// An acknowledgement done with: every relay answered, or it got too old to
+/// send. Relays that refused it say why; `unanswered` never answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled {
+    pub outbox_id: i64,
+    pub request_id: String,
+    pub accepted: Vec<String>,
+    pub refused: Vec<(String, String)>,
+    pub unanswered: Vec<String>,
 }
 
 /// An incoming Bark movement, as reconcile reads it.
@@ -997,6 +1051,7 @@ impl Ledger {
                 tx.execute_batch(BACKUP_SETUP)?;
                 tx.execute_batch(STREAM_SESSIONS)?;
                 tx.execute_batch(CONTINUED_SESSIONS)?;
+                tx.execute_batch(RELAY_DELIVERY)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -1062,6 +1117,9 @@ impl Ledger {
                     }
                     if version < 17 {
                         tx.execute_batch(CONTINUED_SESSIONS)?;
+                    }
+                    if version < 18 {
+                        tx.execute_batch(RELAY_DELIVERY)?;
                     }
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
@@ -1644,7 +1702,9 @@ impl Ledger {
         let mut statement = self.conn.prepare(
             "SELECT o.id, o.request_id,
                     CASE o.kind WHEN 'reply' THEN i.rumor ELSE o.rumor END,
-                    o.credit_id, r.reply_pubkey, o.attempts
+                    o.credit_id, r.reply_pubkey, o.attempts, o.wrap,
+                    CASE o.kind WHEN 'reply' THEN i.expires_at - ?3
+                                ELSE c.credited_at + ?4 END
              FROM outbox o
              JOIN invoices i ON i.request_id = o.request_id
              JOIN requests r ON r.request_id = o.request_id
@@ -1655,28 +1715,22 @@ impl Ledger {
              ORDER BY o.id",
         )?;
         let (now, margin, window) = (secs(now), margin as i64, window as i64);
-        let rows = statement.query_map(params![now + margin, now - window], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-            ))
-        })?;
+        let rows =
+            statement.query_map(params![now + margin, now - window, margin, window], |row| {
+                Ok((
+                    (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?),
+                    (row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?),
+                ))
+            })?;
         let mut relays_of = self
             .conn
             .prepare("SELECT url FROM request_relays WHERE request_id = ?1 ORDER BY rowid")?;
         let mut replies = Vec::new();
         for row in rows {
-            let (id, request_id, rumor, acknowledges, reply_key, attempts): (
-                i64,
-                String,
-                Option<String>,
-                Option<i64>,
-                String,
-                u32,
+            #[allow(clippy::type_complexity)]
+            let ((id, request_id, rumor, acknowledges), (reply_key, attempts, wrap, until)): (
+                (i64, String, Option<String>, Option<i64>),
+                (String, u32, Option<String>, i64),
             ) = row?;
             let relays: Vec<String> = relays_of
                 .query_map(params![request_id], |row| row.get(0))?
@@ -1690,6 +1744,8 @@ impl Ledger {
                 reply_key,
                 relays,
                 attempts,
+                wrap,
+                until: Timestamp::from_secs(until.max(0) as u64),
             });
         }
         Ok(replies)
@@ -1768,6 +1824,178 @@ impl Ledger {
             "UPDATE outbox SET rumor = ?2
              WHERE id = ?1 AND kind = 'acknowledgement' AND rumor IS NULL",
             params![outbox_id, rumor],
+        )?;
+        Ok(())
+    }
+
+    /// Stores an acknowledgement's signed wrap before it's first sent, so
+    /// resends are the same event. Keeps a wrap already stored.
+    pub fn store_wrap(&self, outbox_id: i64, wrap: &str) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET wrap = ?2
+             WHERE id = ?1 AND kind = 'acknowledgement' AND wrap IS NULL",
+            params![outbox_id, wrap],
+        )?;
+        Ok(())
+    }
+
+    /// Where acknowledgement `outbox_id` stands with each of `relays`,
+    /// starting a row, waiting, for any that hasn't one.
+    pub fn acknowledgement_relays(
+        &self,
+        outbox_id: i64,
+        relays: &[String],
+    ) -> anyhow::Result<Vec<RelayDelivery>> {
+        let mut insert = self
+            .conn
+            .prepare("INSERT OR IGNORE INTO outbox_relays (outbox_id, url) VALUES (?1, ?2)")?;
+        let mut select = self.conn.prepare(
+            "SELECT state, reason, attempts FROM outbox_relays WHERE outbox_id = ?1 AND url = ?2",
+        )?;
+        let mut deliveries = Vec::new();
+        for url in relays {
+            insert.execute(params![outbox_id, url])?;
+            let (state, reason, attempts): (String, Option<String>, u32) = select
+                .query_row(params![outbox_id, url], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+            let state = match state.as_str() {
+                "waiting" => ToRelay::Waiting,
+                "accepted" => ToRelay::Accepted,
+                "refused" => ToRelay::Refused(reason.unwrap_or_default()),
+                other => bail!("unknown relay state {other}"),
+            };
+            deliveries.push(RelayDelivery {
+                url: url.clone(),
+                state,
+                attempts,
+            });
+        }
+        Ok(deliveries)
+    }
+
+    /// Counts a try at sending acknowledgement `outbox_id` to `relay`.
+    pub fn relay_attempt(&self, outbox_id: i64, relay: &str, now: Timestamp) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET attempts = attempts + 1, last_attempt = ?2 WHERE id = ?1",
+            params![outbox_id, secs(now)],
+        )?;
+        self.conn.execute(
+            "UPDATE outbox_relays SET attempts = attempts + 1 WHERE outbox_id = ?1 AND url = ?2",
+            params![outbox_id, relay],
+        )?;
+        Ok(())
+    }
+
+    /// Records `relay`'s answer to acknowledgement `outbox_id`: it took it,
+    /// or refused it with `refused`. A relay's first answer stands.
+    pub fn relay_answered(
+        &self,
+        outbox_id: i64,
+        relay: &str,
+        refused: Option<&str>,
+        now: Timestamp,
+    ) -> anyhow::Result<()> {
+        let state = if refused.is_some() {
+            "refused"
+        } else {
+            "accepted"
+        };
+        self.conn.execute(
+            "UPDATE outbox_relays SET state = ?3, reason = ?4, answered_at = ?5
+             WHERE outbox_id = ?1 AND url = ?2 AND state = 'waiting'",
+            params![outbox_id, relay, state, refused, secs(now)],
+        )?;
+        Ok(())
+    }
+
+    /// Marks acknowledgement `outbox_id` done with, every relay having
+    /// answered, and logs which took it.
+    pub fn acknowledgement_done(&self, outbox_id: i64, now: Timestamp) -> anyhow::Result<Settled> {
+        self.settle(outbox_id, now)
+    }
+
+    /// Gives up on acknowledgements of credits made more than `window`
+    /// seconds before `now` that some relay never answered: too old to send.
+    pub fn give_up_acknowledgements(
+        &self,
+        now: Timestamp,
+        window: u64,
+    ) -> anyhow::Result<Vec<Settled>> {
+        let ids: Vec<i64> = self
+            .conn
+            .prepare(
+                "SELECT o.id FROM outbox o JOIN credits c ON c.id = o.credit_id
+                 WHERE o.kind = 'acknowledgement' AND o.done_at IS NULL
+                   AND c.credited_at < ?1
+                 ORDER BY o.id",
+            )?
+            .query_map(params![secs(now) - window as i64], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        ids.into_iter().map(|id| self.settle(id, now)).collect()
+    }
+
+    fn settle(&self, outbox_id: i64, now: Timestamp) -> anyhow::Result<Settled> {
+        let request_id: String = self.conn.query_row(
+            "UPDATE outbox SET done_at = ?2 WHERE id = ?1 RETURNING request_id",
+            params![outbox_id, secs(now)],
+            |row| row.get(0),
+        )?;
+        let mut settled = Settled {
+            outbox_id,
+            request_id: request_id.clone(),
+            accepted: Vec::new(),
+            refused: Vec::new(),
+            unanswered: Vec::new(),
+        };
+        let mut statement = self.conn.prepare(
+            "SELECT r.url, d.state, d.reason FROM request_relays r
+             LEFT JOIN outbox_relays d ON d.outbox_id = ?1 AND d.url = r.url
+             WHERE r.request_id = ?2 ORDER BY r.rowid",
+        )?;
+        let rows = statement.query_map(params![outbox_id, request_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (url, state, reason) = row?;
+            match state.as_deref() {
+                Some("accepted") => settled.accepted.push(url),
+                Some("refused") => settled.refused.push((url, reason.unwrap_or_default())),
+                _ => settled.unanswered.push(url),
+            }
+        }
+        let kind = if settled.unanswered.is_empty() {
+            "reply_sent"
+        } else {
+            "reply_given_up"
+        };
+        let detail = json!({
+            "acknowledgement": outbox_id,
+            "relays": settled.accepted,
+            "refused": settled.refused,
+            "unanswered": settled.unanswered,
+        });
+        self.conn.execute(
+            "INSERT INTO events (at, kind, request_id, detail) VALUES (?1, ?2, ?3, ?4)",
+            params![secs(now), kind, request_id, detail.to_string()],
+        )?;
+        Ok(settled)
+    }
+
+    /// Records that every relay refused a reply: it's done with, unsent.
+    pub fn reply_refused(&self, id: i64, relays: &[String], now: Timestamp) -> anyhow::Result<()> {
+        let request_id: String = self.conn.query_row(
+            "UPDATE outbox SET done_at = ?2 WHERE id = ?1 RETURNING request_id",
+            params![id, secs(now)],
+            |row| row.get(0),
+        )?;
+        self.conn.execute(
+            "INSERT INTO events (at, kind, request_id, detail) VALUES (?1, 'reply_refused', ?2, ?3)",
+            params![secs(now), request_id, json!({ "refused": relays }).to_string()],
         )?;
         Ok(())
     }
@@ -4115,6 +4343,138 @@ pub(crate) mod tests {
         );
     }
 
+    /// An acknowledgement is done with once every relay has answered,
+    /// keeping each relay's first answer; one too old is given up on, with
+    /// the relays that never answered.
+    #[test]
+    fn acknowledgements_settle_relay_by_relay() {
+        let temp = TempLedger::new("settle");
+        let mut ledger = with_pool(&temp);
+        let (request_id, _) = invoiced(&mut ledger);
+        let (a, b, c) = (
+            "ws://127.0.0.1:28777".to_owned(),
+            "wss://b.example".to_owned(),
+            "wss://c.example".to_owned(),
+        );
+        for url in [&b, &c] {
+            ledger
+                .conn
+                .execute(
+                    "INSERT INTO request_relays (request_id, url) VALUES (?1, ?2)",
+                    params![request_id, url],
+                )
+                .unwrap();
+        }
+        let reply = ledger.pending_replies(LATER, 120, 3600).unwrap().remove(0);
+        assert_eq!(
+            reply.until.as_secs(),
+            NOW + 600 - 120,
+            "the invoice's margin"
+        );
+        ledger
+            .reply_sent(reply.id, std::slice::from_ref(&a), LATER)
+            .unwrap();
+        for id in [1, 2] {
+            let ark = movement(
+                id,
+                BarkStatus::Successful,
+                &[(Method::Ark, Some("tark-3"), 2000)],
+            );
+            ledger.record_movement(&ark, LATER).unwrap();
+            ledger.credit(LATER).unwrap();
+        }
+        let pending = ledger.pending_replies(LATER, 120, 3600).unwrap();
+        let (first, second) = (&pending[0], &pending[1]);
+        assert_eq!(first.until.as_secs(), LATER.as_secs() + 3600, "the window");
+        assert_eq!(first.wrap, None);
+
+        // The wrap is stored once.
+        ledger.store_wrap(first.id, "wrap").unwrap();
+        ledger.store_wrap(first.id, "other").unwrap();
+        let relays = [a.clone(), b.clone(), c.clone()];
+        let waiting = ledger.acknowledgement_relays(first.id, &relays).unwrap();
+        assert!(waiting.iter().all(|relay| relay.state == ToRelay::Waiting));
+        ledger.relay_attempt(first.id, &b, LATER).unwrap();
+        ledger.relay_answered(first.id, &a, None, LATER).unwrap();
+        ledger
+            .relay_answered(first.id, &b, Some("blocked: no"), LATER)
+            .unwrap();
+        // A relay's first answer stands.
+        ledger.relay_answered(first.id, &b, None, LATER).unwrap();
+        let states = ledger.acknowledgement_relays(first.id, &relays).unwrap();
+        assert_eq!(
+            states
+                .iter()
+                .map(|relay| (relay.state.clone(), relay.attempts))
+                .collect::<Vec<_>>(),
+            [
+                (ToRelay::Accepted, 0),
+                (ToRelay::Refused("blocked: no".to_owned()), 1),
+                (ToRelay::Waiting, 0),
+            ]
+        );
+        let pending = ledger.pending_replies(LATER, 120, 3600).unwrap();
+        assert_eq!(pending[0].wrap.as_deref(), Some("wrap"));
+
+        ledger.relay_answered(first.id, &c, None, LATER).unwrap();
+        let settled = ledger.acknowledgement_done(first.id, LATER).unwrap();
+        assert_eq!(settled.request_id, request_id);
+        assert_eq!(settled.accepted, [a.clone(), c.clone()]);
+        assert_eq!(settled.refused, [(b.clone(), "blocked: no".to_owned())]);
+        assert!(settled.unanswered.is_empty());
+        assert_eq!(
+            last_event(&ledger, "reply_sent")["acknowledgement"],
+            first.id
+        );
+        let pending = ledger.pending_replies(LATER, 120, 3600).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, second.id);
+
+        // The second, never answered by two relays, is given up on once
+        // past the window, and not before.
+        ledger.acknowledgement_relays(second.id, &relays).unwrap();
+        ledger.relay_answered(second.id, &a, None, LATER).unwrap();
+        assert!(
+            ledger
+                .give_up_acknowledgements(LATER, 3600)
+                .unwrap()
+                .is_empty()
+        );
+        let much_later = Timestamp::from_secs(LATER.as_secs() + 3601);
+        let given_up = ledger.give_up_acknowledgements(much_later, 3600).unwrap();
+        assert_eq!(given_up.len(), 1);
+        assert_eq!(given_up[0].outbox_id, second.id);
+        assert_eq!(given_up[0].accepted, [a]);
+        assert_eq!(given_up[0].unanswered, [b, c]);
+        assert_eq!(
+            last_event(&ledger, "reply_given_up")["acknowledgement"],
+            second.id
+        );
+        assert!(
+            ledger
+                .give_up_acknowledgements(much_later, 3600)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// An invoice reply every relay refused is done with, unsent.
+    #[test]
+    fn a_reply_every_relay_refused_is_done_with() {
+        let temp = TempLedger::new("refused");
+        let mut ledger = with_pool(&temp);
+        invoiced(&mut ledger);
+        let reply = ledger.pending_replies(LATER, 120, 3600).unwrap().remove(0);
+        ledger
+            .reply_refused(reply.id, &["ws://127.0.0.1:28777".to_owned()], LATER)
+            .unwrap();
+        assert!(ledger.pending_replies(LATER, 120, 3600).unwrap().is_empty());
+        assert_eq!(
+            last_event(&ledger, "reply_refused")["refused"],
+            json!(["ws://127.0.0.1:28777"])
+        );
+    }
+
     fn delivery_settings() -> delivery::Settings {
         delivery::Settings {
             currency: None,
@@ -4211,6 +4571,32 @@ pub(crate) mod tests {
          ALTER TABLE app_setup DROP COLUMN backup_folder_declined_at;
          ALTER TABLE app_setup DROP COLUMN restored_at;";
 
+    /// Undoes schema version 18.
+    const UNDO_RELAY_DELIVERY: &str = "DROP TABLE outbox_relays;
+         ALTER TABLE outbox DROP COLUMN wrap;";
+
+    /// A version 17 ledger keeps its outbox, and delivers relay by relay.
+    #[test]
+    fn migrates_a_version_17_ledger() {
+        let temp = TempLedger::new("migrate-17");
+        let mut ledger = with_pool(&temp);
+        invoiced(&mut ledger);
+        ledger
+            .conn
+            .execute_batch(&format!("{UNDO_RELAY_DELIVERY} PRAGMA user_version = 17;"))
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        let pending = ledger.pending_replies(LATER, 120, 3600).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].wrap, None);
+        let relays = ["ws://127.0.0.1:28777".to_owned()];
+        let states = ledger
+            .acknowledgement_relays(pending[0].id, &relays)
+            .unwrap();
+        assert_eq!(states[0].state, ToRelay::Waiting);
+    }
+
     /// Undoes schema version 17.
     const UNDO_CONTINUED: &str = "ALTER TABLE stream_sessions DROP COLUMN resumed_at;
          ALTER TABLE stream_sessions DROP COLUMN previous_ended_at;
@@ -4227,6 +4613,7 @@ pub(crate) mod tests {
         ledger
             .end_session(Timestamp::from_secs(NOW + 60), SessionBy::Obs)
             .unwrap();
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(&format!("{UNDO_CONTINUED} PRAGMA user_version = 16;"))
@@ -4250,6 +4637,7 @@ pub(crate) mod tests {
     fn migrates_a_version_15_ledger() {
         let temp = TempLedger::new("migrate-15");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(&format!("{UNDO_SESSIONS} PRAGMA user_version = 15;"))
@@ -4342,6 +4730,7 @@ pub(crate) mod tests {
     fn migrates_a_version_14_ledger() {
         let temp = TempLedger::new("migrate-14");
         let mut ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(&format!(
@@ -4373,6 +4762,7 @@ pub(crate) mod tests {
         let temp = TempLedger::new("migrate-13");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(
@@ -4402,6 +4792,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         add_instance(&ledger, "kept");
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(&format!(
@@ -4440,6 +4831,7 @@ pub(crate) mod tests {
         );
         ledger.record_movement(&paid, LATER).unwrap();
         assert_eq!(ledger.credit(LATER).unwrap().len(), 1);
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(
@@ -4488,6 +4880,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(
@@ -4526,6 +4919,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(&format!(
@@ -4552,6 +4946,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(&format!("{DROP_APP_SETTINGS} PRAGMA user_version = 8;"))
@@ -4571,6 +4966,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(&format!(
@@ -4592,6 +4988,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(&format!(
@@ -4617,6 +5014,7 @@ pub(crate) mod tests {
         undo_backups(&ledger);
         invoiced(&mut ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(&format!(
@@ -4647,6 +5045,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(&format!("{UNDO_INSTANCES} PRAGMA user_version = 9;"))
@@ -4675,6 +5074,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(&format!(
@@ -4700,6 +5100,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(&format!(
@@ -4718,6 +5119,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
             .execute_batch(&format!(

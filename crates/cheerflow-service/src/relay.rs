@@ -2,6 +2,8 @@
 //! endpoint's relays, NIP-42 AUTH with the service key, a subscription to
 //! wraps addressed to it, and the status heartbeat.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cheerflow_proto::kind;
@@ -10,6 +12,7 @@ use cheerflow_proto::status::Status;
 use nostr::event::{Event, EventId, Kind, SignEvent};
 use nostr::filter::Filter;
 use nostr::key::Keys;
+use nostr::message::{MachineReadablePrefix, RelayMessage};
 use nostr::types::{RelayUrl, Timestamp};
 use nostr_sdk::authenticator::SignerAuthenticator;
 use nostr_sdk::client::{Client, ClientNotification};
@@ -29,6 +32,19 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const STATUS_VALIDITY: u64 = 15 * 60;
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
+/// How long after [`Relays::send`] a relay's `OK` still counts, though
+/// nostr-sdk stopped waiting for it after 10 s. relay.primal.net has
+/// answered six minutes late.
+const LATE_ANSWERS: Duration = Duration::from_secs(15 * 60);
+
+/// How long a failed send waits before saying so, in case it was a refusal
+/// whose `OK` is on its way through the notifications.
+const REFUSAL_GRACE: Duration = Duration::from_millis(250);
+
+/// Events [`Relays::send`] sent that a relay hasn't answered yet, by event
+/// and relay, with when each was sent and its kind.
+type Unanswered = Arc<Mutex<HashMap<(EventId, RelayUrl), (Instant, Kind)>>>;
+
 pub struct Relays {
     client: Client,
     keys: Keys,
@@ -37,6 +53,7 @@ pub struct Relays {
     /// including those that came after it returned, until taken.
     answers: Option<mpsc::UnboundedReceiver<Answer>>,
     answer_to: mpsc::UnboundedSender<Answer>,
+    unanswered: Unanswered,
 }
 
 /// One relay's answer to an event, and how long it took.
@@ -48,6 +65,10 @@ pub struct Answer {
     /// `Err` with why if the relay refused it, couldn't be reached, or
     /// didn't answer within nostr-sdk's wait for `OK` (10 s).
     pub result: Result<(), String>,
+    /// The relay itself refused it, an `OK` that isn't, so sending it again
+    /// won't help. Only known for what [`Relays::send`] sends: otherwise a
+    /// refusal looks like any other failure.
+    pub refused: bool,
     pub after: Duration,
 }
 
@@ -76,16 +97,34 @@ impl Relays {
             client.add_relay(relay).await?;
         }
         client.connect().and_wait(CONNECT_TIMEOUT).await;
+        let (answer_to, answers) = mpsc::unbounded_channel();
+        let unanswered = Unanswered::default();
         // Before subscribing, so no wrap is missed.
         let mut notifications = client.notifications();
         let (sender, wraps) = mpsc::channel(WRAP_QUEUE);
+        let (late_to, waiting) = (answer_to.clone(), unanswered.clone());
         tokio::spawn(async move {
             while let Some(notification) = notifications.next().await {
-                if let ClientNotification::Event { event, .. } = notification
-                    && event.kind == kind::WRAP
-                    && sender.send(*event).await.is_err()
-                {
-                    break;
+                match notification {
+                    ClientNotification::Event { event, .. } if event.kind == kind::WRAP => {
+                        if sender.send(*event).await.is_err() {
+                            break;
+                        }
+                    }
+                    // Every `OK`, also those nostr-sdk no longer waits for.
+                    ClientNotification::Message { relay_url, message } => {
+                        if let RelayMessage::Ok {
+                            event_id,
+                            status,
+                            message,
+                        } = *message
+                            && let Some(answer) =
+                                ok_answer(&waiting, relay_url, event_id, status, &message)
+                        {
+                            let _ = late_to.send(answer);
+                        }
+                    }
+                    _ => {}
                 }
             }
         });
@@ -95,13 +134,13 @@ impl Relays {
             .pubkey(keys.public_key())
             .since(since);
         client.subscribe(filter).await?;
-        let (answer_to, answers) = mpsc::unbounded_channel();
         Ok(Relays {
             client,
             keys: keys.clone(),
             wraps,
             answers: Some(answers),
             answer_to,
+            unanswered,
         })
     }
 
@@ -111,8 +150,8 @@ impl Relays {
         self.wraps.recv().await
     }
 
-    /// Every relay's answer to the events [`Relays::publish_first`] sends,
-    /// the first time it's called. Never closes while `self` lives: it holds
+    /// Every relay's answer to the events [`Relays::publish_first`] and
+    /// [`Relays::send`] send, the first time it's called. Never closes while `self` lives: it holds
     /// a sender. Answers wait here until read, so a caller that doesn't read
     /// them shouldn't take them.
     pub fn take_answers(&mut self) -> Option<mpsc::UnboundedReceiver<Answer>> {
@@ -177,6 +216,7 @@ impl Relays {
                     event: event.id,
                     kind: event.kind,
                     result,
+                    refused: false,
                     after: started.elapsed(),
                 };
                 let _ = sender.send(answer.clone());
@@ -200,14 +240,73 @@ impl Relays {
         Ok(published)
     }
 
+    /// Sends `event` to each of `relays` in the background, and returns at
+    /// once. Each relay's answer comes through [`Relays::take_answers`],
+    /// once: its `OK`, even one that comes after nostr-sdk stopped waiting
+    /// (up to [`LATE_ANSWERS`]), or else why there was none. A relay that
+    /// doesn't answer in 10 s gives a failure that isn't `refused`, and may
+    /// still accept it later.
+    pub fn send(&self, event: &Event, relays: &[RelayUrl]) {
+        for relay in relays {
+            let client = self.client.clone();
+            let event = event.clone();
+            let relay = relay.clone();
+            let answer_to = self.answer_to.clone();
+            let unanswered = self.unanswered.clone();
+            tokio::spawn(async move {
+                let key = (event.id, relay.clone());
+                // Timed from the first send, if this is again.
+                let started = {
+                    let mut unanswered = unanswered.lock().expect("unanswered lock");
+                    unanswered.retain(|_, (sent, _)| sent.elapsed() < LATE_ANSWERS);
+                    unanswered
+                        .entry(key.clone())
+                        .or_insert((Instant::now(), event.kind))
+                        .0
+                };
+                let result = match add(&client, std::slice::from_ref(&relay)).await {
+                    Ok(()) => match client.send_event(&event).to([&relay]).await {
+                        Ok(output) => match output.failed.into_values().next() {
+                            Some(why) => Err(why),
+                            None if output.success.is_empty() => Err("no answer".to_owned()),
+                            None => Ok(()),
+                        },
+                        Err(error) => Err(error.to_string()),
+                    },
+                    Err(error) => Err(format!("{error:#}")),
+                };
+                if result.is_err() {
+                    // A refusal reaches nostr-sdk's waiter just before the
+                    // notifications: let the `OK` be passed on as one.
+                    tokio::time::sleep(REFUSAL_GRACE).await;
+                }
+                let answered = {
+                    let mut unanswered = unanswered.lock().expect("unanswered lock");
+                    match result {
+                        // Answered unless the `OK` was already passed on.
+                        Ok(()) => unanswered.remove(&key).is_some(),
+                        // Kept, for a late `OK`; unless a refusal was
+                        // already passed on.
+                        Err(_) => unanswered.contains_key(&key),
+                    }
+                };
+                if answered {
+                    let _ = answer_to.send(Answer {
+                        relay,
+                        event: event.id,
+                        kind: event.kind,
+                        result,
+                        refused: false,
+                        after: started.elapsed(),
+                    });
+                }
+            });
+        }
+    }
+
     /// Adds and connects any of `relays` the client doesn't have yet.
     async fn add(&self, relays: &[RelayUrl]) -> anyhow::Result<()> {
-        for relay in relays {
-            if self.client.add_relay(relay).await? {
-                self.client.connect_relay(relay).await?;
-            }
-        }
-        Ok(())
+        add(&self.client, relays).await
     }
 
     /// Publishes an `accepting` status, valid for [`STATUS_VALIDITY`], to
@@ -229,7 +328,61 @@ impl Relays {
         self.publish_first(&event, &relays).await
     }
 
+    /// Shuts the client down in the background, and returns at once. It
+    /// waits for sends still waiting on a relay's `OK` (nostr-sdk holds
+    /// its relays while it waits, up to 10 s), so stopping mustn't.
     pub async fn shutdown(self) {
-        self.client.shutdown().await;
+        tokio::spawn(async move { self.client.shutdown().await });
     }
+}
+
+/// Adds and connects any of `relays` `client` doesn't have yet.
+async fn add(client: &Client, relays: &[RelayUrl]) -> anyhow::Result<()> {
+    for relay in relays {
+        if client.add_relay(relay).await? {
+            client.connect_relay(relay).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The answer a relay's `OK` gives to an event [`Relays::send`] sent, if
+/// it's still waiting for one and this is it. A refusal that may pass on
+/// another try (`auth-required`, which nostr-sdk answers and sends again;
+/// `rate-limited`; `error`) isn't an answer: nostr-sdk's own result, or a
+/// later `OK`, is.
+fn ok_answer(
+    unanswered: &Unanswered,
+    relay: RelayUrl,
+    event: EventId,
+    accepted: bool,
+    message: &str,
+) -> Option<Answer> {
+    if !accepted
+        && matches!(
+            MachineReadablePrefix::parse(message),
+            Some(
+                MachineReadablePrefix::AuthRequired
+                    | MachineReadablePrefix::RateLimited
+                    | MachineReadablePrefix::Error
+            )
+        )
+    {
+        return None;
+    }
+    let key = (event, relay);
+    let (sent, kind) = unanswered.lock().expect("unanswered lock").remove(&key)?;
+    let (event, relay) = key;
+    Some(Answer {
+        relay,
+        event,
+        kind,
+        result: if accepted {
+            Ok(())
+        } else {
+            Err(message.to_owned())
+        },
+        refused: !accepted,
+        after: sent.elapsed(),
+    })
 }
