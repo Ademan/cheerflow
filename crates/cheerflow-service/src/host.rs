@@ -60,13 +60,17 @@ pub const POOL_TARGET: u32 = 1_000;
 pub const POOL_BATCH: u32 = 10;
 
 /// The relays an endpoint lists unless the streamer chooses others
-/// (§3.2): provisional until the Phase 0 relay choice. Each took all four
-/// of Cheerflow's kinds in the 2026-11-12 probe and forwarded requests and
-/// acknowledgements in Phase A (`phase-d-findings.md` D5).
-pub const DEFAULT_RELAYS: [&str; 3] = [
+/// (§3.2): provisional until the Phase 0 relay choice. The first three took
+/// all four of Cheerflow's kinds in the 2026-11-12 probe and forwarded
+/// requests and acknowledgements in Phase A (`phase-d-findings.md` D5).
+/// relay.snort.social took and delivered all four in the 2026-12 probes
+/// (`phase-e-findings.md` E36), and adds a third operator:
+/// nostr.bitcoiner.social and offchain.pub share one.
+pub const DEFAULT_RELAYS: [&str; 4] = [
     "wss://relay.primal.net",
     "wss://nostr.bitcoiner.social",
     "wss://offchain.pub",
+    "wss://relay.snort.social",
 ];
 
 /// The default endpoint's settings before the streamer changes any
