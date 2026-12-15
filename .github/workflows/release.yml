@@ -1,0 +1,131 @@
+# Builds the app's Windows installer (NSIS, per-user) on GitHub's Windows
+# runner. A tag `v<version>` (the app's version) makes a draft release with
+# the installer and its SHA-256, published by hand. Pull requests that change
+# the packaging build it without a release, to check it.
+#
+# On a public repository each installer also gets a build provenance
+# attestation tying it to this workflow and commit; check one with
+# `gh attestation verify <file> --repo <owner>/<repo>`. (Private repositories
+# can't make them without GitHub Enterprise Cloud.)
+#
+# Unsigned for the pilot (phase-e-findings.md E38): SmartScreen warns, and
+# the installer opens after "More info", "Run anyway".
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/actions/**
+      - crates/cheerflow-wallet/Dioxus.toml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # The toolchain development uses; change with ci.yml's.
+  RUST_TOOLCHAIN: "1.98.1"
+  # dx must match the dioxus version in Cargo.lock.
+  DX_VERSION: "0.7.10"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      # GitHub's own actions only, pinned by commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag is the app's version
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cheerflow-wallet/Cargo.toml | head -1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME, but cheerflow-wallet is $version" >&2
+            exit 1
+          fi
+
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+
+      - uses: ./.github/actions/protoc-windows
+
+      - name: Cache dx
+        id: dx
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/dx.exe
+          key: dx-${{ env.DX_VERSION }}-${{ env.RUST_TOOLCHAIN }}-windows
+
+      - name: Install dx
+        if: steps.dx.outputs.cache-hit != 'true'
+        shell: bash
+        run: cargo install dioxus-cli --version "$DX_VERSION" --locked
+
+      # Release builds start clean: no cache of target, so what's built
+      # comes from the checkout and Cargo.lock alone.
+      - name: Bundle
+        shell: bash
+        run: |
+          dx --version
+          dx bundle --package cheerflow-wallet --windows --release \
+            --package-types nsis --out-dir dist
+          ls -l dist
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist -Filter *.exe | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower(), $_.Name
+          } | Out-File -FilePath dist/SHA256SUMS -Encoding ascii
+          Get-Content dist/SHA256SUMS
+
+      - name: Attest build provenance
+        if: ${{ !github.event.repository.private && github.event_name != 'pull_request' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.exe
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: |
+            dist/*.exe
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows
+          path: dist
+
+      # A draft: nothing is public until it's published by hand.
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --draft --verify-tag --title "Cheerflow $GITHUB_REF_NAME"
