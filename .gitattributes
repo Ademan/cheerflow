@@ -1,0 +1,4 @@
+# Every checkout gets LF line endings, Windows included. Test vectors are
+# compared byte for byte, and the overlay's web files are compiled into the
+# binary, so a CRLF checkout would fail tests and build different bytes.
+* text=auto eol=lf
