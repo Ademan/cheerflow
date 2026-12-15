@@ -519,7 +519,14 @@ mod tests {
         found
             .into_iter()
             .map(|path| {
-                let name = path.strip_prefix(dir).unwrap().display().to_string();
+                // With `/` between names, as in the archive, on any platform.
+                let names: Vec<_> = path
+                    .strip_prefix(dir)
+                    .unwrap()
+                    .components()
+                    .map(|name| name.as_os_str().to_str().unwrap())
+                    .collect();
+                let name = names.join("/");
                 (name, fs::read(&path).unwrap())
             })
             .collect()

@@ -4746,7 +4746,8 @@ pub(crate) mod tests {
         assert_eq!(ledger.user_value(BackupFolder).unwrap(), None);
         assert_eq!(ledger.user_value(BackupFolderDeclinedAt).unwrap(), None);
         assert_eq!(ledger.user_value(RestoredAt).unwrap(), None);
-        let folder = PathBuf::from("/media/stick/cheerflow");
+        // Absolute on any platform (`/media/…` has no drive on Windows).
+        let folder = std::env::temp_dir().join("stick").join("cheerflow");
         let before = ledger.backup_changes().unwrap();
         ledger
             .set_user_value(BackupFolder, Some(folder.clone()))
