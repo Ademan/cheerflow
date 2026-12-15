@@ -1,5 +1,17 @@
 [application]
 
 [bundle]
+# Keep these, and the package's name, fixed: the installer finds an earlier
+# install by them, so a change would install a second copy beside the first.
 identifier = "org.cheerflow.wallet"
 publisher = "Cheerflow"
+
+[bundle.windows]
+# Windows 11 and current Windows 10 have WebView2. Where it's missing, the
+# installer downloads Microsoft's bootstrapper then, so the installer
+# carries no copy of it.
+webview_install_mode = { DownloadBootstrapper = { silent = true } }
+
+[bundle.windows.nsis]
+# Into the user's own folder (%LOCALAPPDATA%\Programs): no admin prompt.
+install_mode = "CurrentUser"

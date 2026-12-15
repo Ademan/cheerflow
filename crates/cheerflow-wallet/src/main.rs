@@ -12,6 +12,10 @@
 //!
 //! Usage: `cheerflow-wallet [--datadir DIR] [--regtest] [--spa-url URL]`.
 
+// On Windows a release build opens no console window beside the app's (its
+// output, and `--help`, then go nowhere); a debug build keeps one.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod quit;
 mod review;
 mod service;
