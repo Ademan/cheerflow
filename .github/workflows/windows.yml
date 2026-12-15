@@ -15,6 +15,8 @@ permissions:
 env:
   # The toolchain development uses; change both together.
   RUST_TOOLCHAIN: "1.98.1"
+  PROTOC_VERSION: "36.2"
+  PROTOC_SHA256: "f0c128dc0d8492eceece83bb459a4c0e316764b929ffbf1aa416357fd644edd3"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
@@ -33,6 +35,21 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
           rustc --version
+
+      # Bark's bark-server-rpc compiles its gRPC definitions with protoc. The
+      # official release, checked against the SHA-256 GitHub records for it.
+      - name: Install protoc
+        shell: pwsh
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP "protoc.zip"
+          $dir = Join-Path $env:RUNNER_TEMP "protoc"
+          Invoke-WebRequest -Uri "https://github.com/protocolbuffers/protobuf/releases/download/v$env:PROTOC_VERSION/protoc-$env:PROTOC_VERSION-win64.zip" -OutFile $zip
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          if ($hash -ne $env:PROTOC_SHA256) { throw "protoc.zip: SHA-256 $hash, expected $env:PROTOC_SHA256" }
+          Expand-Archive -Path $zip -DestinationPath $dir
+          $protoc = Join-Path $dir "bin\protoc.exe"
+          "PROTOC=$protoc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $protoc --version
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
