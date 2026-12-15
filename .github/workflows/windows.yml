@@ -65,4 +65,5 @@ jobs:
         run: cargo build --locked --workspace --all-targets --exclude cheerflow-spa --exclude nostr-pow-worker
 
       - name: Test
-        run: cargo test --locked --workspace --exclude cheerflow-spa --exclude nostr-pow-worker
+        # Every crate's failures in one run, not only the first.
+        run: cargo test --locked --no-fail-fast --workspace --exclude cheerflow-spa --exclude nostr-pow-worker
