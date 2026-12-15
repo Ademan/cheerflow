@@ -531,14 +531,17 @@ mod tests {
         assert!(old.exists() && other.exists() && !older.exists());
         assert!(!datadir.join(SNAPSHOT).exists());
         // The snapshot is private while it exists.
-        let probe = datadir.join("probe.sqlite3");
-        ledger.snapshot(&probe).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(&probe).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        fs::remove_file(&probe).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let probe = datadir.join("probe.sqlite3");
+            ledger.snapshot(&probe).unwrap();
+            assert_eq!(
+                fs::metadata(&probe).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            fs::remove_file(&probe).unwrap();
+        }
 
         // It opens, and holds the ledger as it was.
         let opened = backup::open(&taken.files[0], &key(), Network::Regtest).unwrap();

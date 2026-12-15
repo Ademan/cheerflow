@@ -480,6 +480,8 @@ mod tests {
         fs::write(widget.join("sounds/ding.ogg"), [0u8, 1, 2, 255]).unwrap();
         fs::create_dir_all(data.join("overlay/assets")).unwrap();
         fs::write(data.join("overlay/assets/logo.png"), b"png").unwrap();
+        // Making one on Windows needs a privilege, so the check is Unix's.
+        #[cfg(unix)]
         std::os::unix::fs::symlink("/etc/passwd", data.join("overlay/assets/link")).unwrap();
         // Not a backed-up folder.
         fs::create_dir_all(data.join("overlay/other")).unwrap();

@@ -228,16 +228,16 @@ pub async fn recover_with(
     Ok((wallet, status))
 }
 
-/// Writes a file readable only by its owner.
+/// Writes a file readable only by its owner. On Windows a new file takes
+/// its folder's permissions, and the data directory is the user's own.
 fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
 
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
     file.write_all(contents.as_bytes())?;
     Ok(())
 }
@@ -268,7 +268,8 @@ async fn open_mnemonic(
     let db_path = datadir.join(DB_FILE);
     let db: Arc<dyn BarkPersister> = Arc::new(SqliteClient::open(&db_path)?);
     // SQLite creates the file with the default umask; Bark warns unless only
-    // the owner can read it.
+    // the owner can read it. (Bark checks on Unix only.)
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600))?;

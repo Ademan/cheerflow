@@ -1014,7 +1014,9 @@ impl Ledger {
     pub fn open(path: &Path, identity: &Identity) -> anyhow::Result<Ledger> {
         let conn = Connection::open(path)
             .with_context(|| format!("opening the ledger {}", path.display()))?;
-        // As for Bark's database: only the owner may read it.
+        // As for Bark's database: only the owner may read it. On Windows the
+        // file takes the data directory's permissions, the user's own.
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
@@ -1178,13 +1180,14 @@ impl Ledger {
     /// time, compacted and with no `-wal` beside it. Only the owner may read
     /// it, as for the ledger.
     pub fn snapshot(&self, to: &Path) -> anyhow::Result<()> {
-        // `VACUUM INTO` takes an empty file, so it's made first, private.
+        // `VACUUM INTO` takes an empty file, so it's made first, private (on
+        // Windows, with its folder's permissions).
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            options
                 .open(to)
                 .with_context(|| format!("couldn't create {}", to.display()))?;
         }
@@ -3037,6 +3040,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn only_the_owner_can_read_it() {
         use std::os::unix::fs::PermissionsExt;
 

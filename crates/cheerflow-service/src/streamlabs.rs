@@ -111,19 +111,17 @@ impl Account {
         }
     }
 
-    /// Writes the account, readable only by its owner, replacing any
-    /// earlier one at once.
+    /// Writes the account, readable only by its owner (on Windows, with its
+    /// folder's permissions), replacing any earlier one at once.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
 
         let temporary = path.with_extension("json.new");
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temporary)?;
         file.write_all(self.to_json().as_bytes())?;
         file.sync_all()?;
         std::fs::rename(&temporary, path)?;
