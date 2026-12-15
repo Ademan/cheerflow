@@ -1,0 +1,23 @@
+# Bark's bark-server-rpc compiles its gRPC definitions with protoc, which
+# GitHub's Windows runners don't have. Installs the official protobuf
+# release, checked against the SHA-256 GitHub recorded for it on upload, and
+# points PROTOC at it.
+name: Install protoc (Windows)
+description: The official protobuf release for win64, pinned by SHA-256
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      env:
+        PROTOC_VERSION: "36.2"
+        PROTOC_SHA256: "f0c128dc0d8492eceece83bb459a4c0e316764b929ffbf1aa416357fd644edd3"
+      run: |
+        $zip = Join-Path $env:RUNNER_TEMP "protoc.zip"
+        $dir = Join-Path $env:RUNNER_TEMP "protoc"
+        Invoke-WebRequest -Uri "https://github.com/protocolbuffers/protobuf/releases/download/v$env:PROTOC_VERSION/protoc-$env:PROTOC_VERSION-win64.zip" -OutFile $zip
+        $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+        if ($hash -ne $env:PROTOC_SHA256) { throw "protoc.zip: SHA-256 $hash, expected $env:PROTOC_SHA256" }
+        Expand-Archive -Path $zip -DestinationPath $dir
+        $protoc = Join-Path $dir "bin\protoc.exe"
+        "PROTOC=$protoc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        & $protoc --version
