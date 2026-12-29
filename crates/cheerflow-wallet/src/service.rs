@@ -215,11 +215,10 @@ async fn run(
     requests: &mut mpsc::UnboundedReceiver<Request>,
     updates: mpsc::UnboundedSender<Update>,
 ) -> anyhow::Result<Next> {
-    let datadir = &options.datadir;
     let _ = updates.send(Update::Opening);
     let mut retry = CREATE_RETRY;
     let opened = loop {
-        match host::open(datadir, &options.setup, true).await {
+        match host::open(&options.datadir, &options.setup, true).await {
             Ok(opened) => {
                 if retry != CREATE_RETRY {
                     let _ = updates.send(Update::Opening);
@@ -236,6 +235,8 @@ async fn run(
             Err(error) => return Err(error),
         }
     };
+    // The live wallet's folder, not necessarily the data directory itself.
+    let datadir = &opened.datadir.clone();
     let mut service = opened.service;
     let keys = opened.keys;
     let _ = updates.send(Update::Restored(
@@ -285,7 +286,7 @@ async fn run(
     loop {
         let ended = run_session(
             session,
-            (options, &store, &overlay),
+            (options, datadir, &store, &overlay),
             &mut events,
             requests,
             &updates,
@@ -380,12 +381,11 @@ struct Restart {
 /// it until it ends.
 async fn run_session(
     session: Session,
-    (options, store, overlay): (&Options, &Store, &Overlay),
+    (options, datadir, store, overlay): (&Options, &Path, &Store, &Overlay),
     events: &mut mpsc::Receiver<OverlayEvent>,
     requests: &mut mpsc::UnboundedReceiver<Request>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> anyhow::Result<Ended> {
-    let datadir = &options.datadir;
     let Session {
         mut service,
         keys,
@@ -467,7 +467,8 @@ async fn run_session(
         store,
         overlay,
         risk: options.risk.clone(),
-        datadir: datadir.clone(),
+        datadir: datadir.to_owned(),
+        base: options.datadir.clone(),
         setup: options.setup.clone(),
         late_answers: published.late,
     };
@@ -511,7 +512,10 @@ struct Parts<'a> {
     store: &'a Store,
     overlay: &'a Overlay,
     risk: Arc<Mutex<Risk>>,
+    /// The live wallet's folder.
     datadir: PathBuf,
+    /// The data directory, which restores are made beside.
+    base: PathBuf,
     setup: Setup,
     /// The slower relays' answers to the endpoint published at start.
     late_answers: mpsc::UnboundedReceiver<host::LateAnswer>,
@@ -538,8 +542,9 @@ enum Exit {
     Restart(Vec<RelayUrl>),
     /// Quit asked to wait until nothing was pending, and nothing is.
     QuitDone,
-    /// A restore is prepared, to put in place of this wallet.
-    Replace,
+    /// A restore is prepared in this folder, to put in place of this
+    /// wallet.
+    Replace(PathBuf),
 }
 
 /// Runs the loop, passing the window's requests on and its reports back,
@@ -591,6 +596,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
     };
     let (store, overlay) = (parts.store, parts.overlay);
     let datadir = parts.datadir;
+    let base = parts.base;
     let setup = parts.setup;
     let risk = parts.risk;
     // A restore being prepared, and one prepared whose recovery was
@@ -632,7 +638,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
             result = finished(&mut preparing) => {
                 preparing = None;
                 match result {
-                    Ok(done) if done.recovery.complete() => break Exit::Replace,
+                    Ok(done) if done.recovery.complete() => break Exit::Replace(done.dir),
                     Ok(done) => {
                         let _ = updates.send(Update::Restore(incomplete(&done)));
                         prepared = Some(done);
@@ -800,7 +806,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                     match ask_replaceable(&commands).await {
                         Ok(Ok(())) => {
                             let _ = updates.send(Update::Restore(Restore::InProgress));
-                            preparing = Some(Box::pin(prepare(datadir.clone(), setup.clone(), words, file)));
+                            preparing = Some(Box::pin(prepare(base.clone(), setup.clone(), words, file)));
                         }
                         Ok(Err(why)) => {
                             let _ = updates.send(refused(why));
@@ -812,8 +818,11 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                 }
                 // Already preparing one.
                 Some(Request::Restore { .. }) => {}
-                Some(Request::RestoreAnyway) if prepared.is_some() => break Exit::Replace,
-                Some(Request::RestoreAnyway) => {}
+                Some(Request::RestoreAnyway) => {
+                    if let Some(done) = prepared.take() {
+                        break Exit::Replace(done.dir);
+                    }
+                }
                 Some(Request::SetBackupFolder(folder)) => {
                     let set = match &folder {
                         Some(folder) => usable_folder(folder),
@@ -870,10 +879,13 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
     // Nobody waits on the window's side: once stopped, this thread exits
     // the process.
     let exit_process = matches!(exit, Exit::QuitDone);
-    let replace = matches!(exit, Exit::Replace);
+    let replace = match &exit {
+        Exit::Replace(dir) => Some(dir.clone()),
+        _ => None,
+    };
     let finished = match &exit {
         Exit::Ended(_) => None,
-        Exit::Quit(_) | Exit::Restart(_) | Exit::QuitDone | Exit::Replace => {
+        Exit::Quit(_) | Exit::Restart(_) | Exit::QuitDone | Exit::Replace(_) => {
             let _ = commands.send(Command::Shutdown).await;
             Some(tokio::time::timeout(STOP_TIMEOUT, &mut running).await)
         }
@@ -883,8 +895,8 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
         (Exit::Quit(done), Some(Ok(finished))) => (finished, done, None),
         (Exit::QuitDone, Some(Ok(finished))) => (finished, None, None),
         (Exit::QuitDone, _) => anyhow::bail!("the service didn't stop in time"),
-        (Exit::Replace, Some(Ok(finished))) => (finished, None, None),
-        (Exit::Replace, _) => anyhow::bail!("the service didn't stop in time to restore"),
+        (Exit::Replace(_), Some(Ok(finished))) => (finished, None, None),
+        (Exit::Replace(_), _) => anyhow::bail!("the service didn't stop in time to restore"),
         (Exit::Restart(relays), Some(Ok(finished))) => (finished, None, Some(relays)),
         (Exit::Quit(done), _) => {
             if let Some(done) = done {
@@ -910,8 +922,8 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
             return Err(error);
         }
     };
-    if replace {
-        return replace_wallet(stopped, &datadir, updates).await;
+    if let Some(prepared) = replace {
+        return replace_wallet(stopped, &base, &prepared, updates).await;
     }
     if let Some(relays) = restart {
         let _ = updates.send(Update::Restarting);
@@ -948,16 +960,16 @@ async fn finished(preparing: &mut Option<Preparing>) -> Result<Prepared, String>
     }
 }
 
-/// Prepares a restore of `datadir` (`restore-proposal.md` §2, steps 1–5),
-/// or says why it failed, for the streamer.
+/// Prepares a restore for the data directory `base` (`restore-proposal.md`
+/// §2, steps 1–5), or says why it failed, for the streamer.
 async fn prepare(
-    datadir: PathBuf,
+    base: PathBuf,
     setup: Setup,
     words: String,
     file: PathBuf,
 ) -> Result<Prepared, String> {
     let mnemonic = restore::parse_words(&words).map_err(|error| error.to_string())?;
-    restore::prepare(&datadir, &setup, &mnemonic, &file)
+    restore::prepare(&base, &setup, &mnemonic, &file)
         .await
         .map_err(|error| error.to_string())
 }
@@ -978,12 +990,14 @@ fn incomplete(prepared: &Prepared) -> Restore {
     }
 }
 
-/// Puts the prepared restore in place of the stopped wallet, if it still
-/// has never received anything (`restore-proposal.md` §2a). Either way,
-/// everything then starts again: on the restored wallet, or the same one.
+/// Makes the restore prepared in `prepared` the live wallet in place of the
+/// stopped one, if that still has never received anything
+/// (`restore-proposal.md` §2a). Either way, everything then starts again:
+/// on the restored wallet, or the same one.
 async fn replace_wallet(
     stopped: run::Stopped,
-    datadir: &Path,
+    base: &Path,
+    prepared: &Path,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> anyhow::Result<Ended> {
     let _ = updates.send(Update::Opening);
@@ -993,7 +1007,7 @@ async fn replace_wallet(
     let restore = match restore::check_replaceable(&stopped.service).await? {
         Ok(replaceable) => {
             drop(stopped);
-            match restore::install(datadir, Some(replaceable)) {
+            match restore::install(base, prepared, Some(replaceable)) {
                 Ok(installed) => Restore::Done {
                     replaced: installed.replaced.map(|dir| dir.display().to_string()),
                 },
