@@ -85,10 +85,14 @@ pub fn profile(network: Network) -> anyhow::Result<Profile> {
     })
 }
 
-/// The platform's per-user data directory (e.g. `$XDG_DATA_HOME` on Linux),
-/// then `cheerflow/<network>`.
+/// The platform's per-user local data directory, then
+/// `cheerflow/<network>`: `%LOCALAPPDATA%` on Windows, not the roaming
+/// `%APPDATA%`, which a roaming profile copies to other computers, so two
+/// of them could run the same wallet; `$XDG_DATA_HOME` on Linux;
+/// `~/Library/Application Support` on macOS.
 pub fn default_datadir(network: Network) -> anyhow::Result<PathBuf> {
-    let data = dirs::data_dir().context("no data directory for this platform; pass --datadir")?;
+    let data =
+        dirs::data_local_dir().context("no data directory for this platform; pass --datadir")?;
     Ok(data.join("cheerflow").join(network.to_string()))
 }
 
