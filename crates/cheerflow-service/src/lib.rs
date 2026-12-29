@@ -18,6 +18,7 @@ pub mod relay;
 pub mod restore;
 pub mod review;
 pub mod run;
+pub mod send;
 pub mod sessions;
 pub mod sink;
 pub mod startup;

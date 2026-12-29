@@ -2654,3 +2654,121 @@ async fn a_stalled_recovery_is_reported_until_it_finishes() {
     );
     service.wallet.stop_daemon_wait().await.unwrap();
 }
+
+/// Runs one of the stack's commands and returns what it printed.
+fn script_output(args: &[&str]) -> String {
+    let output = script(args).output().unwrap();
+    assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// The streamer's sends: over Ark to another wallet, by Lightning to the
+/// payer's node and on-chain to the miner, each worked out first, then
+/// made; and what's refused before anything is sent.
+#[test]
+#[ignore = "needs the regtest stack"]
+fn sends_funds_out() {
+    // Polling Bark's payments takes more than the 2 MiB a thread gets by
+    // default, in a debug build; the app gives its service threads
+    // SERVICE_STACK too.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(8 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async { tokio::spawn(sends_funds_out_inner()).await.unwrap() });
+}
+
+async fn sends_funds_out_inner() {
+    use cheerflow_service::send::{self, Kind};
+
+    let dir = TempDir::new("send");
+    let wallet = in_turn(Box::pin(wallet::create_with(&dir.0.join("from"), &setup())))
+        .await
+        .unwrap();
+    let other = in_turn(Box::pin(wallet::create_with(&dir.0.join("to"), &setup())))
+        .await
+        .unwrap();
+
+    // Funds: by Ark, and by Lightning, which also gives the Ark server's
+    // node the liquidity to pay out by Lightning: its channel to the payer
+    // has a 500,000 sat reserve, which it must hold more than to pay.
+    let address = wallet.new_address().await.unwrap().to_string();
+    pay_ark(&address, 100_000);
+    let invoice = wallet
+        .bolt11_invoice(Amount::from_sat(600_000), Some("funds".to_owned()), None)
+        .await
+        .unwrap();
+    let mut payer = script(&["pay-invoice", &invoice.to_string()])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    while wallet.balance().await.unwrap().spendable.to_sat() < 700_000 {
+        assert!(Instant::now() < deadline, "not funded in time");
+        wallet.sync().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(payer.wait().unwrap().success());
+
+    // Refused, sending nothing.
+    let refused = |error: &anyhow::Error| format!("{error:#}");
+    let too_much = send::quote(&wallet, &other.new_address().await.unwrap().to_string(), Some(10_000_000))
+        .await
+        .unwrap_err();
+    assert!(refused(&too_much).contains("can be spent now"));
+    let no_amount = send::quote(&wallet, &other.new_address().await.unwrap().to_string(), None)
+        .await
+        .unwrap_err();
+    assert!(refused(&no_amount).contains("Type the amount"));
+    // A mainnet address (BIP 173's example).
+    let mainnet = send::quote(&wallet, "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", Some(1_000))
+        .await
+        .unwrap_err();
+    assert!(refused(&mainnet).contains("another network"), "{mainnet:?}");
+    let lightning_address = send::quote(&wallet, "someone@example.com", Some(1_000)).await;
+    assert!(lightning_address.is_err(), "{lightning_address:?}");
+    let invoice = script_output(&["ln-payer", "invoice", "20000sat", &format!("send-{}", std::process::id()), "cheerflow send test"]);
+    let bolt11 = serde_json::from_str::<serde_json::Value>(&invoice).unwrap()["bolt11"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mismatch = send::quote(&wallet, &bolt11, Some(1_000)).await.unwrap_err();
+    assert!(refused(&mismatch).contains("asks for 20000 sats"), "{mismatch:?}");
+    assert_eq!(wallet.balance().await.unwrap().spendable.to_sat(), 700_000);
+
+    // Ark.
+    let to = other.new_address().await.unwrap().to_string();
+    let quote = send::quote(&wallet, &to, Some(30_000)).await.unwrap();
+    assert_eq!((quote.kind, quote.amount, quote.destination.as_str()), (Kind::Ark, 30_000, to.as_str()));
+    send::send(&wallet, &quote).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while other.balance().await.unwrap().spendable.to_sat() < 30_000 {
+        assert!(Instant::now() < deadline, "the Ark payment didn't arrive");
+        other.sync().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+
+    // Lightning, the amount from the invoice; the same amount typed is fine.
+    let quote = send::quote(&wallet, &bolt11, None).await.unwrap();
+    assert_eq!((quote.kind, quote.amount), (Kind::Lightning, 20_000));
+    assert_eq!(send::quote(&wallet, &bolt11, Some(20_000)).await.unwrap(), quote);
+    let sent = send::send(&wallet, &quote).await.unwrap();
+    assert_eq!(sent.reference.len(), 64, "a payment hash: {sent:?}");
+    let paid = script_output(&["ln-payer", "listinvoices", &format!("send-{}", std::process::id())]);
+    assert!(paid.contains("\"status\": \"paid\""), "{paid}");
+
+    // On-chain, as a BIP 321 URI with its own amount, the address where
+    // wallets put it (which Bark 0.9 doesn't read itself).
+    let onchain = script_output(&["bitcoin-cli", "-rpcwallet=miner", "getnewaddress"]);
+    let uri = format!("bitcoin:{onchain}?amount=0.0004&label=savings");
+    let quote = send::quote(&wallet, &uri, None).await.unwrap();
+    assert_eq!((quote.kind, quote.amount, quote.note.as_deref()), (Kind::Onchain, 40_000, Some("savings")));
+    assert!(quote.fee > 0, "an on-chain fee: {quote:?}");
+    let sent = send::send(&wallet, &quote).await.unwrap();
+    assert_eq!(sent.reference.len(), 64, "a txid: {sent:?}");
+    let left = wallet.balance().await.unwrap();
+    eprintln!("left after sending: {left:?}");
+    assert!(left.spendable.to_sat() <= 700_000 - 30_000 - 20_000 - 40_000);
+}

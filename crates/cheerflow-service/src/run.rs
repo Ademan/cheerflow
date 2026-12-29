@@ -105,6 +105,29 @@ pub enum Command {
     /// A relay's answer to an endpoint published before the loop started,
     /// after publishing it returned ([`host::forward_late`]).
     EndpointAnswered(host::LateAnswer),
+    /// Answer with the wallet, for the streamer's own sends
+    /// ([`crate::send`]), made beside the loop so a slow Lightning payment
+    /// doesn't hold it up. Nothing reachable from the endpoint sends this.
+    Wallet(WalletReply),
+    /// Log a send the streamer made, or one that failed, in the ledger.
+    Sent(SendLog),
+}
+
+/// Where [`Command::Wallet`] answers. (Bark's wallet isn't `Debug`.)
+pub struct WalletReply(pub oneshot::Sender<bark::Wallet>);
+
+impl std::fmt::Debug for WalletReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WalletReply")
+    }
+}
+
+/// What [`Command::Sent`] logs.
+#[derive(Clone, Debug)]
+pub struct SendLog {
+    pub quote: crate::send::Quote,
+    /// What happened: the payment, or why it failed.
+    pub result: Result<crate::send::Sent, String>,
 }
 
 /// What [`Command::Stream`] says happened.
@@ -433,6 +456,29 @@ pub async fn run(
                     let _ = reply.send(runner.balance().await);
                 }
                 Some(Command::EndpointAnswered(late)) => runner.endpoint_answered(late),
+                Some(Command::Wallet(WalletReply(reply))) => {
+                    let _ = reply.send(runner.service.wallet.clone());
+                }
+                Some(Command::Sent(SendLog { quote, result })) => {
+                    let detail = json!({
+                        "kind": quote.kind.to_string(),
+                        "destination": quote.destination,
+                        "amount": quote.amount,
+                        "fee": quote.fee,
+                    });
+                    match result {
+                        Ok(sent) => {
+                            let mut detail = detail;
+                            detail["reference"] = json!(sent.reference);
+                            runner.log("sent", detail);
+                        }
+                        Err(error) => {
+                            let mut detail = detail;
+                            detail["error"] = json!(error);
+                            runner.log("send_failed", detail);
+                        }
+                    }
+                }
                 Some(Command::Stream(command)) => match runner.stream(command).await {
                     Ok(happened) => runner.report_stream(happened),
                     Err(error) => runner.fail("stream", error),
