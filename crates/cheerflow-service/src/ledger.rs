@@ -27,7 +27,7 @@ use crate::delivery::{self, Undelivered};
 use crate::instrument::Admission;
 
 /// The schema this code writes. Stored in SQLite's `user_version`.
-const SCHEMA_VERSION: i64 = 18;
+const SCHEMA_VERSION: i64 = 19;
 
 const SCHEMA: &str = "
 -- Identity of this ledger, checked on every start.
@@ -682,6 +682,12 @@ ALTER TABLE stream_sessions ADD COLUMN previous_ended_by TEXT
 ";
 
 /// Schema version 18: delivering acknowledgements to each relay.
+/// Schema version 19: the streamer's word filter (`crate::filter`), one
+/// entry per line; NULL is the built-in list.
+const WORD_FILTER: &str = "
+ALTER TABLE app_settings ADD COLUMN blocked_words TEXT;
+";
+
 const RELAY_DELIVERY: &str = "
 -- An acknowledgement's signed wrap, stored before it's first sent: every
 -- resend is the same event, so a relay that has it already says so rather
@@ -1054,6 +1060,7 @@ impl Ledger {
                 tx.execute_batch(STREAM_SESSIONS)?;
                 tx.execute_batch(CONTINUED_SESSIONS)?;
                 tx.execute_batch(RELAY_DELIVERY)?;
+                tx.execute_batch(WORD_FILTER)?;
                 for (key, value) in identity.entries() {
                     tx.execute(
                         "INSERT INTO meta (key, value) VALUES (?1, ?2)",
@@ -1122,6 +1129,9 @@ impl Ledger {
                     }
                     if version < 18 {
                         tx.execute_batch(RELAY_DELIVERY)?;
+                    }
+                    if version < 19 {
+                        tx.execute_batch(WORD_FILTER)?;
                     }
                     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
                     tx.commit()?;
@@ -2988,7 +2998,8 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::user_value::{
-        AcceptOnStreamStart, BackupFolder, BackupFolderDeclinedAt, RestoredAt, SessionsFollowObs,
+        AcceptOnStreamStart, BackupFolder, BackupFolderDeclinedAt, BlockedWords, RestoredAt,
+        SessionsFollowObs,
     };
 
     /// A ledger file in a fresh temporary directory, removed on drop.
@@ -4484,6 +4495,7 @@ pub(crate) mod tests {
             currency: None,
             alert_age: delivery::ALERT_AGE,
             salt: [9; 32],
+            blocked: crate::filter::Blocked::default(),
         }
     }
 
@@ -4575,6 +4587,26 @@ pub(crate) mod tests {
          ALTER TABLE app_setup DROP COLUMN backup_folder_declined_at;
          ALTER TABLE app_setup DROP COLUMN restored_at;";
 
+    /// Undoes schema version 19.
+    const UNDO_WORD_FILTER: &str = "ALTER TABLE app_settings DROP COLUMN blocked_words;";
+
+    /// A version 18 ledger starts with the built-in word filter.
+    #[test]
+    fn migrates_a_version_18_ledger() {
+        let temp = TempLedger::new("migrate-18");
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger
+            .conn
+            .execute_batch(&format!("{UNDO_WORD_FILTER} PRAGMA user_version = 18;"))
+            .unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        assert_eq!(
+            ledger.user_value(BlockedWords).unwrap(),
+            crate::filter::built_in()
+        );
+    }
+
     /// Undoes schema version 18.
     const UNDO_RELAY_DELIVERY: &str = "DROP TABLE outbox_relays;
          ALTER TABLE outbox DROP COLUMN wrap;";
@@ -4587,7 +4619,9 @@ pub(crate) mod tests {
         invoiced(&mut ledger);
         ledger
             .conn
-            .execute_batch(&format!("{UNDO_RELAY_DELIVERY} PRAGMA user_version = 17;"))
+            .execute_batch(&format!(
+                "{UNDO_WORD_FILTER} {UNDO_RELAY_DELIVERY} PRAGMA user_version = 17;"
+            ))
             .unwrap();
         drop(ledger);
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
@@ -4617,6 +4651,7 @@ pub(crate) mod tests {
         ledger
             .end_session(Timestamp::from_secs(NOW + 60), SessionBy::Obs)
             .unwrap();
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -4641,6 +4676,7 @@ pub(crate) mod tests {
     fn migrates_a_version_15_ledger() {
         let temp = TempLedger::new("migrate-15");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -4734,6 +4770,7 @@ pub(crate) mod tests {
     fn migrates_a_version_14_ledger() {
         let temp = TempLedger::new("migrate-14");
         let mut ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -4767,6 +4804,7 @@ pub(crate) mod tests {
         let temp = TempLedger::new("migrate-13");
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -4797,6 +4835,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         add_instance(&ledger, "kept");
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -4836,6 +4875,7 @@ pub(crate) mod tests {
         );
         ledger.record_movement(&paid, LATER).unwrap();
         assert_eq!(ledger.credit(LATER).unwrap().len(), 1);
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -4885,6 +4925,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -4924,6 +4965,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -4951,6 +4993,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -4971,6 +5014,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -4993,6 +5037,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -5019,6 +5064,7 @@ pub(crate) mod tests {
         undo_backups(&ledger);
         invoiced(&mut ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -5050,6 +5096,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -5079,6 +5126,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -5105,6 +5153,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -5124,6 +5173,7 @@ pub(crate) mod tests {
         let ledger = Ledger::open(&temp.path(), &identity()).unwrap();
         undo_backups(&ledger);
         undo_cheers(&ledger);
+        ledger.conn.execute_batch(UNDO_WORD_FILTER).unwrap();
         ledger.conn.execute_batch(UNDO_RELAY_DELIVERY).unwrap();
         ledger
             .conn
@@ -5500,6 +5550,7 @@ pub(crate) mod tests {
             currency: currency.map(|code| Currency::from_code(code).unwrap()),
             alert_age: delivery::ALERT_AGE,
             salt: [9; 32],
+            blocked: crate::filter::Blocked::default(),
         }
     }
 
@@ -5519,6 +5570,27 @@ pub(crate) mod tests {
         );
         ledger.record_movement(&ark, at).unwrap();
         ledger.credit(at).unwrap();
+    }
+
+    #[test]
+    fn the_feed_hides_blocked_words() {
+        use crate::overlay::store::Store;
+
+        let temp = TempLedger::new("feed-blocked");
+        let mut ledger = with_pool(&temp);
+        let min_sats = [(Method::Ark, Sats::new(3000).unwrap())];
+        invoiced_with_min(&mut ledger, &min_sats);
+        ark_payment(&mut ledger, 1, 4000, LATER);
+        let settings = delivery::Settings {
+            blocked: crate::filter::Blocked::new(vec!["gm".to_owned()]),
+            ..overlay_settings(None)
+        };
+        ledger.prepare_feed(&settings, None, LATER, 60).unwrap();
+        let page = Store::open(&temp.path())
+            .unwrap()
+            .feed(None, None, 100)
+            .unwrap();
+        assert_eq!(page.cheers[0]["message"], "**");
     }
 
     #[test]

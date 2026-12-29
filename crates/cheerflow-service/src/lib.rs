@@ -3,6 +3,7 @@ pub mod backups;
 pub mod credit;
 pub mod delivery;
 pub mod endpoints;
+pub mod filter;
 pub mod host;
 pub mod instrument;
 pub mod keys;

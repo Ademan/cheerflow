@@ -28,6 +28,8 @@ pub struct Settings {
     pub alert_age: u64,
     /// Salts the donor identifier (`cheerflow-wallet.md` §3.1, role `2'`).
     pub salt: [u8; 32],
+    /// The words hidden in names and messages ([`crate::filter`]).
+    pub blocked: crate::filter::Blocked,
 }
 
 /// A credit with no delivery yet, and what deciding about it needs.
@@ -241,6 +243,7 @@ pub(crate) mod tests {
             currency: Some(currency("EUR")),
             alert_age: ALERT_AGE,
             salt: [7; 32],
+            blocked: crate::filter::Blocked::default(),
         }
     }
 

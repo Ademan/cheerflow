@@ -234,8 +234,8 @@ fn request_info(
         received_at,
         expires_at: expires_at + grace,
         invoiced_sats,
-        name: request.name,
-        message: request.message,
+        name: request.name.map(|name| settings.blocked.mask(&name)),
+        message: settings.blocked.mask(&request.message),
         payer: request.payer,
         requested: Amount::parse(&amount, &denomination)?,
     })

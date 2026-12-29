@@ -1,0 +1,53 @@
+# The words Cheerflow hides in cheer names and messages until the streamer
+# edits the list (Settings, Word filter), which they may, adding or removing
+# any: what a platform allows differs.
+#
+# One word per line, matched whole and ignoring case. A word ending in `*`
+# also matches any word it begins: `fagg*` matches "faggots". Lines
+# starting with `#` are comments.
+#
+# Slurs only, for now: profanity is the streamer's to add.
+
+# Race and ethnicity
+beaner
+beaners
+chink
+chinks
+coon
+coons
+golliwog*
+gook
+gooks
+jigaboo*
+kike
+kikes
+nigga*
+niggaz
+nigger*
+paki
+pakis
+raghead*
+sandnigger*
+spic
+spics
+towelhead*
+wetback*
+zipperhead*
+
+# Sexuality and gender
+dyke
+dykes
+fag
+fagg*
+fags
+shemale*
+trannies
+tranny
+
+# Disability
+retard
+retarded
+retards
+
+# Harassment
+kys

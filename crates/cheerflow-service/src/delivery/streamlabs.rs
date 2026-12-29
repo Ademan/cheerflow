@@ -96,10 +96,15 @@ pub fn decide(
     let (name, message, alert, reason) = match classified.suggest {
         Suggest::None => (ANONYMOUS.to_owned(), String::new(), false, "below_min"),
         suggest => {
-            let name = donor_name(u.name.as_deref());
+            let name = donor_name(
+                u.name
+                    .as_deref()
+                    .map(|name| settings.blocked.mask(name))
+                    .as_deref(),
+            );
             let with_message = suggest == Suggest::Alert;
             let message = if with_message {
-                truncate(&u.message, MESSAGE_MAX)
+                truncate(&settings.blocked.mask(&u.message), MESSAGE_MAX)
             } else {
                 String::new()
             };
@@ -211,6 +216,22 @@ mod tests {
         assert!(donation.alert);
         assert_eq!(donation.rate, None);
         assert_eq!(donation.identifier, identifier(&[7; 32], &payer()));
+    }
+
+    #[test]
+    fn blocked_words_are_hidden_in_the_name_and_message() {
+        let mut u = undelivered(5_000, 5_000, ReceiptStatus::Accepted, true);
+        u.name = Some("Darn viewer".to_owned());
+        u.message = "hello, darn you".to_owned();
+        let settings = Settings {
+            blocked: crate::filter::Blocked::new(vec!["darn".to_owned()]),
+            ..settings()
+        };
+        let donation = post(decide(&u, &settings, None, now()));
+        assert_eq!(
+            (donation.name.as_str(), donation.message.as_str()),
+            ("**** viewer", "hello, **** you")
+        );
     }
 
     #[test]

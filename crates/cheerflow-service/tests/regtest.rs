@@ -1299,6 +1299,7 @@ async fn quitting_doesnt_wait_for_the_outbox() {
             currency: None,
             alert_age: ALERT_AGE,
             salt: [5; 32],
+            blocked: cheerflow_service::filter::Blocked::default(),
         },
     };
     let running = tokio::spawn(run::run(
@@ -1630,6 +1631,8 @@ async fn the_service_runs() {
 
     let (commands, command_receiver) = tokio::sync::mpsc::channel(8);
     let (report_sender, mut reports) = tokio::sync::mpsc::channel(256);
+    // The word filter hides "two", on the overlay and at the sink.
+    let blocked = cheerflow_service::filter::Blocked::new(vec!["two".to_owned()]);
     let sink = Arc::new(MockSink::new());
     let delivery = Delivery {
         sink: sink.clone(),
@@ -1637,6 +1640,7 @@ async fn the_service_runs() {
             currency: None,
             alert_age: ALERT_AGE,
             salt: [5; 32],
+            blocked: blocked.clone(),
         },
     };
     let (feeder, receivers) = cheerflow_service::overlay::Feeder::new(
@@ -1644,6 +1648,7 @@ async fn the_service_runs() {
             currency: Some(cheerflow_proto::currency::Currency::from_code("USD").unwrap()),
             alert_age: ALERT_AGE,
             salt: [5; 32],
+            blocked: blocked.clone(),
         },
         0,
     );
@@ -1760,7 +1765,7 @@ async fn the_service_runs() {
     let page = store.feed(None, None, 10).unwrap();
     assert_eq!(page.cheers.len(), 1);
     let cheer = &page.cheers[0];
-    assert_eq!(cheer["message"], "line one\nline two");
+    assert_eq!(cheer["message"], "line one\nline ***");
     let fed = cheer["sats"].as_u64().unwrap();
     assert!(fed > 0 && fed <= 21_000);
     let paid: u64 = cheer["payments"]
@@ -1795,7 +1800,7 @@ async fn the_service_runs() {
     assert_eq!(first.currency.code(), "USD");
     assert_eq!(
         (first.name.as_str(), first.message.as_str()),
-        ("Anonymous", "line one\nline two")
+        ("Anonymous", "line one\nline ***")
     );
     assert_eq!(first.identifier, identifier(&[5; 32], &payer.public_key()));
 
@@ -2005,6 +2010,7 @@ async fn a_payer_cheers_from_a_link() {
             currency: None,
             alert_age: ALERT_AGE,
             salt: [5; 32],
+            blocked: cheerflow_service::filter::Blocked::default(),
         },
     };
     let running = tokio::spawn(run::run(
@@ -2273,6 +2279,7 @@ async fn refreshes_out_of_round_funds_on_pause() {
             currency: None,
             alert_age: ALERT_AGE,
             salt: [5; 32],
+            blocked: cheerflow_service::filter::Blocked::default(),
         },
     };
     let running = tokio::spawn(run::run(
@@ -2609,6 +2616,7 @@ async fn a_stalled_recovery_is_reported_until_it_finishes() {
             currency: None,
             alert_age: ALERT_AGE,
             salt: [5; 32],
+            blocked: cheerflow_service::filter::Blocked::default(),
         },
     };
     let running = tokio::spawn(run::run(

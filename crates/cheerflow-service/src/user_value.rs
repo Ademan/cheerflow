@@ -70,6 +70,10 @@ pub struct SessionsFollowObs;
 /// Whether a stream starting accepts cheers; on unless set.
 pub struct AcceptOnStreamStart;
 
+/// The words hidden in cheer names and messages on stream
+/// ([`crate::filter`]); [`crate::filter::built_in`] unless set.
+pub struct BlockedWords;
+
 /// A unit for the balance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BalanceUnit {
@@ -89,6 +93,32 @@ impl sealed::Sealed for BackupFolderDeclinedAt {}
 impl sealed::Sealed for RestoredAt {}
 impl sealed::Sealed for SessionsFollowObs {}
 impl sealed::Sealed for AcceptOnStreamStart {}
+impl sealed::Sealed for BlockedWords {}
+
+impl UserValue for BlockedWords {
+    type Value = Vec<String>;
+
+    fn read(ledger: &Ledger) -> anyhow::Result<Self::Value> {
+        let words: Option<String> =
+            ledger
+                .conn
+                .query_row("SELECT blocked_words FROM app_settings", [], |row| {
+                    row.get(0)
+                })?;
+        Ok(words.map_or_else(crate::filter::built_in, |words| {
+            crate::filter::parse(&words)
+        }))
+    }
+
+    fn write(ledger: &mut Ledger, value: &Self::Value) -> anyhow::Result<()> {
+        // Through `parse`, so what's stored reads back the same.
+        let words = crate::filter::parse(&value.join("\n")).join("\n");
+        ledger
+            .conn
+            .execute("UPDATE app_settings SET blocked_words = ?1", params![words])?;
+        Ok(())
+    }
+}
 
 impl UserValue for SessionsFollowObs {
     type Value = bool;
@@ -349,6 +379,28 @@ mod tests {
             .set_user_value(BalanceFirst, BalanceUnit::Local)
             .unwrap();
         assert_eq!(ledger.user_value(BalanceFirst).unwrap(), BalanceUnit::Local);
+    }
+
+    #[test]
+    fn blocked_words_are_the_built_in_list_until_set() {
+        let temp = TempLedger::new("blocked-words");
+        let mut ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        let built_in = crate::filter::built_in();
+        assert_eq!(ledger.user_value(BlockedWords).unwrap(), built_in);
+        // Fewer, and one more.
+        let mut fewer = built_in[2..].to_vec();
+        fewer.push("Darn".to_owned());
+        ledger.set_user_value(BlockedWords, fewer.clone()).unwrap();
+        drop(ledger);
+        let mut ledger = Ledger::open(&temp.path(), &identity()).unwrap();
+        fewer.last_mut().unwrap().make_ascii_lowercase();
+        assert_eq!(ledger.user_value(BlockedWords).unwrap(), fewer);
+        // None at all stays none, not the built-in list.
+        ledger.set_user_value(BlockedWords, Vec::new()).unwrap();
+        assert_eq!(
+            ledger.user_value(BlockedWords).unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
