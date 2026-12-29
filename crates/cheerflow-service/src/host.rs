@@ -37,7 +37,7 @@ use crate::restore;
 use crate::run::{self, Command, Report};
 use crate::sink::{Delivery, Sink};
 use crate::startup::{self, LEDGER_FILE, Repairs, Service};
-use crate::wallet::{self, Setup};
+use crate::wallet::{self, Found, Setup};
 
 /// The installation's account and its service key's rotation: always the
 /// first until restores look for theirs (`cheerflow-wallet.md` §3.1).
@@ -103,14 +103,22 @@ pub struct Opened {
     pub created: bool,
 }
 
-/// Opens the wallet in `datadir`, creating it first if there's none and
-/// `create` allows, derives the installation's keys from its seed and
-/// starts the service ([`startup::start`]).
+/// Opens the wallet in `datadir`, creating it first if there's none, or
+/// creating it never finished, and `create` allows; derives the
+/// installation's keys from its seed and starts the service
+/// ([`startup::start`]).
 pub async fn open(datadir: &Path, setup: &Setup, create: bool) -> anyhow::Result<Opened> {
     // A restore a crash interrupted is finished before anything could make
     // a new wallet in its place.
     restore::finish_interrupted(datadir)?;
-    let created = create && wallet::mnemonic(datadir).is_err();
+    let found = wallet::found(datadir).await?;
+    let created = create && found != Found::Wallet;
+    if found == Found::Unfinished && !create {
+        anyhow::bail!(
+            "creating the wallet in {} never finished; run `create` again",
+            datadir.display()
+        );
+    }
     if created {
         drop(wallet::create_with(datadir, setup).await?);
     }

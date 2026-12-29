@@ -13,6 +13,9 @@ use bark::onchain::OnchainWallet;
 use bark::persist::BarkPersister;
 use bark::persist::sqlite::SqliteClient;
 use bark::{Config, OpenWalletArgs, RecoveryStatus, Wallet, WalletSeed};
+
+use crate::startup::LEDGER_FILE;
+
 /// The network type every network choice uses.
 pub use bitcoin::Network;
 
@@ -188,16 +191,81 @@ impl RegtestStack {
     }
 }
 
-/// Creates a wallet in `datadir`, writing a new mnemonic to `datadir/mnemonic`.
-pub async fn create_with(datadir: &Path, setup: &Setup) -> anyhow::Result<Wallet> {
-    let mnemonic_path = datadir.join(MNEMONIC_FILE);
-    if mnemonic_path.exists() {
-        bail!("a wallet already exists in {}", datadir.display());
+/// How far creating the wallet in a data directory got ([`found`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    /// There's nothing of a wallet.
+    Nothing,
+    /// The words were written, but Bark never made its wallet, which takes
+    /// the Ark server: nothing has used the words yet. [`create_with`]
+    /// finishes it.
+    Unfinished,
+    /// Bark has a wallet for the words.
+    Wallet,
+}
+
+/// What `datadir` has of a wallet. The words are written first, then Bark
+/// makes its wallet, then the ledger is made, so anything else means files
+/// were lost: that fails, rather than have an empty wallet made in the
+/// place of one that may have held funds.
+pub async fn found(datadir: &Path) -> anyhow::Result<Found> {
+    let words = datadir.join(MNEMONIC_FILE).exists();
+    let db_path = datadir.join(DB_FILE);
+    // Opening the database would create it.
+    let wallet = db_path.exists()
+        && SqliteClient::open(&db_path)?
+            .read_properties()
+            .await?
+            .is_some();
+    let ledger = datadir.join(LEDGER_FILE).exists();
+    match (words, wallet, ledger) {
+        (true, true, _) => Ok(Found::Wallet),
+        (true, false, false) => Ok(Found::Unfinished),
+        (false, false, false) => Ok(Found::Nothing),
+        (false, _, _) => bail!(
+            "the recovery words are missing from {}, which has held a wallet",
+            datadir.display()
+        ),
+        (true, false, true) => bail!(
+            "Bark's wallet is missing from {}, which has held one",
+            datadir.display()
+        ),
     }
-    std::fs::create_dir_all(datadir)?;
-    let mnemonic = bip39::Mnemonic::generate(12)?;
-    write_private(&mnemonic_path, &mnemonic.to_string())?;
-    open_mnemonic(datadir, setup, &mnemonic, false, true, None).await
+}
+
+/// Bark couldn't make its wallet, usually because the Ark server couldn't be
+/// reached. The words are kept, so [`create_with`] can be tried again. Found
+/// in an error with `downcast_ref`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotCreated;
+
+impl std::fmt::Display for NotCreated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("couldn't create the wallet")
+    }
+}
+
+/// Creates a wallet in `datadir`, writing a new mnemonic to
+/// `datadir/mnemonic`, or finishes one left [`Found::Unfinished`], from the
+/// mnemonic already there. Fails with [`NotCreated`] if it's still
+/// unfinished.
+pub async fn create_with(datadir: &Path, setup: &Setup) -> anyhow::Result<Wallet> {
+    let mnemonic = match found(datadir).await? {
+        Found::Wallet => bail!("a wallet already exists in {}", datadir.display()),
+        Found::Unfinished => mnemonic(datadir)?,
+        Found::Nothing => {
+            std::fs::create_dir_all(datadir)?;
+            let mnemonic = bip39::Mnemonic::generate(12)?;
+            write_private(&datadir.join(MNEMONIC_FILE), &mnemonic.to_string())?;
+            mnemonic
+        }
+    };
+    match open_mnemonic(datadir, setup, &mnemonic, false, true, None).await {
+        Err(error) if matches!(found(datadir).await, Ok(Found::Unfinished)) => {
+            Err(error.context(NotCreated))
+        }
+        opened => opened,
+    }
 }
 
 /// Creates a wallet in `datadir` from `mnemonic`, writing it to
@@ -228,17 +296,26 @@ pub async fn recover_with(
     Ok((wallet, status))
 }
 
-/// Writes a file readable only by its owner. On Windows a new file takes
-/// its folder's permissions, and the data directory is the user's own.
+/// Writes a new file readable only by its owner, whole or not at all, even
+/// if the computer stops meanwhile. On Windows a new file takes its folder's
+/// permissions, and the data directory is the user's own.
 fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
     use std::io::Write;
 
+    // Left by a write that was interrupted, so never used.
+    let partial = path.with_extension("partial");
+    if partial.exists() {
+        std::fs::remove_file(&partial)?;
+    }
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
+    let mut file = options.open(&partial)?;
     file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&partial, path)?;
     Ok(())
 }
 
@@ -254,7 +331,8 @@ pub async fn open_with(datadir: &Path, setup: &Setup, run_daemon: bool) -> anyho
 pub fn mnemonic(datadir: &Path) -> anyhow::Result<bip39::Mnemonic> {
     let words = std::fs::read_to_string(datadir.join(MNEMONIC_FILE))
         .with_context(|| format!("no wallet in {}; run `create`", datadir.display()))?;
-    Ok(bip39::Mnemonic::from_str(words.trim())?)
+    bip39::Mnemonic::from_str(words.trim())
+        .with_context(|| format!("the recovery words in {} are damaged", datadir.display()))
 }
 
 async fn open_mnemonic(
@@ -317,6 +395,76 @@ pub fn describe_movement(movement: &Movement) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let dir = std::env::temp_dir()
+                .join(format!("cheerflow-wallet-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Signet's setup, with an Ark server nothing listens as.
+    fn unreachable() -> Setup {
+        let mut setup = Setup::new(Network::Signet).unwrap();
+        setup.config.server_address = "http://127.0.0.1:1".to_owned();
+        setup.config.esplora_address = Some("http://127.0.0.1:1".to_owned());
+        setup
+    }
+
+    #[tokio::test]
+    async fn a_wallet_the_server_never_saw_is_tried_again_with_its_words() {
+        let dir = TempDir::new("unfinished");
+        assert_eq!(found(&dir.0).await.unwrap(), Found::Nothing);
+        let mut words = None;
+        for _ in 0..2 {
+            let error = create_with(&dir.0, &unreachable()).await.err().unwrap();
+            assert!(error.downcast_ref::<NotCreated>().is_some(), "{error:#}");
+            assert_eq!(found(&dir.0).await.unwrap(), Found::Unfinished);
+            let kept = mnemonic(&dir.0).unwrap();
+            assert_eq!(*words.get_or_insert(kept.clone()), kept);
+        }
+        assert!(!dir.0.join("mnemonic.partial").exists());
+    }
+
+    #[tokio::test]
+    async fn never_makes_a_wallet_where_one_lost_files() {
+        // A ledger is only made after Bark's wallet, so that was lost.
+        let dir = TempDir::new("lost-wallet");
+        create_with(&dir.0, &unreachable()).await.err().unwrap();
+        std::fs::write(dir.0.join(LEDGER_FILE), b"").unwrap();
+        let words = mnemonic(&dir.0).unwrap();
+        let error = create_with(&dir.0, &unreachable()).await.err().unwrap();
+        assert!(error.downcast_ref::<NotCreated>().is_none(), "{error:#}");
+        assert!(error.to_string().contains("Bark's wallet is missing"));
+        assert_eq!(mnemonic(&dir.0).unwrap(), words);
+
+        // Nor are new words written beside a ledger without any.
+        std::fs::remove_file(dir.0.join(MNEMONIC_FILE)).unwrap();
+        let error = create_with(&dir.0, &unreachable()).await.err().unwrap();
+        assert!(error.to_string().contains("words are missing"));
+        assert!(!dir.0.join(MNEMONIC_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn damaged_words_are_left_alone() {
+        let dir = TempDir::new("damaged");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        std::fs::write(dir.0.join(MNEMONIC_FILE), "abandon aban").unwrap();
+        let error = create_with(&dir.0, &unreachable()).await.err().unwrap();
+        assert!(error.to_string().contains("damaged"), "{error:#}");
+        let left = std::fs::read_to_string(dir.0.join(MNEMONIC_FILE)).unwrap();
+        assert_eq!(left, "abandon aban");
+    }
 
     #[test]
     fn each_network_has_its_own_page() {
