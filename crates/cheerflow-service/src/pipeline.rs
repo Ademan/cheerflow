@@ -117,17 +117,42 @@ where
 
 /// Where Lightning invoices come from: Bark, outside tests.
 pub trait InvoiceSource {
-    /// A hold invoice for exactly `sats`, with `memo` as its description.
+    /// A hold invoice for exactly `sats`, with `memo` as its description,
+    /// payable for `expiry` (the request's validity).
     fn bolt11_invoice(
         &self,
         sats: Sats,
         memo: String,
+        expiry: std::time::Duration,
     ) -> impl Future<Output = anyhow::Result<Bolt11>> + Send;
 }
 
 impl InvoiceSource for bark::Wallet {
-    async fn bolt11_invoice(&self, sats: Sats, memo: String) -> anyhow::Result<Bolt11> {
-        let invoice = bark::Wallet::bolt11_invoice(self, sats.into(), Some(memo), None).await?;
+    async fn bolt11_invoice(
+        &self,
+        sats: Sats,
+        memo: String,
+        expiry: std::time::Duration,
+    ) -> anyhow::Result<Bolt11> {
+        let build = |expiry: Option<std::time::Duration>| {
+            self.bolt11_invoice_builder()
+                .amount(bitcoin::Amount::from(sats))
+                .description(Some(memo.clone()))
+                .expiry(expiry)
+                .build()
+        };
+        // Without its own expiry, the invoice says it's payable for the
+        // server's (Second's: 48 hours) long after the request expired and
+        // its receive was cancelled, so a late payment fails slowly.
+        let invoice = match build(Some(expiry)).await {
+            Ok(invoice) => invoice,
+            // A server that predates custom expiries ignores it, and Bark
+            // refuses the invoice: Lightning then still works, as before.
+            Err(error) if format!("{error:#}").contains("custom invoice expiries") => {
+                build(None).await?
+            }
+            Err(error) => return Err(error),
+        };
         Bolt11::parse(&invoice.to_string()).context("Bark's invoice doesn't parse")
     }
 }
@@ -413,7 +438,8 @@ impl Pipeline {
                 self.settings.streamer,
                 code(&target.request)
             );
-            match invoices.bolt11_invoice(sats, memo).await {
+            let expiry = std::time::Duration::from_secs(self.settings.validity);
+            match invoices.bolt11_invoice(sats, memo, expiry).await {
                 Ok(bolt11) => Some(bolt11),
                 Err(error) => {
                     shortages.push(format!("no Lightning invoice: {error:#}"));
@@ -680,7 +706,7 @@ mod tests {
     /// Hands out invoices, or fails, and counts the calls.
     struct FakeInvoices {
         fail: bool,
-        calls: Mutex<Vec<(u64, String)>>,
+        calls: Mutex<Vec<(u64, String, u64)>>,
     }
 
     impl FakeInvoices {
@@ -697,9 +723,10 @@ mod tests {
             &self,
             sats: Sats,
             memo: String,
+            expiry: Duration,
         ) -> impl Future<Output = anyhow::Result<Bolt11>> + Send {
             let mut calls = self.calls.lock().unwrap();
-            calls.push((sats.get(), memo.clone()));
+            calls.push((sats.get(), memo.clone(), expiry.as_secs()));
             let seed = calls.len() as u8;
             let fail = self.fail;
             async move {
@@ -896,7 +923,11 @@ mod tests {
         // $5 at $100,000 is 5,000 sats.
         let calls = invoices.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0], (5_000, format!("Cheer for Ada #{}", code(&id))));
+        // Payable for as long as the request, not the server's default.
+        assert_eq!(
+            calls[0],
+            (5_000, format!("Cheer for Ada #{}", code(&id)), 600)
+        );
         // The lowest free address went to the request.
         assert_eq!(fixture.ledger.free_address().unwrap().unwrap().key_index, 5);
         assert_eq!(fixture.ledger.unpaid_invoices(NOW).unwrap(), 1);

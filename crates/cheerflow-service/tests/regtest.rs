@@ -1509,6 +1509,12 @@ async fn pipeline_answers_a_viewer() {
         .description()
         .to_string();
     assert!(memo.starts_with("Cheer for Ada #"), "{memo}");
+    // Payable for as long as the request (10 minutes), not the server's
+    // default, which would outlive the request's receive.
+    let bolt11 = invoice.bolt11.as_ref().unwrap().invoice();
+    assert_eq!(bolt11.expiry_time().as_secs(), 600);
+    let ends = bolt11.duration_since_epoch().as_secs() + 600;
+    assert!(ends.abs_diff(invoice.expiration.as_secs()) <= 5, "{ends} vs {}", invoice.expiration.as_secs());
 
     refused.send(&relays, &service, Timestamp::now()).unwrap();
     let opened = wrap::open(
