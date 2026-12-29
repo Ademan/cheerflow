@@ -1946,6 +1946,200 @@ async fn the_service_runs() {
     assert!(of("failure").is_empty(), "{:?}", of("failure"));
 }
 
+/// The word filter changed while the service runs (mid-stream): the next
+/// cheer is masked by the new list, on the overlay's feed and at the sink;
+/// one already in the feed keeps what it had.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn a_filter_change_applies_to_the_next_cheer() {
+    let dir = TempDir::new("filter");
+    let datadir = dir.0.join("bark");
+    let ledger_path = datadir.join(LEDGER_FILE);
+    let service_keys = Keys::generate();
+    let size = PoolSize::new(2, 2, 250).unwrap();
+    drop(in_turn(Box::pin(wallet::create_with(&datadir, &setup()))).await.unwrap());
+    let (service, _) = in_turn(Box::pin(startup::start(&datadir, &setup(), service_keys.public_key(), size)))
+        .await
+        .unwrap();
+
+    let identity = Keys::generate();
+    let endpoint = Endpoint {
+        identity: identity.public_key(),
+        created_at: Timestamp::now(),
+        identifier: String::new(),
+        service: service_keys.public_key(),
+        relays: vec![relay_url()],
+        methods: vec![Method::Lightning, Method::Ark],
+        limits: Vec::new(),
+        min_vtxo: Some(VTXO_LIMITS.min),
+        max_vtxos: VTXO_LIMITS.max,
+        currency: None,
+        max_len_message: None,
+        max_len_name: None,
+        pow: None,
+        expiration: None,
+        description: String::new(),
+    };
+    let started = Timestamp::from_secs(Timestamp::now().as_secs() - 1);
+    let mut pipeline = Pipeline::new(service_keys.clone(), pipeline::Settings::default(), started);
+    pipeline
+        .add_endpoint(&identity.sign_event(endpoint.to_unsigned()).unwrap())
+        .unwrap();
+
+    let reply_keys = Keys::generate();
+    let client = viewer(&reply_keys).await;
+    let mut notifications = client.notifications();
+    client
+        .subscribe(
+            Filter::new()
+                .kinds([kind::WRAP, kind::STORED_WRAP])
+                .pubkey(reply_keys.public_key()),
+        )
+        .await
+        .unwrap();
+    client
+        .subscribe(Filter::new().kind(kind::STATUS).author(service_keys.public_key()))
+        .await
+        .unwrap();
+    let status = |accepting: bool| {
+        move |event: &Event| {
+            event.kind == kind::STATUS
+                && Status::from_event(event).unwrap().is_accepting(Timestamp::now()) == accepting
+        }
+    };
+
+    let (commands, command_receiver) = tokio::sync::mpsc::channel(8);
+    let (report_sender, _reports) = tokio::sync::mpsc::channel(256);
+    // One list, as the app shares it between the sink and the overlay.
+    let blocked = cheerflow_service::filter::Blocked::new(vec!["two".to_owned()]);
+    let settings = Settings {
+        currency: None,
+        alert_age: ALERT_AGE,
+        salt: [5; 32],
+        blocked: blocked.clone(),
+    };
+    let sink = Arc::new(MockSink::new());
+    let delivery = Delivery {
+        sink: sink.clone(),
+        settings: settings.clone(),
+    };
+    let (feeder, _receivers) = cheerflow_service::overlay::Feeder::new(settings, 0);
+    let running = tokio::spawn(run::run(
+        service,
+        service_keys.clone(),
+        pipeline,
+        UsdRates,
+        delivery,
+        Some(feeder),
+        size,
+        None,
+        command_receiver,
+        report_sender,
+    ));
+    wait_for(&mut notifications, status(false)).await;
+    commands.send(run::Command::Accept).await.unwrap();
+    wait_for(&mut notifications, status(true)).await;
+
+    let payer = Keys::generate();
+    let store = cheerflow_service::overlay::store::Store::open(&ledger_path).unwrap();
+    // Cheers "one two three", paid; then its message on the feed and at the
+    // sink.
+    let mut cheer = async || {
+        let request = Request {
+            payer: payer.public_key(),
+            created_at: Timestamp::now(),
+            service: service_keys.public_key(),
+            endpoint: endpoint.coordinate(),
+            reply_key: reply_keys.public_key(),
+            amount: RequestAmount::Btc(Sats::new(21_000).unwrap()),
+            name: Some("two three".to_owned()),
+            live_event: None,
+            message: "one two three".to_owned(),
+        };
+        let id = request.to_rumor().compute_id();
+        let wrap = wrap::seal_and_wrap(
+            &payer,
+            request.to_rumor(),
+            service_keys.public_key(),
+            Timestamp::now(),
+            &Randomness::generate(),
+        )
+        .unwrap()
+        .sign(&wrap::random_bytes());
+        client.send_event(&wrap).to([relay_url()]).await.unwrap();
+        let reply = wait_for(&mut notifications, |event| event.kind == kind::WRAP).await;
+        let reply = wrap::open(&reply_keys, &reply)
+            .unwrap()
+            .reply_for(service_keys.public_key(), id)
+            .unwrap();
+        let ReplyBody::Invoice(invoice) = reply.body else {
+            panic!("not an invoice");
+        };
+        let posted = sink.posted().len();
+        pay_ark(&invoice.ark[0].address, 21_000);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let fed = store
+                .feed(None, None, 100)
+                .unwrap()
+                .cheers
+                .into_iter()
+                .filter(|cheer| cheer["message"] != "")
+                .count();
+            let at_sink: Vec<(String, String)> = sink.posted()[posted..]
+                .iter()
+                .map(|(_, post)| (post.name.clone(), post.message.clone()))
+                .filter(|(_, message)| !message.is_empty())
+                .collect();
+            if paid(&ledger_path, &id.to_hex()).0 == "paid" && fed > 0 && !at_sink.is_empty() {
+                break at_sink[0].clone();
+            }
+            assert!(Instant::now() < deadline, "not fed and posted in time");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let messages = |store: &cheerflow_service::overlay::store::Store| -> Vec<(String, String)> {
+        let mut latest: Vec<(String, u64, String, String)> = Vec::new();
+        for cheer in store.feed(None, None, 100).unwrap().cheers {
+            let id = cheer["id"].as_str().unwrap().to_owned();
+            let version = cheer["version"].as_u64().unwrap();
+            let entry = (id, version, cheer["name"].as_str().unwrap_or("").to_owned(), cheer["message"].as_str().unwrap().to_owned());
+            match latest.iter_mut().find(|known| known.0 == entry.0) {
+                Some(known) if known.1 < version => *known = entry,
+                Some(_) => {}
+                None => latest.push(entry),
+            }
+        }
+        latest.sort_by_key(|entry| entry.0.clone());
+        latest.into_iter().map(|(_, _, name, message)| (name, message)).collect()
+    };
+
+    let first = cheer().await;
+    assert_eq!(first, ("*** three".to_owned(), "one *** three".to_owned()));
+    assert_eq!(messages(&store), [("*** three".to_owned(), "one *** three".to_owned())]);
+
+    // Mid-stream, the streamer hides "three" and stops hiding "two".
+    blocked.set(vec!["three".to_owned()]);
+    let second = cheer().await;
+    assert_eq!(second, ("two *****".to_owned(), "one two *****".to_owned()));
+    let mut fed = messages(&store);
+    fed.sort();
+    assert_eq!(
+        fed,
+        [
+            ("*** three".to_owned(), "one *** three".to_owned()),
+            ("two *****".to_owned(), "one two *****".to_owned()),
+        ],
+        "the first cheer keeps the masking it was fed with"
+    );
+
+    commands.send(run::Command::Shutdown).await.unwrap();
+    wait_for(&mut notifications, status(false)).await;
+    let service = running.await.unwrap().unwrap().service;
+    service.wallet.stop_daemon_wait().await.unwrap();
+    client.shutdown().await;
+}
+
 /// The payer side, as the cheer page runs it (`cheerflow-payer`): the link
 /// resolved from the relay and watched (the service starting to accept, a
 /// newer endpoint, pausing), a USD request with the endpoint's proof of
