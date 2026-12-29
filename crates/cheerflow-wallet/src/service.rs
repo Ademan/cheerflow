@@ -8,7 +8,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::mpsc as std_mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -122,6 +122,12 @@ pub enum Request {
     Shutdown(std_mpsc::Sender<()>),
 }
 
+/// Called from the service thread once the service has stopped with an
+/// error, so the window shows it even while hidden, when Dioxus runs no
+/// tasks to apply the update. Set by the window once it exists; before
+/// that, the window is still showing.
+pub type OnFailure = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
+
 /// What the service runs on.
 pub struct Options {
     pub datadir: PathBuf,
@@ -134,6 +140,7 @@ pub struct Options {
     /// What quitting now would leave undone, kept current here for the
     /// tray's Quit.
     pub risk: Arc<Mutex<Risk>>,
+    pub on_failure: OnFailure,
 }
 
 /// Starts the service thread. The thread isn't joined: quitting waits for
@@ -171,6 +178,9 @@ pub fn start(
                     }
                     Err(error) => {
                         let _ = failed.send(Update::Stopped(Some(format!("{error:#}"))));
+                        if let Some(on_failure) = options.on_failure.get() {
+                            on_failure();
+                        }
                         // Still answer a quit, so it needn't wait out its timeout.
                         runtime.block_on(async {
                             while let Some(request) = requests.recv().await {
@@ -1367,6 +1377,7 @@ mod tests {
             relays: Some(vec![RelayUrl::parse(&stack.relay).unwrap()]),
             spa_url: "http://localhost:8080/".to_owned(),
             risk: Arc::default(),
+            on_failure: OnFailure::default(),
         };
         let risk = options.risk.clone();
         let (requests, mut updates) = start(options);
@@ -1639,6 +1650,7 @@ mod tests {
             relays: Some(vec![RelayUrl::parse(&stack.relay).unwrap()]),
             spa_url: "http://localhost:8080/".to_owned(),
             risk: Arc::default(),
+            on_failure: OnFailure::default(),
         }
     }
 
@@ -1665,10 +1677,54 @@ mod tests {
             relays: Some(Vec::new()),
             spa_url: "http://localhost:8080/".to_owned(),
             risk: Arc::default(),
+            on_failure: OnFailure::default(),
         });
         wait_for(&mut updates, "unreachable", |u| {
             matches!(u, Update::Unreachable(_))
         });
+        quit(&requests);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A start that fails says why, and tells the window, which may be
+    /// hidden; quitting is still answered.
+    #[test]
+    fn a_failed_start_tells_the_window() {
+        let dir = std::env::temp_dir().join(format!("cheerflow-app-failed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A ledger without the words: a wallet that lost files, never
+        // replaced.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(LEDGER_FILE), b"").unwrap();
+        let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let on_failure = OnFailure::default();
+        let _ = on_failure.set(Box::new({
+            let told = told.clone();
+            move || told.store(true, std::sync::atomic::Ordering::SeqCst)
+        }));
+        let (requests, mut updates) = start(Options {
+            datadir: dir.clone(),
+            setup: Setup::new(wallet::Network::Signet).unwrap(),
+            relays: Some(Vec::new()),
+            spa_url: "http://localhost:8080/".to_owned(),
+            risk: Arc::default(),
+            on_failure,
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let error = loop {
+            assert!(std::time::Instant::now() < deadline, "no stop within 30 s");
+            match updates.try_recv() {
+                Ok(Update::Stopped(error)) => break error,
+                Ok(_) | Err(mpsc::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        assert!(error.unwrap().contains("words are missing"));
+        // Sent just before the window is told.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(told.load(std::sync::atomic::Ordering::SeqCst));
         quit(&requests);
         let _ = std::fs::remove_dir_all(&dir);
     }

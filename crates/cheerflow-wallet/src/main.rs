@@ -23,10 +23,10 @@ mod settings;
 mod state;
 mod status;
 
-use std::cell::Cell;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -46,7 +46,7 @@ use nostr::types::RelayUrl;
 use tokio::sync::mpsc;
 
 use crate::quit::Risk;
-use crate::service::{Options, Request, STOP_TIMEOUT};
+use crate::service::{OnFailure, Options, Request, STOP_TIMEOUT};
 use crate::settings::{BTC, Form, MAX_NAME, currency_choices};
 use crate::status::{Fix, Severity};
 use crate::state::{Backups, Phase, Restore, Saving, State, StreamSettings, Update, group};
@@ -168,6 +168,11 @@ struct Channels {
     /// What quitting now would leave undone, kept current by the service
     /// thread.
     risk: Arc<Mutex<Risk>>,
+    /// Set once the window can be shown from the service thread.
+    on_failure: OnFailure,
+    /// Whether the service stopped with an error: the window then shows
+    /// only that, and closing it quits.
+    failed: Arc<AtomicBool>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -182,11 +187,14 @@ fn main() -> anyhow::Result<()> {
     let options = options(cli)?;
     log(format!("Opening the wallet in {}", options.datadir.display()));
     let risk = options.risk.clone();
+    let on_failure = options.on_failure.clone();
     let (requests, updates) = service::start(options);
     let channels = Channels {
         requests,
         updates: Arc::new(Mutex::new(Some(updates))),
         risk,
+        on_failure,
+        failed: Arc::default(),
     };
 
     // Always hide on close; the close handler in `App` quits instead when
@@ -226,6 +234,7 @@ fn options(cli: Cli) -> anyhow::Result<Options> {
         relays,
         spa_url,
         risk: Arc::default(),
+        on_failure: OnFailure::default(),
     })
 }
 
@@ -312,16 +321,16 @@ fn App() -> Element {
     // `set_visible` only queues a request, and its `set_focus` does nothing
     // while the window is still hidden, so focusing straight after showing
     // never reaches the window manager.
-    let focus_pending = use_hook(|| Rc::new(Cell::new(false)));
+    let focus_pending = use_hook(|| Arc::new(AtomicBool::new(false)));
     {
         let desktop = window();
         let focus_pending = focus_pending.clone();
         use_wry_event_handler(move |event, _| {
             if matches!(event, Event::MainEventsCleared)
-                && focus_pending.get()
+                && focus_pending.load(Ordering::SeqCst)
                 && desktop.window.is_visible()
             {
-                focus_pending.set(false);
+                focus_pending.store(false, Ordering::SeqCst);
                 desktop.window.set_focus();
             }
         });
@@ -332,14 +341,16 @@ fn App() -> Element {
     let ask_to_quit = {
         let (risk, requests, desktop) = (channels.risk.clone(), channels.requests.clone(), window());
         let focus_pending = focus_pending.clone();
+        let failed = channels.failed.clone();
         Rc::new(move || {
             let reasons = risk.lock().unwrap().reasons();
-            if reasons.is_empty() {
+            // Once the service has failed, nothing it was doing can finish.
+            if reasons.is_empty() || failed.load(Ordering::SeqCst) {
                 quit(&requests);
             }
             log("Quit asked while something's pending; asking first");
             desktop.window.set_visible(true);
-            focus_pending.set(true);
+            focus_pending.store(true, Ordering::SeqCst);
             // A copy: signals are handles, and this keeps the closure `Fn`.
             let mut state = state;
             state.write().quitting = Some(reasons);
@@ -348,6 +359,7 @@ fn App() -> Element {
     {
         let (tray, desktop) = (tray.clone(), window());
         let ask_to_quit = ask_to_quit.clone();
+        let focus_pending = focus_pending.clone();
         // Not use_tray_menu_event_handler: muda keeps only the first event
         // handler set, and Dioxus sets its menu bar's first, so tray menu
         // clicks arrive as muda menu events (Dioxus 0.7.10).
@@ -355,18 +367,33 @@ fn App() -> Element {
             let Some(tray) = &tray else { return };
             if event.id == tray.show {
                 desktop.window.set_visible(true);
-                focus_pending.set(true);
+                focus_pending.store(true, Ordering::SeqCst);
             } else if event.id == tray.quit {
                 ask_to_quit();
             }
         });
         use_tray_icon_event_handler(|_| {});
     }
+    // A failed service shows its error, with the window brought up from the
+    // tray if it was hidden there: no window may look as if it still works.
+    use_hook(|| {
+        let (failed, desktop) = (channels.failed.clone(), window());
+        let focus_pending = focus_pending.clone();
+        let window = desktop.window.clone();
+        let _ = channels.on_failure.set(Box::new(move || {
+            failed.store(true, Ordering::SeqCst);
+            window.set_visible(true);
+            focus_pending.store(true, Ordering::SeqCst);
+        }));
+    });
     {
         let has_tray = tray.is_some();
+        let (failed, requests) = (channels.failed.clone(), channels.requests.clone());
         use_wry_event_handler(move |event, _| {
             if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
-                if has_tray {
+                if failed.load(Ordering::SeqCst) {
+                    quit(&requests);
+                } else if has_tray {
                     log("Window hidden; the service keeps running");
                 } else {
                     ask_to_quit();
@@ -400,6 +427,29 @@ fn App() -> Element {
 
     let requests = channels.requests.clone();
     let current = state.read().clone();
+    // Only the error, and the way out.
+    if let Phase::Stopped(Some(error)) = &current.phase {
+        return rsx! {
+            style { {cheerflow_theme::CSS} }
+            style { {STYLE} }
+            main {
+                header { h1 { "Cheerflow" } }
+                section { class: "card attention", role: "alertdialog", aria_label: "Cheerflow stopped",
+                    h2 { "Cheerflow stopped" }
+                    p { "Something went wrong, and Cheerflow can't take cheers until it's opened again. Your wallet and your cheers are kept as they are." }
+                    p { class: "error", "{error}" }
+                    div { class: "controls",
+                        button {
+                            class: "primary",
+                            autofocus: true,
+                            onclick: move |_| quit_now(&requests),
+                            "Quit"
+                        }
+                    }
+                }
+            }
+        };
+    }
     let running = current.phase == Phase::Running;
     let (pill, pill_class) = match (&current.phase, current.accepting) {
         (Phase::Starting | Phase::Unreachable(_), _) => ("Starting", "pill"),
@@ -603,9 +653,8 @@ fn App() -> Element {
                     }
                     p { class: "muted", "{why}" }
                 },
-                Phase::Stopped(Some(error)) => rsx! {
-                    p { class: "error", role: "alert", "The service stopped: {error}" }
-                },
+                // Shown alone, above.
+                Phase::Stopped(Some(_)) => rsx! {},
                 Phase::Stopped(None) => rsx! { p { class: "muted", "The service has stopped." } },
                 Phase::Running => rsx! {},
             }
