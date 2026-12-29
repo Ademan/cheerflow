@@ -304,6 +304,11 @@ pub async fn serve(base: &Path, network: Network, args: Args) -> anyhow::Result<
         currency: endpoint_settings.currency,
         alert_age: ALERT_AGE,
         salt: derived.salt,
+        blocked: cheerflow_service::filter::Blocked::new(
+            service
+                .ledger
+                .user_value(cheerflow_service::user_value::BlockedWords)?,
+        ),
     };
     let overlay = if args.no_overlay {
         None
