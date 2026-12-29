@@ -465,6 +465,10 @@ pub struct State {
     pub thresholds: Option<Thresholds>,
     /// The last attempt to change the thresholds.
     pub refresh_saving: Option<Saving>,
+    /// The words hidden in cheers on stream (the word filter).
+    pub blocked_words: Option<Vec<String>>,
+    /// The last attempt to change them.
+    pub blocked_saving: Option<Saving>,
     /// Quit was asked for while something's pending: why to wait.
     pub quitting: Option<Vec<String>>,
     /// Quitting once nothing's pending.
@@ -518,6 +522,8 @@ pub enum Update {
     Thresholds(Thresholds),
     BalanceFirst(BalanceUnit),
     RefreshSaving(Saving),
+    BlockedWords(Vec<String>),
+    BlockedSaving(Saving),
     Candidates(Vec<Candidate>),
     ReviewNote(String),
     Settings(Form),
@@ -594,6 +600,8 @@ impl State {
             Update::Thresholds(thresholds) => self.thresholds = Some(thresholds),
             Update::BalanceFirst(unit) => self.balance_first = unit,
             Update::RefreshSaving(saving) => self.refresh_saving = Some(saving),
+            Update::BlockedWords(words) => self.blocked_words = Some(words),
+            Update::BlockedSaving(saving) => self.blocked_saving = Some(saving),
             Update::Candidates(candidates) => self.candidates = Some(candidates),
             Update::ReviewNote(note) => self.review_note = Some(note),
             Update::Settings(form) => self.settings = Some(form),

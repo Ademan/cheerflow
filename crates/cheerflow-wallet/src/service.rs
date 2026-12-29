@@ -18,6 +18,7 @@ use cheerflow_service::backup::BackupKey;
 use cheerflow_service::backups::{self, Backups};
 use cheerflow_service::delivery::{self, ALERT_AGE};
 use cheerflow_service::endpoints::{self, EndpointSettings};
+use cheerflow_service::filter;
 use cheerflow_service::host::{self, Overlays, Running};
 use cheerflow_service::keys::Derived;
 use cheerflow_service::ledger::Ledger;
@@ -38,8 +39,8 @@ use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::{LEDGER_FILE, Service};
 use cheerflow_service::streamlabs::{self, Account, Streamlabs};
 use cheerflow_service::user_value::{
-    AcceptOnStreamStart, AlertCreatedAt, BackupFolder, BalanceFirst, BalanceUnit, RefreshOnPause,
-    RefreshWhileAccepting, RestoredAt, SessionsFollowObs, WordsSavedAt,
+    AcceptOnStreamStart, AlertCreatedAt, BackupFolder, BalanceFirst, BalanceUnit, BlockedWords,
+    RefreshOnPause, RefreshWhileAccepting, RestoredAt, SessionsFollowObs, WordsSavedAt,
 };
 use cheerflow_service::wallet::{self, NotCreated, Setup};
 use nostr::key::Keys;
@@ -115,6 +116,8 @@ pub enum Request {
     /// Set the refresh thresholds, in sats as typed: when paused, while
     /// accepting.
     SetRefresh(String, String),
+    /// Set the word filter's words, as typed: one per line.
+    SetBlockedWords(String),
     /// Pause, then quit once nothing's pending (refreshes, claims).
     QuitWhenDone,
     /// Work out paying this invoice, address or BIP 321 URI, with the
@@ -281,10 +284,16 @@ async fn run(
     let _ = updates.send(Update::BackedUp(
         service.ledger.user_value(WordsSavedAt)?.is_some(),
     ));
+    // One list for every session, so a change reaches the overlay's feed
+    // and Streamlabs at once.
+    let words = service.ledger.user_value(BlockedWords)?;
+    let _ = updates.send(Update::BlockedWords(words.clone()));
+    let blocked = filter::Blocked::new(words);
     let delivery_settings = delivery::Settings {
         currency: settings.currency,
         alert_age: ALERT_AGE,
         salt: keys.salt,
+        blocked: blocked.clone(),
     };
     let store = Store::open(&datadir.join(LEDGER_FILE))?;
     create_alert(datadir, &mut service.ledger)?;
@@ -303,6 +312,7 @@ async fn run(
         feeder: Some(feeder),
         pool_size,
         after: None,
+        blocked: blocked.clone(),
     };
     loop {
         let ended = run_session(
@@ -342,6 +352,7 @@ async fn run(
             feeder: stopped.overlay,
             pool_size,
             after: Some(created_at),
+            blocked: blocked.clone(),
         };
     }
 }
@@ -377,6 +388,8 @@ struct Session {
     /// When the endpoint the last session published was created; its
     /// next version must be newer.
     after: Option<Timestamp>,
+    /// The word filter's words, shared with the overlay's feed.
+    blocked: filter::Blocked,
 }
 
 /// How a session ended.
@@ -413,6 +426,7 @@ async fn run_session(
         feeder,
         pool_size,
         after,
+        blocked,
     } = session;
     let settings = service
         .ledger
@@ -474,6 +488,7 @@ async fn run_session(
         currency: settings.currency,
         alert_age: ALERT_AGE,
         salt: keys.salt,
+        blocked,
     };
     let parts = Parts {
         service,
@@ -577,6 +592,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
     requests: &mut mpsc::UnboundedReceiver<Request>,
     updates: &mpsc::UnboundedSender<Update>,
 ) -> anyhow::Result<Ended> {
+    let blocked = delivery.settings.blocked.clone();
     let Running {
         commands,
         mut reports,
@@ -821,6 +837,19 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                         }
                         Err(why) => {
                             let _ = updates.send(Update::RefreshSaving(Saving::Failed(why)));
+                        }
+                    }
+                }
+                Some(Request::SetBlockedWords(text)) => {
+                    let words = filter::parse(&text);
+                    match run::set_user_value(&commands, BlockedWords, words.clone()).await {
+                        Ok(()) => {
+                            blocked.set(words.clone());
+                            let _ = updates.send(Update::BlockedWords(words));
+                            let _ = updates.send(Update::BlockedSaving(Saving::Saved { unreached: Vec::new() }));
+                        }
+                        Err(error) => {
+                            let _ = updates.send(Update::BlockedSaving(Saving::Failed(format!("{error:#}"))));
                         }
                     }
                 }
@@ -1789,6 +1818,17 @@ mod tests {
 
         requests.send(Request::BackedUp).unwrap();
         wait_for(&mut updates, "backed up", |u| *u == Update::BackedUp(true));
+
+        // The word filter: saved as typed, read back as entries.
+        requests
+            .send(Request::SetBlockedWords("Darn\nheck*, darn\n".to_owned()))
+            .unwrap();
+        wait_for(&mut updates, "the new words", |u| {
+            *u == Update::BlockedWords(vec!["darn".to_owned(), "heck*".to_owned()])
+        });
+        wait_for(&mut updates, "the words saved", |u| {
+            matches!(u, Update::BlockedSaving(Saving::Saved { .. }))
+        });
 
         // Send: what's refused is said, and nothing is sent; Cancel puts
         // it away.

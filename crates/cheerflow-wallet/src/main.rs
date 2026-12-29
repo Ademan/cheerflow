@@ -641,6 +641,11 @@ fn App() -> Element {
                     saving: current.refresh_saving.clone(),
                     running,
                 }
+                WordFilterView {
+                    words: current.blocked_words.clone(),
+                    saving: current.blocked_saving.clone(),
+                    running,
+                }
                 RelaysView {
                     relays: current.relays.clone(),
                     saving: current.relays_saving.clone(),
@@ -1318,6 +1323,53 @@ fn RefreshView(
             }
             div { class: "controls",
                 button { class: "primary", r#type: "submit", disabled: !running || in_progress || !changed, "Save" }
+                output { role: "status", {saving_status(&saving, "Saved.")} }
+            }
+        }
+    }
+}
+
+/// The word filter: words hidden in cheer names and messages on stream,
+/// starting from the built-in list.
+#[component]
+fn WordFilterView(words: Option<Vec<String>>, saving: Option<Saving>, running: bool) -> Element {
+    let channels = use_context::<Channels>();
+    let Some(words) = words else {
+        return rsx! {};
+    };
+    let saved = words.join("\n");
+    let mut text = use_signal(|| saved.clone());
+    let requests = channels.requests.clone();
+    let save = move |event: FormEvent| {
+        event.prevent_default();
+        let _ = requests.send(Request::SetBlockedWords(text()));
+    };
+    let changed = cheerflow_service::filter::parse(&text()) != words;
+    let in_progress = saving == Some(Saving::InProgress);
+    rsx! {
+        form { class: "card settings", onsubmit: save,
+            h2 { "Word filter" }
+            p { class: "hint",
+                "Cheerflow hides these words in cheer names and messages on stream, with asterisks; you still see the cheer as written here. "
+                "One word per line, matched whole, whatever its case; a word ending in * also hides any word it starts. "
+                "It's simple: a misspelled word, or one broken up with dots or spaces, gets through. "
+                "The list starts with common slurs. Add words, or remove any your platform allows."
+            }
+            textarea {
+                id: "blocked-words",
+                rows: "8",
+                spellcheck: "false",
+                aria_label: "Hidden words, one per line",
+                value: "{text}",
+                oninput: move |event| text.set(event.value()),
+            }
+            div { class: "controls",
+                button { class: "primary", r#type: "submit", disabled: !running || in_progress || !changed, "Save" }
+                button {
+                    r#type: "button",
+                    onclick: move |_| text.set(cheerflow_service::filter::built_in().join("\n")),
+                    "Start again from the built-in list"
+                }
                 output { role: "status", {saving_status(&saving, "Saved.")} }
             }
         }
