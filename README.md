@@ -84,3 +84,7 @@ This would allow a streamer to open a channel on demand, with an economic deterr
 
 This is longer-term research.
 It requires a soft fork enabling `OP_CHECKSIGFROMSTACK`, along with `OP_CHECKTEMPLATEVERIFY` or `OP_TEMPLATEHASH`, and questions such as how to size the bond remain open.
+
+## License
+
+Cheerflow is licensed under the [MIT License](LICENSE).

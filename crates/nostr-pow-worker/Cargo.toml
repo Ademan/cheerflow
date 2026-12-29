@@ -2,6 +2,7 @@
 name = "nostr-pow-worker"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Mines NIP-13 proof of work for Nostr events in Web Workers"
 
 [lib]
