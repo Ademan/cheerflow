@@ -289,6 +289,20 @@ impl Overlay {
             .await
     }
 
+    /// Ends the alert every alert instance's pages are showing now, if
+    /// any; returns how many were asked. Whether one was showing, the pages
+    /// don't say.
+    pub async fn skip_everywhere(&self) -> anyhow::Result<usize> {
+        let mut asked = 0;
+        for instance in self.shared.instances.list()? {
+            if self.has_alerts(&instance) {
+                self.skip(&instance.id).await?;
+                asked += 1;
+            }
+        }
+        Ok(asked)
+    }
+
     /// Pauses or resumes `instance`'s alerts.
     pub async fn pause_alerts(&self, id: &str, paused: bool) -> anyhow::Result<()> {
         let instance = self.instance(id)?;
@@ -1785,6 +1799,8 @@ mod tests {
             (&json!("test"), &json!("Tester"), &json!(true))
         );
         f.overlay.skip(&f.instance.id).await.unwrap();
+        assert_eq!(page.recv_type("command").await["command"]["kind"], "skip");
+        assert_eq!(f.overlay.skip_everywhere().await.unwrap(), 1);
         assert_eq!(page.recv_type("command").await["command"]["kind"], "skip");
 
         // Pause and clear are state, in status.
