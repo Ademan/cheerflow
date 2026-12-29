@@ -2558,7 +2558,7 @@ async fn a_stalled_recovery_is_reported_until_it_finishes() {
     assert!(prepared.recovery.failed >= 1);
     assert_eq!(prepared.recovery.failed_sats, 21_000);
     assert!(prepared.recovery.complete(), "left to the wallet's syncs");
-    restore::install(&fresh, None).unwrap();
+    let fresh = restore::install(&fresh, &prepared.dir, None).unwrap().live;
 
     let (service, _) = in_turn(Box::pin(startup::start(&fresh, &gated, service_keys.public_key(), size)))
         .await

@@ -2,21 +2,28 @@
 //! (`restore-proposal.md` §2, §2a): the ledger and the overlay's files from
 //! the backup, Bark's funds from the words.
 //!
-//! A restore is made in a directory of its own, `<datadir>.restoring`,
-//! beside the data directory, and only then put in its place:
+//! Wallets live side by side, and none is ever moved or renamed: on
+//! Windows a folder can't be renamed while any program has a file in it
+//! open. The data directory, `<base>` (such as `cheerflow/signet`), holds
+//! the first wallet; each restore gets a folder of its own beside it,
+//! `<base>-1`, `<base>-2` and so on. The live wallet is the highest-numbered
+//! folder marked [`INSTALLED`], or `<base>` if none is ([`live`]):
 //!
 //! 1. [`prepare`] checks the words and the backup before writing anything,
-//!    unpacks the backup, creates Bark from the words (its recovery runs),
-//!    stores Bark's keys up to the pool's highest and writes
-//!    [`COMPLETE`] last.
-//! 2. With a wallet already there, [`check_replaceable`] says whether it may
-//!    be replaced: only one that has never received anything.
-//! 3. [`install`] puts the restore in place, moving a replaced wallet to
-//!    `<datadir>.replaced-<time>`, never deleting it.
-//! 4. The service starts as after a crash (`startup`), paused.
+//!    takes the next number, unpacks the backup there, creates Bark from
+//!    the words (its recovery runs), stores Bark's keys up to the pool's
+//!    highest and writes [`COMPLETE`] last.
+//! 2. With a live wallet, [`check_replaceable`] says whether it may be
+//!    replaced: only one that has never received anything.
+//! 3. [`install`] writes [`INSTALLED`] in the restore's folder, flushed to
+//!    disk with the folder's entries before it returns, so the restored
+//!    wallet is live from then on, even after a power cut. The replaced
+//!    wallet stays where it is, marked [`REPLACED`].
+//! 4. The service starts on the live wallet as after a crash (`startup`),
+//!    paused.
 //!
-//! [`finish_interrupted`] runs before a wallet is opened, so a crash between
-//! [`install`]'s two renames is finished.
+//! A crash at any point leaves either the old wallet live, beside a folder
+//! with no [`INSTALLED`] that the next restore removes, or the new one.
 
 use std::fmt;
 use std::fs;
@@ -30,7 +37,6 @@ use nostr::types::Timestamp;
 use serde_json::json;
 
 use crate::backup::{self, BackupKey, Manifest, Refused};
-use crate::backups;
 use crate::host::{ACCOUNT, ROTATION};
 use crate::keys;
 use crate::ledger::{Identity, Ledger};
@@ -38,13 +44,14 @@ use crate::startup::{LEDGER_FILE, Service};
 use crate::user_value::{RestoredAt, WordsSavedAt};
 use crate::wallet::{self, Setup};
 
-/// Written in the restore's directory once it's complete.
+/// Written in a restore's folder once it's complete.
 pub const COMPLETE: &str = "restore-complete";
-/// Written in the restore's directory as [`install`] starts: the replaced
-/// directory's path, or nothing if there was none.
-const INSTALLING: &str = "restore-installing";
-const RESTORING: &str = "restoring";
-const REPLACED: &str = "replaced-";
+/// Written in a restore's folder by [`install`]: the highest-numbered
+/// folder with it is the live wallet.
+pub const INSTALLED: &str = "restore-installed";
+/// Written in a wallet's folder once a restore has replaced it, with the
+/// replacing folder's name: it's never opened again.
+pub const REPLACED: &str = "replaced-by-restore";
 
 /// Why a restore didn't happen.
 #[derive(Debug)]
@@ -159,7 +166,7 @@ impl Recovering {
 /// A restore ready to [`install`].
 #[derive(Debug)]
 pub struct Prepared {
-    /// `<datadir>.restoring`.
+    /// Its folder, `<base>-<n>`.
     pub dir: PathBuf,
     pub manifest: Manifest,
     pub recovery: Recovery,
@@ -167,17 +174,62 @@ pub struct Prepared {
     pub keys_stored_to: Option<u32>,
 }
 
-/// The directory a restore of `datadir` is made in.
-pub fn restoring_dir(datadir: &Path) -> anyhow::Result<PathBuf> {
-    sibling(datadir, RESTORING)
+/// The live wallet's folder for the data directory `base`: the
+/// highest-numbered one marked [`INSTALLED`], else `base` itself, which may
+/// not exist yet. Fails if that wallet was replaced, as when the folder
+/// that replaced it was deleted: a replaced wallet is never opened again.
+pub fn live(base: &Path) -> anyhow::Result<PathBuf> {
+    let live = numbered(base)?
+        .into_iter()
+        .rev()
+        .find(|(_, dir)| dir.join(INSTALLED).is_file())
+        .map_or_else(|| base.to_owned(), |(_, dir)| dir);
+    anyhow::ensure!(
+        !live.join(REPLACED).exists(),
+        "the wallet in {} was replaced by a restore, and the restored wallet is missing; Cheerflow never opens a replaced wallet",
+        live.display()
+    );
+    Ok(live)
 }
 
-fn sibling(datadir: &Path, suffix: &str) -> anyhow::Result<PathBuf> {
-    let name = datadir
+/// The folders numbered after `base`, `<base>-<n>` with n from 1, in order.
+fn numbered(base: &Path) -> anyhow::Result<Vec<(u32, PathBuf)>> {
+    let name = base
         .file_name()
         .and_then(|name| name.to_str())
         .context("the data directory has no name")?;
-    Ok(datadir.with_file_name(format!("{name}.{suffix}")))
+    let prefix = format!("{name}-");
+    let parent = match base.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        None => anyhow::bail!("the data directory has no parent"),
+    };
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("couldn't list {}", parent.display()));
+        }
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(number) = entry
+            .file_name()
+            .to_str()
+            .and_then(|file| file.strip_prefix(&prefix))
+            // Digits only, no leading zero: one name per number.
+            .filter(|n| !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if entry.file_type()?.is_dir() {
+            found.push((number, entry.path()));
+        }
+    }
+    found.sort();
+    Ok(found)
 }
 
 /// Recovery words as typed: any case, any spacing.
@@ -201,32 +253,48 @@ pub fn check_backup(
     backup::open(file, &BackupKey::new(keys.backup), network).map_err(Failed::Backup)
 }
 
-/// Prepares a restore of `datadir` from `mnemonic` and the backup `file`,
-/// in [`restoring_dir`]: §2 steps 1–5. A restore left there before is
-/// replaced. On failure nothing is left there, and the live `datadir` is
-/// never touched.
+/// Prepares a restore for the data directory `base` from `mnemonic` and
+/// the backup `file`, in a new folder, the next number up: §2 steps 1–5.
+/// Restores left before and never installed are removed first. On failure
+/// nothing is left, and no wallet is touched.
 pub async fn prepare(
-    datadir: &Path,
+    base: &Path,
     setup: &Setup,
     mnemonic: &bip39::Mnemonic,
     file: &Path,
 ) -> Result<Prepared, Failed> {
-    let dir = restoring_dir(datadir)?;
-    if dir.join(INSTALLING).exists() {
-        return Err(Failed::Other(anyhow::anyhow!(
-            "an earlier restore was being installed; restart Cheerflow to finish it"
-        )));
-    }
     let opened = check_backup(file, mnemonic, setup.network)?;
-    if dir.exists() {
-        fs::remove_dir_all(&dir)
-            .with_context(|| format!("couldn't remove an earlier restore in {}", dir.display()))?;
-    }
+    let dir = next_folder(base)?;
     let result = prepare_in(&dir, setup, mnemonic, opened).await;
     if result.is_err() {
         let _ = fs::remove_dir_all(&dir);
     }
     result
+}
+
+/// Removes `base`'s numbered folders never installed, then makes the next
+/// one up, one above the highest left.
+fn next_folder(base: &Path) -> anyhow::Result<PathBuf> {
+    let mut last = 0;
+    for (number, dir) in numbered(base)? {
+        if dir.join(INSTALLED).is_file() {
+            last = number;
+        } else {
+            fs::remove_dir_all(&dir).with_context(|| {
+                format!("couldn't remove an earlier restore in {}", dir.display())
+            })?;
+        }
+    }
+    let number = last.checked_add(1).context("no restore number left")?;
+    let dir = PathBuf::from(format!("{}-{number}", base.display()));
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("couldn't create {}", parent.display()))?;
+    }
+    // Not create_dir_all: this fails if the folder exists, so two restores
+    // never share one.
+    fs::create_dir(&dir).with_context(|| format!("couldn't create {}", dir.display()))?;
+    Ok(dir)
 }
 
 async fn prepare_in(
@@ -235,7 +303,6 @@ async fn prepare_in(
     mnemonic: &bip39::Mnemonic,
     opened: backup::Opened,
 ) -> Result<Prepared, Failed> {
-    fs::create_dir_all(dir).with_context(|| format!("couldn't create {}", dir.display()))?;
     opened.unpack(dir)?;
 
     let (wallet, status) = wallet::recover_with(dir, setup, mnemonic)
@@ -345,81 +412,97 @@ pub fn check_replaceable(
 /// What [`install`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Installed {
-    /// Where the replaced wallet was moved, if there was one.
+    /// The live wallet's folder now: the restore's.
+    pub live: PathBuf,
+    /// The wallet it replaced, left where it was, if there was one.
     pub replaced: Option<PathBuf>,
 }
 
-/// Puts the prepared restore in place of `datadir`: §2 step 6. With a
-/// wallet there, `replace` must say it may go ([`check_replaceable`]), and
-/// it's moved to `<datadir>.replaced-<time>` first. Nothing of the old
-/// wallet may still be open.
-pub fn install(datadir: &Path, replace: Option<Replaceable>) -> anyhow::Result<Installed> {
-    let dir = restoring_dir(datadir)?;
+/// Makes the `prepared` restore the live wallet for the data directory
+/// `base`: §2 step 6. With a live wallet, `replace` must say it may go
+/// ([`check_replaceable`]); it's left where it is, marked [`REPLACED`].
+/// The restore is live, on disk, once this returns `Ok`; nothing is moved,
+/// so the old wallet may still be open, but the service must start again on
+/// the restored one before anything else happens.
+pub fn install(
+    base: &Path,
+    prepared: &Path,
+    replace: Option<Replaceable>,
+) -> anyhow::Result<Installed> {
     anyhow::ensure!(
-        dir.join(COMPLETE).is_file(),
+        prepared.join(COMPLETE).is_file(),
         "no complete restore in {}",
-        dir.display()
+        prepared.display()
     );
-    let replaced = if datadir.exists() {
+    let folders = numbered(base)?;
+    let (number, _) = folders
+        .iter()
+        .find(|(_, dir)| dir == prepared)
+        .with_context(|| {
+            format!(
+                "{} isn't a restore of {}",
+                prepared.display(),
+                base.display()
+            )
+        })?;
+    // Else it wouldn't be the live one.
+    anyhow::ensure!(
+        !folders
+            .iter()
+            .any(|(other, dir)| other > number && dir.join(INSTALLED).is_file()),
+        "a later restore of {} is installed",
+        base.display()
+    );
+    let current = live(base)?;
+    let replaced = if current.exists() {
         anyhow::ensure!(
             replace.is_some(),
             "a wallet is in {}; it may be replaced only if it has never received anything",
-            datadir.display()
+            current.display()
         );
-        Some(free_replaced_name(datadir, Timestamp::now().as_secs())?)
+        Some(current)
     } else {
         None
     };
-    let to = replaced
-        .as_ref()
-        .map(|path| path.display().to_string())
-        .unwrap_or_default();
-    write_synced(&dir.join(INSTALLING), to.as_bytes())?;
+    write_synced(&prepared.join(INSTALLED), b"")?;
+    sync_dir(prepared)?;
+    if let Some(parent) = prepared.parent() {
+        sync_dir(parent)?;
+    }
+    // The restore is live from here on. The mark only keeps a replaced
+    // wallet from being opened if the restored one is deleted, so failing
+    // to write it doesn't undo the install.
     if let Some(replaced) = &replaced {
-        fs::rename(datadir, replaced)
-            .with_context(|| format!("couldn't move the wallet to {}", replaced.display()))?;
+        let name = prepared.file_name().unwrap_or_default().to_string_lossy();
+        if write_synced(&replaced.join(REPLACED), name.as_bytes())
+            .and_then(|()| sync_dir(replaced))
+            .is_err()
+        {
+            eprintln!("couldn't mark {} as replaced", replaced.display());
+        }
     }
-    fs::rename(&dir, datadir)
-        .with_context(|| format!("couldn't move the restore to {}", datadir.display()))?;
-    tidy(datadir);
-    Ok(Installed { replaced })
+    Ok(Installed {
+        live: prepared.to_owned(),
+        replaced,
+    })
 }
 
-fn free_replaced_name(datadir: &Path, now: u64) -> anyhow::Result<PathBuf> {
-    let base = sibling(datadir, &format!("{REPLACED}{}", backups::utc(now)))?;
-    let mut path = base.clone();
-    let mut n = 2;
-    while path.exists() {
-        path = PathBuf::from(format!("{}-{n}", base.display()));
-        n += 1;
+/// Flushes a folder's entries, such as a file just made in it, to disk.
+fn sync_dir(dir: &Path) -> anyhow::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    // A folder opens only with FILE_FLAG_BACKUP_SEMANTICS, and
+    // FlushFileBuffers needs write access.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
     }
-    Ok(path)
-}
-
-/// Removes a finished restore's markers from the data directory.
-fn tidy(datadir: &Path) {
-    let _ = fs::remove_file(datadir.join(INSTALLING));
-    let _ = fs::remove_file(datadir.join(COMPLETE));
-}
-
-/// With no data directory, finishes an [`install`] a crash interrupted:
-/// a restore that had started installing is put in place. `install` marks
-/// that before moving anything, so a crash never leaves a wallet moved aside
-/// without it. Anything else, such as a restore never installed, or a
-/// wallet replaced before, is left alone. Run before opening a wallet, so a
-/// crash never leaves an empty place where one is made anew. Returns
-/// whether it finished one.
-pub fn finish_interrupted(datadir: &Path) -> anyhow::Result<bool> {
-    if datadir.exists() {
-        return Ok(false);
-    }
-    let dir = restoring_dir(datadir)?;
-    if dir.join(COMPLETE).is_file() && dir.join(INSTALLING).is_file() {
-        fs::rename(&dir, datadir)?;
-        tidy(datadir);
-        return Ok(true);
-    }
-    Ok(false)
+    options
+        .open(dir)
+        .and_then(|folder| folder.sync_all())
+        .with_context(|| format!("couldn't flush {} to disk", dir.display()))
 }
 
 fn write_synced(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
@@ -452,22 +535,26 @@ mod tests {
         }
     }
 
-    /// A prepared restore of `datadir`, as [`prepare`] leaves it.
-    fn prepared(datadir: &Path) -> PathBuf {
-        let dir = restoring_dir(datadir).unwrap();
-        fs::create_dir_all(&dir).unwrap();
+    /// A restore prepared in `dir`, as [`prepare`] leaves it.
+    fn prepared(dir: &Path) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
         fs::write(dir.join("mnemonic"), b"restored").unwrap();
         fs::write(dir.join(COMPLETE), b"").unwrap();
-        dir
+        dir.to_owned()
     }
 
-    fn live(datadir: &Path) {
-        fs::create_dir_all(datadir).unwrap();
-        fs::write(datadir.join("mnemonic"), b"live").unwrap();
+    fn live_wallet(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("mnemonic"), b"live").unwrap();
     }
 
     fn words_in(dir: &Path) -> String {
         fs::read_to_string(dir.join("mnemonic")).unwrap()
+    }
+
+    /// The folder numbered `n` after `base`.
+    fn nth(base: &Path, n: u32) -> PathBuf {
+        PathBuf::from(format!("{}-{n}", base.display()))
     }
 
     const WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -483,122 +570,161 @@ mod tests {
     }
 
     #[test]
-    fn a_first_restore_is_renamed_into_place() {
+    fn the_live_wallet_is_the_highest_installed_folder() {
+        let temp = TempDir::new("live");
+        let base = temp.0.join("regtest");
+        // Nothing yet: the first wallet goes in the base.
+        assert_eq!(live(&base).unwrap(), base);
+        live_wallet(&base);
+        assert_eq!(live(&base).unwrap(), base);
+        // Folders without the mark, and other names, don't count.
+        prepared(&nth(&base, 3));
+        for other in ["regtest-01", "regtest-x", "regtest.restoring", "regtest-"] {
+            fs::create_dir_all(temp.0.join(other)).unwrap();
+            fs::write(temp.0.join(other).join(INSTALLED), b"").unwrap();
+        }
+        fs::write(temp.0.join("regtest-9"), b"a file").unwrap();
+        assert_eq!(live(&base).unwrap(), base);
+        fs::write(nth(&base, 3).join(INSTALLED), b"").unwrap();
+        prepared(&nth(&base, 2));
+        fs::write(nth(&base, 2).join(INSTALLED), b"").unwrap();
+        assert_eq!(live(&base).unwrap(), nth(&base, 3));
+        // Numbers compare as numbers.
+        prepared(&nth(&base, 10));
+        fs::write(nth(&base, 10).join(INSTALLED), b"").unwrap();
+        assert_eq!(live(&base).unwrap(), nth(&base, 10));
+    }
+
+    #[test]
+    fn a_first_restore_is_installed_where_it_was_made() {
         let temp = TempDir::new("first");
-        let datadir = temp.0.join("regtest");
-        prepared(&datadir);
+        let base = temp.0.join("regtest");
+        let dir = prepared(&nth(&base, 1));
         assert_eq!(
-            install(&datadir, None).unwrap(),
-            Installed { replaced: None }
+            install(&base, &dir, None).unwrap(),
+            Installed {
+                live: dir.clone(),
+                replaced: None
+            }
         );
-        assert_eq!(words_in(&datadir), "restored");
-        assert!(!datadir.join(COMPLETE).exists() && !datadir.join(INSTALLING).exists());
-        assert!(!restoring_dir(&datadir).unwrap().exists());
+        assert_eq!(live(&base).unwrap(), dir);
+        assert_eq!(words_in(&dir), "restored");
+        assert!(!base.exists());
     }
 
     #[test]
     fn an_unfinished_restore_is_never_installed() {
         let temp = TempDir::new("unfinished");
-        let datadir = temp.0.join("regtest");
-        let dir = prepared(&datadir);
+        let base = temp.0.join("regtest");
+        let dir = prepared(&nth(&base, 1));
         fs::remove_file(dir.join(COMPLETE)).unwrap();
-        assert!(install(&datadir, None).is_err());
-        assert!(!datadir.exists());
+        assert!(install(&base, &dir, None).is_err());
+        assert_eq!(live(&base).unwrap(), base);
+        // Nor one that isn't this data directory's.
+        let elsewhere = prepared(&temp.0.join("other-1"));
+        assert!(install(&base, &elsewhere, None).is_err());
+        assert_eq!(live(&base).unwrap(), base);
     }
 
     #[test]
-    fn a_wallet_is_replaced_only_when_allowed_and_is_kept() {
+    fn a_wallet_is_replaced_only_when_allowed_and_stays_where_it_was() {
         let temp = TempDir::new("replace");
-        let datadir = temp.0.join("regtest");
-        live(&datadir);
-        prepared(&datadir);
-        assert!(install(&datadir, None).is_err());
-        assert_eq!(words_in(&datadir), "live");
+        let base = temp.0.join("regtest");
+        live_wallet(&base);
+        let dir = prepared(&nth(&base, 1));
+        assert!(install(&base, &dir, None).is_err());
+        assert_eq!(live(&base).unwrap(), base);
 
-        let installed = install(&datadir, Some(Replaceable(()))).unwrap();
-        let replaced = installed.replaced.unwrap();
-        assert_eq!(words_in(&datadir), "restored");
-        assert_eq!(words_in(&replaced), "live");
-        assert!(
-            replaced
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("regtest.replaced-")
+        let installed = install(&base, &dir, Some(Replaceable(()))).unwrap();
+        assert_eq!(installed.replaced.as_deref(), Some(base.as_path()));
+        assert_eq!(live(&base).unwrap(), dir);
+        assert_eq!(words_in(&base), "live");
+        assert_eq!(
+            fs::read_to_string(base.join(REPLACED)).unwrap(),
+            "regtest-1"
         );
+
+        // A replaced wallet is never opened again, even with the restored
+        // one gone.
+        fs::remove_dir_all(&dir).unwrap();
+        let error = live(&base).unwrap_err();
+        assert!(error.to_string().contains("never opens a replaced wallet"));
+    }
+
+    /// What a folder rename can't do on Windows: install with files open in
+    /// both wallets, as the service and the overlay hold them.
+    #[test]
+    fn installs_with_files_open_in_both_wallets() {
+        let temp = TempDir::new("open-files");
+        let base = temp.0.join("regtest");
+        live_wallet(&base);
+        let dir = prepared(&nth(&base, 1));
+        let _old = fs::File::open(base.join("mnemonic")).unwrap();
+        let _new = fs::File::open(dir.join("mnemonic")).unwrap();
+        install(&base, &dir, Some(Replaceable(()))).unwrap();
+        assert_eq!(live(&base).unwrap(), dir);
     }
 
     #[test]
-    fn a_crash_after_moving_the_wallet_aside_finishes_the_install() {
-        let temp = TempDir::new("crash-1");
-        let datadir = temp.0.join("regtest");
-        live(&datadir);
-        let dir = prepared(&datadir);
-        // As `install` would, stopped after its first rename.
-        let replaced = free_replaced_name(&datadir, 1_764_400_000).unwrap();
-        fs::write(dir.join(INSTALLING), replaced.display().to_string()).unwrap();
-        fs::rename(&datadir, &replaced).unwrap();
-        // A new restore doesn't clear it away.
+    fn an_older_restore_never_displaces_a_later_one() {
+        let temp = TempDir::new("order");
+        let base = temp.0.join("regtest");
+        let older = prepared(&nth(&base, 1));
+        let later = prepared(&nth(&base, 2));
+        install(&base, &later, None).unwrap();
+        assert!(install(&base, &older, Some(Replaceable(()))).is_err());
+        assert_eq!(live(&base).unwrap(), later);
+    }
+
+    #[test]
+    fn a_restore_takes_the_next_number_and_clears_abandoned_ones() {
+        let temp = TempDir::new("numbers");
+        let base = temp.0.join("regtest");
+        // The first restore of a data directory that doesn't exist yet.
+        assert_eq!(next_folder(&base).unwrap(), nth(&base, 1));
+        assert!(nth(&base, 1).is_dir() && !base.exists());
+        // Left unfinished: cleared, and its number taken again.
+        assert_eq!(next_folder(&base).unwrap(), nth(&base, 1));
+
+        live_wallet(&base);
+        let installed = prepared(&nth(&base, 3));
+        fs::write(installed.join(INSTALLED), b"").unwrap();
+        // Left by restores never installed, or crashes while preparing.
+        prepared(&nth(&base, 2));
+        fs::create_dir_all(nth(&base, 7)).unwrap();
+        assert_eq!(next_folder(&base).unwrap(), nth(&base, 4));
+        assert!(!nth(&base, 1).exists() && !nth(&base, 2).exists() && !nth(&base, 7).exists());
+        assert_eq!(words_in(&base), "live");
+        assert_eq!(words_in(&installed), "restored");
+        assert_eq!(live(&base).unwrap(), installed);
+    }
+
+    #[test]
+    fn a_bad_backup_writes_nothing() {
+        let temp = TempDir::new("bad-backup");
+        let base = temp.0.join("regtest");
+        prepared(&nth(&base, 1));
         let setup = Setup {
             network: bitcoin::Network::Regtest,
             config: bark::Config::network_default(bitcoin::Network::Regtest),
         };
         let words = parse_words(WORDS).unwrap();
         let refused = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
             .build()
             .unwrap()
-            .block_on(prepare(&datadir, &setup, &words, &temp.0.join("none.tar")));
-        assert!(matches!(refused, Err(Failed::Other(_))), "{refused:?}");
-        assert!(dir.join(INSTALLING).exists());
-
-        assert!(finish_interrupted(&datadir).unwrap());
-        assert_eq!(words_in(&datadir), "restored");
-        assert_eq!(words_in(&replaced), "live");
-        assert!(!datadir.join(INSTALLING).exists());
-        assert!(!finish_interrupted(&datadir).unwrap());
+            .block_on(prepare(&base, &setup, &words, &temp.0.join("none.tar")));
+        assert!(matches!(refused, Err(Failed::Backup(_))), "{refused:?}");
+        // Not even the clearing up.
+        assert!(nth(&base, 1).exists() && !nth(&base, 2).exists());
     }
 
     #[test]
-    fn a_crash_after_both_renames_leaves_only_markers_to_tidy() {
-        let temp = TempDir::new("crash-2");
-        let datadir = temp.0.join("regtest");
-        let dir = prepared(&datadir);
-        fs::write(dir.join(INSTALLING), b"").unwrap();
-        fs::rename(&dir, &datadir).unwrap();
-        assert!(!finish_interrupted(&datadir).unwrap());
-        // Markers left in a live directory do no harm.
-        assert_eq!(words_in(&datadir), "restored");
-    }
-
-    #[test]
-    fn a_restore_never_installed_or_a_replaced_wallet_is_left_alone() {
-        let temp = TempDir::new("abandoned");
-        let datadir = temp.0.join("regtest");
-        // At first launch, with a complete restore never installed: the app
-        // makes a new wallet beside it rather than installing it unasked.
-        prepared(&datadir);
-        assert!(!finish_interrupted(&datadir).unwrap());
-        assert!(!datadir.exists());
-        // A wallet replaced before is never brought back on its own.
-        let replaced = free_replaced_name(&datadir, 1_764_400_000).unwrap();
-        live(&replaced);
-        assert!(!finish_interrupted(&datadir).unwrap());
-        assert!(!datadir.exists());
-        // Beside a live wallet, nothing happens either.
-        live(&datadir);
-        assert!(!finish_interrupted(&datadir).unwrap());
-        assert_eq!(words_in(&datadir), "live");
-    }
-
-    #[test]
-    fn replaced_names_never_collide() {
-        let temp = TempDir::new("names");
-        let datadir = temp.0.join("regtest");
-        let first = free_replaced_name(&datadir, 1_764_400_000).unwrap();
-        fs::create_dir_all(&first).unwrap();
-        let second = free_replaced_name(&datadir, 1_764_400_000).unwrap();
-        assert_ne!(first, second);
-        assert!(second.to_str().unwrap().ends_with("Z-2"));
+    fn folders_flush_to_disk() {
+        let temp = TempDir::new("sync");
+        sync_dir(&temp.0).unwrap();
+        fs::write(temp.0.join("file"), b"").unwrap();
+        sync_dir(&temp.0).unwrap();
+        assert!(sync_dir(&temp.0.join("missing")).is_err());
     }
 }

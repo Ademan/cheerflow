@@ -101,16 +101,17 @@ pub struct Opened {
     pub repairs: Repairs,
     /// Whether the wallet was created just now.
     pub created: bool,
+    /// The live wallet's folder ([`restore::live`]): everything of this
+    /// installation is there.
+    pub datadir: std::path::PathBuf,
 }
 
-/// Opens the wallet in `datadir`, creating it first if there's none, or
-/// creating it never finished, and `create` allows; derives the
-/// installation's keys from its seed and starts the service
-/// ([`startup::start`]).
-pub async fn open(datadir: &Path, setup: &Setup, create: bool) -> anyhow::Result<Opened> {
-    // A restore a crash interrupted is finished before anything could make
-    // a new wallet in its place.
-    restore::finish_interrupted(datadir)?;
+/// Opens the live wallet of the data directory `base` ([`restore::live`]),
+/// creating it first if there's none, or creating it never finished, and
+/// `create` allows; derives the installation's keys from its seed and
+/// starts the service ([`startup::start`]).
+pub async fn open(base: &Path, setup: &Setup, create: bool) -> anyhow::Result<Opened> {
+    let datadir = &restore::live(base)?;
     let found = wallet::found(datadir).await?;
     let created = create && found != Found::Wallet;
     if found == Found::Unfinished && !create {
@@ -138,6 +139,7 @@ pub async fn open(datadir: &Path, setup: &Setup, create: bool) -> anyhow::Result
         pool_size,
         repairs,
         created,
+        datadir: datadir.clone(),
     })
 }
 

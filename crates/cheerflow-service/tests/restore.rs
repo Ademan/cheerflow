@@ -930,7 +930,8 @@ async fn restores_from_a_backup_file() {
     drop(service);
 
     let fresh = dir.0.join("fresh");
-    let restoring = restore::restoring_dir(&fresh).unwrap();
+    // Where a restore would be made: nothing is left there on failure.
+    let restoring = PathBuf::from(format!("{}-1", fresh.display()));
     let other = bip39::Mnemonic::generate(12).unwrap();
     let wrong = in_turn(Box::pin(restore::prepare(&fresh, &setup, &other, &file))).await;
     assert!(matches!(wrong, Err(Failed::Backup(_))), "{wrong:?}");
@@ -955,7 +956,10 @@ async fn restores_from_a_backup_file() {
     assert!(prepared.keys_stored_to.is_some());
     // Paid after the recovery, before the service starts.
     pay_ark(&late, 12_000);
-    assert_eq!(restore::install(&fresh, None).unwrap().replaced, None);
+    let installed = restore::install(&fresh, &prepared.dir, None).unwrap();
+    assert_eq!(installed.replaced, None);
+    assert_eq!(restore::live(&fresh).unwrap(), installed.live);
+    let fresh = installed.live;
     let fresh_ledger = fresh.join(LEDGER_FILE);
     let (mut restored, _) = in_turn(Box::pin(startup::start(&fresh, &setup, service_key, size)))
         .await
@@ -1000,10 +1004,10 @@ async fn restores_from_a_backup_file() {
         .unwrap()
         .unwrap();
     drop(service);
-    let replaced = restore::install(&empty, Some(replaceable))
-        .unwrap()
-        .replaced
-        .unwrap();
-    assert_eq!(wallet::mnemonic(&empty).unwrap(), mnemonic);
-    assert_eq!(wallet::mnemonic(&replaced).unwrap(), empty_words);
+    let installed = restore::install(&empty, &prepared.dir, Some(replaceable)).unwrap();
+    // The replaced wallet stays where it was; the restore is live beside it.
+    assert_eq!(installed.replaced.as_deref(), Some(empty.as_path()));
+    assert_eq!(restore::live(&empty).unwrap(), installed.live);
+    assert_eq!(wallet::mnemonic(&installed.live).unwrap(), mnemonic);
+    assert_eq!(wallet::mnemonic(&empty).unwrap(), empty_words);
 }
