@@ -298,7 +298,10 @@ write_captaind_config() {
 		htlc_expiry_delta = 6
 		htlc_send_expiry_delta = 258
 		max_user_invoice_cltv_delta = 58
-		invoice_expiry = "10m"
+		# Second's mainnet server's (48 hours), longer than a cheer's 10
+		# minutes, so tests tell an invoice with the request's own expiry
+		# from one with the server's.
+		invoice_expiry = "48h"
 		receive_htlc_forward_timeout = "30s"
 		ln_receive_anti_dos_required = false
 		ln_max_fee_ppm = 900000
