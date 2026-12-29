@@ -12,6 +12,7 @@ cheerflow-theme = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 dioxus = { workspace = true }
+log = { workspace = true }
 nostr = { workspace = true }
 rustls = { workspace = true }
 serde_json = { workspace = true }

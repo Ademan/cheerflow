@@ -137,6 +137,44 @@ a.drag { display: inline-block; font-weight: 600; color: var(--cf-on-primary); b
 ";
 
 /// Prints a line prefixed with the time since launch.
+/// Prints what the libraries log (Bark's especially: its daemon's sync,
+/// Lightning claims, reconnects) to stdout beside the app's own lines.
+/// `CHEERFLOW_LOG` sets the level: `off`, `error`, `warn`, `info` (the
+/// default: Bark's info and every crate's warnings), `debug` or `trace`
+/// (every crate's, at that level).
+struct Logger {
+    /// The level for every crate, if `CHEERFLOW_LOG` set one.
+    all: Option<log::LevelFilter>,
+}
+
+impl Logger {
+    fn install() {
+        let all = std::env::var("CHEERFLOW_LOG").ok().and_then(|level| level.parse().ok());
+        let logger = Box::leak(Box::new(Logger { all }));
+        if log::set_logger(logger).is_ok() {
+            log::set_max_level(all.unwrap_or(log::LevelFilter::Info));
+        }
+    }
+}
+
+impl log::Log for Logger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        match self.all {
+            Some(all) => metadata.level() <= all,
+            None if metadata.target().starts_with("bark") => metadata.level() <= log::Level::Info,
+            None => metadata.level() <= log::Level::Warn,
+        }
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            log(format!("{} {}: {}", record.level(), record.target(), record.args()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn log(line: impl std::fmt::Display) {
     let started = STARTED.get_or_init(Instant::now);
     println!("[{:>8.3}s] {line}", started.elapsed().as_secs_f64());
@@ -184,6 +222,12 @@ struct Channels {
 
 fn main() -> anyhow::Result<()> {
     STARTED.get_or_init(Instant::now);
+    Logger::install();
+    // The lines count seconds from here; this ties them to the clock.
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    log(format!("Started at {unix} (Unix seconds, UTC)"));
     // Bark's gRPC client uses rustls, which needs a crypto provider chosen
     // before the first connection.
     rustls::crypto::ring::default_provider()
@@ -1654,3 +1698,28 @@ fn RecoveryView(backed_up: Option<bool>, words: Option<Vec<String>>) -> Element 
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use log::{Level, LevelFilter, Log, Metadata};
+
+    use super::Logger;
+
+    fn shows(logger: &Logger, level: Level, target: &str) -> bool {
+        logger.enabled(&Metadata::builder().level(level).target(target).build())
+    }
+
+    #[test]
+    fn the_logger_shows_bark_s_info_and_every_warning() {
+        let default = Logger { all: None };
+        assert!(shows(&default, Level::Info, "bark::daemon"));
+        assert!(!shows(&default, Level::Debug, "bark::daemon"));
+        assert!(shows(&default, Level::Warn, "rustls::conn"));
+        assert!(!shows(&default, Level::Info, "rustls::conn"));
+        let debug = Logger { all: Some(LevelFilter::Debug) };
+        assert!(shows(&debug, Level::Debug, "rustls::conn"));
+        assert!(!shows(&debug, Level::Trace, "bark::daemon"));
+        let off = Logger { all: Some(LevelFilter::Off) };
+        assert!(!shows(&off, Level::Error, "bark::daemon"));
+    }
+}

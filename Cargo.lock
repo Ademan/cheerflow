@@ -1269,6 +1269,7 @@ dependencies = [
  "cheerflow-theme",
  "clap",
  "dioxus",
+ "log",
  "nostr",
  "rustls",
  "serde_json",

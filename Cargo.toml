@@ -48,6 +48,8 @@ qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
 anyhow = "1"
 bip39 = "2"
 clap = { version = "4.6", features = ["derive"] }
+# Bark logs through `log`; the app prints it (cheerflow-wallet's logger).
+log = "0.4"
 dirs = "=7.0.0"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio = "1.35"
