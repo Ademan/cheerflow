@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use cheerflow_proto::currency::Currency;
@@ -62,6 +62,10 @@ const BALANCE_INTERVAL: Duration = Duration::from_secs(30);
 /// takes more than the 2 MiB tokio gives a thread by default, at least in a
 /// debug build.
 const SERVICE_STACK: usize = 8 * 1024 * 1024;
+
+/// A Skip alert asked longer ago than this (while the service started) is
+/// too late: it would end whatever alert is showing by then.
+const SKIP_STALE: Duration = Duration::from_secs(3);
 
 /// How long quitting waits for the service to publish `paused` and stop.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -116,6 +120,12 @@ pub enum Request {
     /// Set the refresh thresholds, in sats as typed: when paused, while
     /// accepting.
     SetRefresh(String, String),
+    /// End the alert showing on every alert overlay, as `overlay skip`
+    /// does on one: asked `asked`, from the tray or the window.
+    SkipAlert {
+        from_tray: bool,
+        asked: Instant,
+    },
     /// Set the word filter's words, as typed: one per line.
     SetBlockedWords(String),
     /// Pause, then quit once nothing's pending (refreshes, claims).
@@ -164,6 +174,10 @@ pub struct Options {
     /// tray's Quit.
     pub risk: Arc<Mutex<Risk>>,
     pub on_failure: OnFailure,
+    /// Brings the window forward from the service thread, for what the
+    /// streamer must see now (a Skip alert from the tray that skipped
+    /// nothing); set once the window can be shown.
+    pub on_attention: OnFailure,
 }
 
 /// Starts the service thread. The thread isn't joined: quitting waits for
@@ -251,7 +265,7 @@ async fn run(
             }
             Err(error) if error.downcast_ref::<NotCreated>().is_some() => {
                 let _ = updates.send(Update::Unreachable(format!("{error:#}")));
-                if !wait_to_retry(retry, requests).await {
+                if !wait_to_retry(retry, requests, &options.on_attention, &updates).await {
                     return Ok(Next::Stop);
                 }
                 retry = (retry * 2).min(CREATE_RETRY_MAX);
@@ -360,7 +374,12 @@ async fn run(
 /// Waits `delay` before the wallet is tried again. `false`: the window asked
 /// to quit, which is answered, or is gone. Without a wallet there's nothing
 /// to pause or wait for, and the window offers nothing else.
-async fn wait_to_retry(delay: Duration, requests: &mut mpsc::UnboundedReceiver<Request>) -> bool {
+async fn wait_to_retry(
+    delay: Duration,
+    requests: &mut mpsc::UnboundedReceiver<Request>,
+    attention: &OnFailure,
+    updates: &mpsc::UnboundedSender<Update>,
+) -> bool {
     let wait = tokio::time::sleep(delay);
     tokio::pin!(wait);
     loop {
@@ -372,6 +391,12 @@ async fn wait_to_retry(delay: Duration, requests: &mut mpsc::UnboundedReceiver<R
                     return false;
                 }
                 None => return false,
+                Some(Request::SkipAlert { from_tray, .. }) => skipped(
+                    Err("Cheerflow isn't running yet, so nothing was skipped.".to_owned()),
+                    from_tray,
+                    attention,
+                    updates,
+                ),
                 Some(_) => {}
             },
         }
@@ -503,6 +528,7 @@ async fn run_session(
         store,
         overlay,
         risk: options.risk.clone(),
+        attention: options.on_attention.clone(),
         datadir: datadir.to_owned(),
         base: options.datadir.clone(),
         setup: options.setup.clone(),
@@ -548,6 +574,8 @@ struct Parts<'a> {
     store: &'a Store,
     overlay: &'a Overlay,
     risk: Arc<Mutex<Risk>>,
+    /// Brings the window forward (`Options::on_attention`).
+    attention: OnFailure,
     /// The live wallet's folder.
     datadir: PathBuf,
     /// The data directory, which restores are made beside.
@@ -636,6 +664,7 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
     let base = parts.base;
     let setup = parts.setup;
     let risk = parts.risk;
+    let attention = parts.attention;
     // A restore being prepared, and one prepared whose recovery was
     // incomplete, waiting for the streamer.
     let mut preparing: Option<Preparing> = None;
@@ -839,6 +868,19 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                             let _ = updates.send(Update::RefreshSaving(Saving::Failed(why)));
                         }
                     }
+                }
+                Some(Request::SkipAlert { from_tray, asked }) => {
+                    let said = if asked.elapsed() > SKIP_STALE {
+                        Err("Cheerflow was still starting, so nothing was skipped. Skip again if an alert is showing.".to_owned())
+                    } else {
+                        match overlay.skip_everywhere().await {
+                            Ok(0) => Err("No alert overlay to skip: add an alert box under Overlays for OBS.".to_owned()),
+                            Ok(1) => Ok("Skipped on your alert overlay.".to_owned()),
+                            Ok(n) => Ok(format!("Skipped on your {n} alert overlays.")),
+                            Err(error) => Err(format!("Couldn't skip: {error:#}")),
+                        }
+                    };
+                    skipped(said, from_tray, &attention, updates);
                 }
                 Some(Request::SetBlockedWords(text)) => {
                     let words = filter::parse(&text);
@@ -1095,6 +1137,28 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
 }
 
 /// A task's result once it's done; never, if there's none.
+/// Says what Skip alert did. Skipping nothing is also put in Activity, and
+/// brings the window forward if asked from the tray, where the streamer
+/// would otherwise think it skipped.
+fn skipped(
+    said: Result<String, String>,
+    from_tray: bool,
+    attention: &OnFailure,
+    updates: &mpsc::UnboundedSender<Update>,
+) {
+    if let Err(why) = &said {
+        let _ = updates.send(Update::Notice(why.clone()));
+    }
+    let failed = said.is_err();
+    let _ = updates.send(Update::Skipped(said));
+    if failed
+        && from_tray
+        && let Some(show) = attention.get()
+    {
+        show();
+    }
+}
+
 async fn joined<T>(task: &mut Option<JoinHandle<T>>) -> Result<T, tokio::task::JoinError> {
     match task {
         Some(task) => task.await,
@@ -1565,6 +1629,7 @@ mod tests {
             spa_url: "http://localhost:8080/".to_owned(),
             risk: Arc::default(),
             on_failure: OnFailure::default(),
+            on_attention: OnFailure::default(),
         };
         let risk = options.risk.clone();
         let (requests, mut updates) = start(options);
@@ -1739,6 +1804,28 @@ mod tests {
             "the test alert's note",
             |u| matches!(u, Update::OverlayNote { id, .. } if *id == alert),
         );
+        // Skip alert reaches the alert box; one asked while the service
+        // was starting skips nothing, and says so.
+        requests
+            .send(Request::SkipAlert {
+                from_tray: false,
+                asked: Instant::now(),
+            })
+            .unwrap();
+        wait_for(&mut updates, "skipped", |u| {
+            *u == Update::Skipped(Ok("Skipped on your alert overlay.".to_owned()))
+        });
+        requests
+            .send(Request::SkipAlert {
+                from_tray: false,
+                asked: Instant::now() - 2 * SKIP_STALE,
+            })
+            .unwrap();
+        wait_for(
+            &mut updates,
+            "a late skip refused",
+            |u| matches!(u, Update::Skipped(Err(why)) if why.contains("still starting")),
+        );
         // Showing a cheer that isn't there says so.
         requests
             .send(Request::ShowCheer("r_nope".to_owned()))
@@ -1882,6 +1969,7 @@ mod tests {
             spa_url: "http://localhost:8080/".to_owned(),
             risk: Arc::default(),
             on_failure: OnFailure::default(),
+            on_attention: OnFailure::default(),
         }
     }
 
@@ -1909,6 +1997,7 @@ mod tests {
             spa_url: "http://localhost:8080/".to_owned(),
             risk: Arc::default(),
             on_failure: OnFailure::default(),
+            on_attention: OnFailure::default(),
         });
         wait_for(&mut updates, "unreachable", |u| {
             matches!(u, Update::Unreachable(_))
@@ -1940,6 +2029,7 @@ mod tests {
             spa_url: "http://localhost:8080/".to_owned(),
             risk: Arc::default(),
             on_failure,
+            on_attention: OnFailure::default(),
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let error = loop {

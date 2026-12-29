@@ -175,6 +175,8 @@ struct Channels {
     risk: Arc<Mutex<Risk>>,
     /// Set once the window can be shown from the service thread.
     on_failure: OnFailure,
+    /// Likewise: brings the window forward, for what the streamer must see.
+    on_attention: OnFailure,
     /// Whether the service stopped with an error: the window then shows
     /// only that, and closing it quits.
     failed: Arc<AtomicBool>,
@@ -193,12 +195,14 @@ fn main() -> anyhow::Result<()> {
     log(format!("Opening the wallet in {}", options.datadir.display()));
     let risk = options.risk.clone();
     let on_failure = options.on_failure.clone();
+    let on_attention = options.on_attention.clone();
     let (requests, updates) = service::start(options);
     let channels = Channels {
         requests,
         updates: Arc::new(Mutex::new(Some(updates))),
         risk,
         on_failure,
+        on_attention,
         failed: Arc::default(),
     };
 
@@ -240,12 +244,14 @@ fn options(cli: Cli) -> anyhow::Result<Options> {
         spa_url,
         risk: Arc::default(),
         on_failure: OnFailure::default(),
+        on_attention: OnFailure::default(),
     })
 }
 
 /// The tray icon and its menu item ids.
 struct Tray {
     _icon: TrayIcon,
+    skip: MenuId,
     show: MenuId,
     quit: MenuId,
 }
@@ -256,10 +262,11 @@ struct Tray {
 /// Uncaught, Dioxus would catch it and render nothing, and the window, set to
 /// hide on close, could then never quit.
 fn build_tray() -> anyhow::Result<Tray> {
+    let skip = MenuItem::new("Skip alert", true, None);
     let show = MenuItem::new("Show", true, None);
     let quit = MenuItem::new("Quit", true, None);
     let menu = Menu::new();
-    menu.append_items(&[&show, &quit])?;
+    menu.append_items(&[&skip, &show, &quit])?;
     let mut builder = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Cheerflow");
@@ -268,7 +275,12 @@ fn build_tray() -> anyhow::Result<Tray> {
     }
     let icon = std::panic::catch_unwind(AssertUnwindSafe(|| builder.build()))
         .map_err(|_| anyhow::anyhow!("libappindicator couldn't be loaded"))??;
-    Ok(Tray { _icon: icon, show: show.id().clone(), quit: quit.id().clone() })
+    Ok(Tray {
+        _icon: icon,
+        skip: skip.id().clone(),
+        show: show.id().clone(),
+        quit: quit.id().clone(),
+    })
 }
 
 /// Pauses cheers and stops the service, then exits the process. `launch`
@@ -364,6 +376,7 @@ fn App() -> Element {
     };
     {
         let (tray, desktop) = (tray.clone(), window());
+        let requests = channels.requests.clone();
         let ask_to_quit = ask_to_quit.clone();
         let focus_pending = focus_pending.clone();
         // Not use_tray_menu_event_handler: muda keeps only the first event
@@ -371,7 +384,10 @@ fn App() -> Element {
         // clicks arrive as muda menu events (Dioxus 0.7.10).
         use_muda_event_handler(move |event| {
             let Some(tray) = &tray else { return };
-            if event.id == tray.show {
+            if event.id == tray.skip {
+                // The window stays where it is unless nothing was skipped.
+                let _ = requests.send(Request::SkipAlert { from_tray: true, asked: Instant::now() });
+            } else if event.id == tray.show {
                 desktop.window.set_visible(true);
                 focus_pending.store(true, Ordering::SeqCst);
             } else if event.id == tray.quit {
@@ -384,12 +400,17 @@ fn App() -> Element {
     // tray if it was hidden there: no window may look as if it still works.
     use_hook(|| {
         let (failed, desktop) = (channels.failed.clone(), window());
+        let (attention_focus, attention_window) = (focus_pending.clone(), desktop.window.clone());
         let focus_pending = focus_pending.clone();
         let window = desktop.window.clone();
         let _ = channels.on_failure.set(Box::new(move || {
             failed.store(true, Ordering::SeqCst);
             window.set_visible(true);
             focus_pending.store(true, Ordering::SeqCst);
+        }));
+        let _ = channels.on_attention.set(Box::new(move || {
+            attention_window.set_visible(true);
+            attention_focus.store(true, Ordering::SeqCst);
         }));
     });
     {
@@ -707,6 +728,19 @@ fn App() -> Element {
                             "Start stream"
                         }
                     }
+                }
+                // Ends the alert showing on every alert overlay, as the
+                // tray's Skip alert does.
+                button {
+                    disabled: !running,
+                    title: "End the alert showing now, on every alert overlay. Alerts waiting still play.",
+                    onclick: { let requests = requests.clone(); move |_| { let _ = requests.send(Request::SkipAlert { from_tray: false, asked: Instant::now() }); } },
+                    "Skip alert"
+                }
+                match &current.skip_status {
+                    Some(Ok(said)) => rsx! { output { role: "status", "{said}" } },
+                    Some(Err(why)) => rsx! { output { role: "status", class: "error", "{why}" } },
+                    None => rsx! {},
                 }
             }
             if let Some(text) = current.stream.as_ref().filter(|_| running).and_then(|stream| stream.describe(now)) {

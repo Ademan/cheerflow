@@ -465,6 +465,8 @@ pub struct State {
     pub thresholds: Option<Thresholds>,
     /// The last attempt to change the thresholds.
     pub refresh_saving: Option<Saving>,
+    /// What the last Skip alert did, or why it skipped nothing.
+    pub skip_status: Option<Result<String, String>>,
     /// The words hidden in cheers on stream (the word filter).
     pub blocked_words: Option<Vec<String>>,
     /// The last attempt to change them.
@@ -524,6 +526,8 @@ pub enum Update {
     RefreshSaving(Saving),
     BlockedWords(Vec<String>),
     BlockedSaving(Saving),
+    /// What Skip alert did, or why it skipped nothing.
+    Skipped(Result<String, String>),
     Candidates(Vec<Candidate>),
     ReviewNote(String),
     Settings(Form),
@@ -602,6 +606,7 @@ impl State {
             Update::RefreshSaving(saving) => self.refresh_saving = Some(saving),
             Update::BlockedWords(words) => self.blocked_words = Some(words),
             Update::BlockedSaving(saving) => self.blocked_saving = Some(saving),
+            Update::Skipped(said) => self.skip_status = Some(said),
             Update::Candidates(candidates) => self.candidates = Some(candidates),
             Update::ReviewNote(note) => self.review_note = Some(note),
             Update::Settings(form) => self.settings = Some(form),
