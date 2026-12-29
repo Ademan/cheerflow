@@ -43,6 +43,15 @@ use serde_json::json;
 /// unsent replies retried, besides when Bark reports a movement.
 pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
 
+/// How often open Lightning invoices are checked for a payment to claim
+/// ([`Runner::claim_lightning`]), besides the server's notice. With the
+/// computer's clock 15 s or more behind the server's, the server refuses
+/// Bark's subscription to its notices, and Bark's daemon then checks every
+/// other minute; a held payment may be handed back before then, the payer's
+/// wallet failing. Second's held one for over 90 s (`phase-e-findings.md`
+/// E44).
+pub const LIGHTNING_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
 /// A relay's answer that takes this long or longer is logged
 /// ([`Runner::relay_answered`]).
 const SLOW_RELAY: Duration = Duration::from_secs(2);
@@ -396,6 +405,11 @@ pub async fn run(
         .take_answers()
         .context("the relays' answers were taken")?;
     maintenance.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut lightning = interval_at(
+        Instant::now() + LIGHTNING_CHECK_INTERVAL,
+        LIGHTNING_CHECK_INTERVAL,
+    );
+    lightning.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             wrap = runner.relays.next_wrap() => match wrap {
@@ -413,6 +427,7 @@ pub async fn run(
                     runner.publish_status().await;
                 }
             }
+            _ = lightning.tick() => runner.claim_lightning().await,
             _ = maintenance.tick() => {
                 runner.maintain().await;
                 runner.check_recovery(false).await;
@@ -867,6 +882,31 @@ impl<R: Rates, S: Sink> Runner<R, S> {
                 self.report(Report::Fed(prepared));
             }
             Err(error) => self.fail("overlay feed", error),
+        }
+    }
+
+    /// Claims what's been paid to open Lightning invoices: one request to
+    /// the server per open invoice, none without one. A claim is a movement,
+    /// which Bark reports, so the cheer is then reconciled and credited.
+    async fn claim_lightning(&mut self) {
+        let wallet = &self.service.wallet;
+        let claimed = async {
+            let mut first_error = None;
+            for receive in wallet.pending_lightning_receives().await? {
+                // Bark skips a receive its daemon is already claiming.
+                if let Err(error) = wallet
+                    .try_claim_lightning_receive(receive.payment_hash, false)
+                    .await
+                {
+                    first_error.get_or_insert(error);
+                }
+            }
+            first_error.map_or(Ok(()), Err)
+        }
+        .await;
+        match claimed {
+            Ok(()) => self.failures.succeeded("lightning claim"),
+            Err(error) => self.fail("lightning claim", error),
         }
     }
 

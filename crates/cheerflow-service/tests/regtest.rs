@@ -2146,6 +2146,153 @@ async fn a_filter_change_applies_to_the_next_cheer() {
     client.shutdown().await;
 }
 
+/// A cheer paid by Lightning is credited within seconds without Bark's
+/// daemon: with the computer's clock behind, the server refuses Bark's
+/// subscription to its notices, and the daemon checks only every other
+/// minute, by when a held payment may have been handed back
+/// (`run::LIGHTNING_CHECK_INTERVAL`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the regtest stack"]
+async fn a_lightning_cheer_is_claimed_within_seconds() {
+    let dir = TempDir::new("ln-claim");
+    let datadir = dir.0.join("bark");
+    let ledger_path = datadir.join(LEDGER_FILE);
+    let service_keys = Keys::generate();
+    let size = PoolSize::new(2, 2, 250).unwrap();
+    drop(in_turn(Box::pin(wallet::create_with(&datadir, &setup()))).await.unwrap());
+    let (service, _) = in_turn(Box::pin(startup::start(&datadir, &setup(), service_keys.public_key(), size)))
+        .await
+        .unwrap();
+    // Neither the server's notice nor the daemon's check, then.
+    service.wallet.stop_daemon_wait().await.unwrap();
+
+    let identity = Keys::generate();
+    let endpoint = Endpoint {
+        identity: identity.public_key(),
+        created_at: Timestamp::now(),
+        identifier: String::new(),
+        service: service_keys.public_key(),
+        relays: vec![relay_url()],
+        methods: vec![Method::Lightning, Method::Ark],
+        limits: Vec::new(),
+        min_vtxo: Some(VTXO_LIMITS.min),
+        max_vtxos: VTXO_LIMITS.max,
+        currency: None,
+        max_len_message: None,
+        max_len_name: None,
+        pow: None,
+        expiration: None,
+        description: String::new(),
+    };
+    let started = Timestamp::from_secs(Timestamp::now().as_secs() - 1);
+    let mut pipeline = Pipeline::new(service_keys.clone(), pipeline::Settings::default(), started);
+    pipeline
+        .add_endpoint(&identity.sign_event(endpoint.to_unsigned()).unwrap())
+        .unwrap();
+
+    let reply_keys = Keys::generate();
+    let client = viewer(&reply_keys).await;
+    let mut notifications = client.notifications();
+    client
+        .subscribe(
+            Filter::new()
+                .kinds([kind::WRAP, kind::STORED_WRAP])
+                .pubkey(reply_keys.public_key()),
+        )
+        .await
+        .unwrap();
+    client
+        .subscribe(Filter::new().kind(kind::STATUS).author(service_keys.public_key()))
+        .await
+        .unwrap();
+    let status = |accepting: bool| {
+        move |event: &Event| {
+            event.kind == kind::STATUS
+                && Status::from_event(event).unwrap().is_accepting(Timestamp::now()) == accepting
+        }
+    };
+
+    let (commands, command_receiver) = tokio::sync::mpsc::channel(8);
+    let (report_sender, _reports) = tokio::sync::mpsc::channel(256);
+    let settings = Settings {
+        currency: None,
+        alert_age: ALERT_AGE,
+        salt: [5; 32],
+        blocked: cheerflow_service::filter::Blocked::default(),
+    };
+    let delivery = Delivery {
+        sink: Arc::new(MockSink::new()),
+        settings,
+    };
+    let running = tokio::spawn(run::run(
+        service,
+        service_keys.clone(),
+        pipeline,
+        UsdRates,
+        delivery,
+        None,
+        size,
+        None,
+        command_receiver,
+        report_sender,
+    ));
+    wait_for(&mut notifications, status(false)).await;
+    commands.send(run::Command::Accept).await.unwrap();
+    wait_for(&mut notifications, status(true)).await;
+
+    let payer = Keys::generate();
+    let request = Request {
+        payer: payer.public_key(),
+        created_at: Timestamp::now(),
+        service: service_keys.public_key(),
+        endpoint: endpoint.coordinate(),
+        reply_key: reply_keys.public_key(),
+        amount: RequestAmount::Btc(Sats::new(21_000).unwrap()),
+        name: Some("Ada".to_owned()),
+        live_event: None,
+        message: "by Lightning".to_owned(),
+    };
+    let id = request.to_rumor().compute_id();
+    let wrap = wrap::seal_and_wrap(
+        &payer,
+        request.to_rumor(),
+        service_keys.public_key(),
+        Timestamp::now(),
+        &Randomness::generate(),
+    )
+    .unwrap()
+    .sign(&wrap::random_bytes());
+    client.send_event(&wrap).to([relay_url()]).await.unwrap();
+    let reply = wait_for(&mut notifications, |event| event.kind == kind::WRAP).await;
+    let reply = wrap::open(&reply_keys, &reply)
+        .unwrap()
+        .reply_for(service_keys.public_key(), id)
+        .unwrap();
+    let ReplyBody::Invoice(invoice) = reply.body else {
+        panic!("not an invoice");
+    };
+    let bolt11 = invoice.bolt11.unwrap();
+
+    // The payment settles once the wallet claims it.
+    let paying = Instant::now();
+    let mut paid_by = script(&["pay-invoice", bolt11.as_str()])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = paying + Duration::from_secs(20);
+    while paid(&ledger_path, &id.to_hex()).0 != "paid" {
+        assert!(Instant::now() < deadline, "not credited within 20 s of paying");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    eprintln!("credited {:?} after paying", paying.elapsed());
+    assert!(paid_by.wait().unwrap().success());
+
+    commands.send(run::Command::Shutdown).await.unwrap();
+    wait_for(&mut notifications, status(false)).await;
+    running.await.unwrap().unwrap();
+    client.shutdown().await;
+}
+
 /// The payer side, as the cheer page runs it (`cheerflow-payer`): the link
 /// resolved from the relay and watched (the service starting to accept, a
 /// newer endpoint, pausing), a USD request with the endpoint's proof of
