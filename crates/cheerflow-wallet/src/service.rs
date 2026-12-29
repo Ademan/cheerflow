@@ -40,7 +40,7 @@ use cheerflow_service::user_value::{
     AcceptOnStreamStart, AlertCreatedAt, BackupFolder, BalanceFirst, BalanceUnit, RefreshOnPause,
     RefreshWhileAccepting, RestoredAt, SessionsFollowObs, WordsSavedAt,
 };
-use cheerflow_service::wallet::{self, Setup};
+use cheerflow_service::wallet::{self, NotCreated, Setup};
 use nostr::key::Keys;
 use nostr::types::{RelayUrl, Timestamp};
 use tokio::sync::{mpsc, oneshot};
@@ -55,6 +55,11 @@ const BALANCE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How long quitting waits for the service to publish `paused` and stop.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long to wait before trying again to create the wallet when the Ark
+/// server can't be reached: doubling from the first to the last.
+const CREATE_RETRY: Duration = Duration::from_secs(5);
+const CREATE_RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// The widget created on first run (`cheerflow-wallet.md` §3.1.1).
 const ALERT_WIDGET: &str = "cheerflow.alert";
@@ -202,7 +207,25 @@ async fn run(
 ) -> anyhow::Result<Next> {
     let datadir = &options.datadir;
     let _ = updates.send(Update::Opening);
-    let opened = host::open(datadir, &options.setup, true).await?;
+    let mut retry = CREATE_RETRY;
+    let opened = loop {
+        match host::open(datadir, &options.setup, true).await {
+            Ok(opened) => {
+                if retry != CREATE_RETRY {
+                    let _ = updates.send(Update::Opening);
+                }
+                break opened;
+            }
+            Err(error) if error.downcast_ref::<NotCreated>().is_some() => {
+                let _ = updates.send(Update::Unreachable(format!("{error:#}")));
+                if !wait_to_retry(retry, requests).await {
+                    return Ok(Next::Stop);
+                }
+                retry = (retry * 2).min(CREATE_RETRY_MAX);
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let mut service = opened.service;
     let keys = opened.keys;
     let _ = updates.send(Update::Restored(
@@ -288,6 +311,27 @@ async fn run(
             pool_size,
             after: Some(created_at),
         };
+    }
+}
+
+/// Waits `delay` before the wallet is tried again. `false`: the window asked
+/// to quit, which is answered, or is gone. Without a wallet there's nothing
+/// to pause or wait for, and the window offers nothing else.
+async fn wait_to_retry(delay: Duration, requests: &mut mpsc::UnboundedReceiver<Request>) -> bool {
+    let wait = tokio::time::sleep(delay);
+    tokio::pin!(wait);
+    loop {
+        tokio::select! {
+            () = &mut wait => return true,
+            request = requests.recv() => match request {
+                Some(Request::Shutdown(done)) => {
+                    let _ = done.send(());
+                    return false;
+                }
+                None => return false,
+                Some(_) => {}
+            },
+        }
     }
 }
 
@@ -1602,6 +1646,79 @@ mod tests {
         let (done, stopped) = std_mpsc::channel();
         requests.send(Request::Shutdown(done)).unwrap();
         stopped.recv_timeout(STOP_TIMEOUT).expect("stopped in time");
+    }
+
+    /// A first launch with no Ark server to reach says so and keeps trying,
+    /// and quitting meanwhile is answered.
+    #[test]
+    fn quits_while_the_server_is_out_of_reach() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir =
+            std::env::temp_dir().join(format!("cheerflow-app-unreachable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut setup = Setup::new(wallet::Network::Signet).unwrap();
+        setup.config.server_address = "http://127.0.0.1:1".to_owned();
+        setup.config.esplora_address = Some("http://127.0.0.1:1".to_owned());
+        let (requests, mut updates) = start(Options {
+            datadir: dir.clone(),
+            setup,
+            relays: Some(Vec::new()),
+            spa_url: "http://localhost:8080/".to_owned(),
+            risk: Arc::default(),
+        });
+        wait_for(&mut updates, "unreachable", |u| {
+            matches!(u, Update::Unreachable(_))
+        });
+        quit(&requests);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same, on the regtest stack, with the Ark server coming within
+    /// reach later: the wallet is then made from the words first written.
+    #[test]
+    #[ignore = "needs the regtest stack"]
+    fn a_first_launch_offline_finishes_once_online() {
+        let _port = OVERLAY_PORT.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let stack = RegtestStack::read(&RegtestStack::test_env()).expect("the regtest stack is up");
+        let dir =
+            std::env::temp_dir().join(format!("cheerflow-app-offline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A port nothing listens on, until the proxy below does.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut options = regtest_options(&stack, &dir);
+        options.setup.config.server_address = format!("http://127.0.0.1:{port}");
+        let (requests, mut updates) = start(options);
+        wait_for(&mut updates, "unreachable", |u| {
+            matches!(u, Update::Unreachable(_))
+        });
+        let words = wallet::mnemonic(&dir).unwrap();
+
+        let ark = stack.ark.trim_start_matches("http://").to_owned();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.spawn(async move {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .unwrap();
+            loop {
+                let (mut from, _) = listener.accept().await.unwrap();
+                let ark = ark.clone();
+                tokio::spawn(async move {
+                    let mut to = tokio::net::TcpStream::connect(ark).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                });
+            }
+        });
+        wait_for(&mut updates, "the cheer link", |u| {
+            matches!(u, Update::Started { .. })
+        });
+        assert_eq!(wallet::mnemonic(&dir).unwrap(), words);
+        quit(&requests);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Backups and restores as the window drives them, on the regtest

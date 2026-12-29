@@ -378,6 +378,8 @@ pub enum Restore {
 pub enum Phase {
     #[default]
     Starting,
+    /// The wallet can't be created yet, for this reason; trying again.
+    Unreachable(String),
     Running,
     /// Stopped, with why if it failed.
     Stopped(Option<String>),
@@ -495,6 +497,9 @@ pub enum Update {
     Restarting,
     /// Opening the wallet, new or restored.
     Opening,
+    /// The Ark server couldn't be reached to create the wallet, for this
+    /// reason; trying again.
+    Unreachable(String),
     Backups(Backups),
     /// A backup was taken at this time.
     BackupTaken(Timestamp),
@@ -570,6 +575,7 @@ impl State {
                 self.phase = Phase::Starting;
                 self.accepting = None;
             }
+            Update::Unreachable(why) => self.phase = Phase::Unreachable(why),
             Update::Backups(backups) => self.backups = Some(backups),
             Update::BackupTaken(at) => {
                 if let Some(backups) = &mut self.backups {

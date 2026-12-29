@@ -402,7 +402,7 @@ fn App() -> Element {
     let current = state.read().clone();
     let running = current.phase == Phase::Running;
     let (pill, pill_class) = match (&current.phase, current.accepting) {
-        (Phase::Starting, _) => ("Starting", "pill"),
+        (Phase::Starting | Phase::Unreachable(_), _) => ("Starting", "pill"),
         (Phase::Stopped(_), _) => ("Stopped", "pill"),
         (Phase::Running, Some(true)) => ("Accepting cheers", "pill on"),
         (Phase::Running, _) => ("Paused", "pill"),
@@ -596,6 +596,12 @@ fn App() -> Element {
             match &current.phase {
                 Phase::Starting => rsx! {
                     p { class: "muted", "Opening your wallet and publishing your cheer link…" }
+                },
+                Phase::Unreachable(why) => rsx! {
+                    p { class: "error", role: "alert",
+                        "Cheerflow couldn't reach the Ark server to set up your wallet. Check your internet connection; it keeps trying until it gets through."
+                    }
+                    p { class: "muted", "{why}" }
                 },
                 Phase::Stopped(Some(error)) => rsx! {
                     p { class: "error", role: "alert", "The service stopped: {error}" }
