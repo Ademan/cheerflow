@@ -1,5 +1,5 @@
 //! `cheerflow restore`: a wallet from its recovery words and a backup file
-//! (`restore-proposal.md` §2), into a data directory with no wallet yet.
+//! (`restore-proposal.md` §2), for a data directory with no wallet yet.
 //! For testing; the app's restore is in its Settings, and can also replace
 //! a wallet that has never received anything.
 
@@ -39,19 +39,18 @@ impl Args {
     }
 }
 
-pub async fn run(datadir: &Path, network: Network, args: Args) -> anyhow::Result<()> {
+/// Restores for the data directory `base`, beside it ([`restore`]).
+pub async fn run(base: &Path, network: Network, args: Args) -> anyhow::Result<()> {
     let setup = if args.regtest {
         RegtestStack::read(&args.regtest_env)?.setup()
     } else {
         Setup::new(network)?
     };
-    // A crash during an earlier install is finished first, so it isn't
-    // taken for no wallet.
-    restore::finish_interrupted(datadir)?;
+    let live = restore::live(base)?;
     anyhow::ensure!(
-        !datadir.exists(),
-        "{} already exists; restore into a new --datadir (the app can replace a wallet that has never received anything)",
-        datadir.display()
+        !live.exists(),
+        "a wallet is in {}; restore with a new --datadir (the app can replace a wallet that has never received anything)",
+        live.display()
     );
 
     eprintln!("Type or paste the recovery words, then press Enter:");
@@ -66,7 +65,7 @@ pub async fn run(datadir: &Path, network: Network, args: Args) -> anyhow::Result
         "Checking {} and recovering the funds from the Ark server…",
         args.backup.display()
     );
-    let prepared = restore::prepare(datadir, &setup, &mnemonic, &args.backup).await?;
+    let prepared = restore::prepare(base, &setup, &mnemonic, &args.backup).await?;
     let recovery = &prepared.recovery;
     println!(
         "Backup of {} (Cheerflow {}); recovered {} VTXOs, {} sats; keys stored to {:?}",
@@ -99,10 +98,10 @@ pub async fn run(datadir: &Path, network: Network, args: Args) -> anyhow::Result
             );
         }
     }
-    restore::install(datadir, None)?;
+    let installed = restore::install(base, &prepared.dir, None)?;
     println!(
         "Restored into {}; start it with `serve`.",
-        datadir.display()
+        installed.live.display()
     );
     println!(
         "Never run the old installation again: two wallets on these words answer the same cheers and spend the same funds."

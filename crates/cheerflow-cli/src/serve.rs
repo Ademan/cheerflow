@@ -22,6 +22,7 @@ use cheerflow_service::overlay::server::{DEFAULT_PORT, Event};
 use cheerflow_service::pipeline::{self, Outcome, Pipeline};
 use cheerflow_service::pool::PoolSize;
 use cheerflow_service::profile;
+use cheerflow_service::restore;
 use cheerflow_service::run::{Command, Report, StreamChange, StreamCommand};
 use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::Service;
@@ -194,7 +195,9 @@ pub async fn connect(datadir: &Path, args: ConnectArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub async fn serve(datadir: &Path, network: Network, args: Args) -> anyhow::Result<()> {
+/// Serves the live wallet of the data directory `base`.
+pub async fn serve(base: &Path, network: Network, args: Args) -> anyhow::Result<()> {
+    let datadir = &restore::live(base)?;
     let network = if args.regtest {
         Network::Regtest
     } else {
@@ -226,7 +229,7 @@ pub async fn serve(datadir: &Path, network: Network, args: Args) -> anyhow::Resu
     };
 
     // Only a regtest wallet is created here; on signet, `create` first.
-    let opened = host::open(datadir, &setup, args.regtest).await?;
+    let opened = host::open(base, &setup, args.regtest).await?;
     if opened.created {
         println!("Created a regtest wallet in {}", datadir.display());
     }

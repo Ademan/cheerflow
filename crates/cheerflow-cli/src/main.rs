@@ -145,10 +145,13 @@ async fn main() -> anyhow::Result<()> {
         Command::Restore(args) => args.default_datadir(),
         _ => None,
     };
-    let datadir = match (cli.datadir, regtest_datadir) {
+    let base = match (cli.datadir, regtest_datadir) {
         (Some(datadir), _) | (None, Some(datadir)) => datadir,
         (None, None) => wallet::default_datadir(cli.network)?,
     };
+    // The live wallet's folder: a restore's, once one is installed. `serve`
+    // and `restore` take the data directory itself.
+    let datadir = cheerflow_service::restore::live(&base)?;
 
     let network = cli.network;
     let open = |daemon| open(&datadir, network, daemon);
@@ -164,11 +167,11 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Refresh { all, no_wait } => refresh(&open(false).await?, all, no_wait).await,
         Command::Watch { relay } => watch(&datadir, network, &relay).await,
-        Command::Serve(args) => serve::serve(&datadir, network, args).await,
+        Command::Serve(args) => serve::serve(&base, network, args).await,
         Command::StreamlabsConnect(args) => serve::connect(&datadir, args).await,
         Command::Overlay(command) => overlay::run(&datadir, command),
         Command::Events(args) => events::run(&datadir, args),
-        Command::Restore(args) => restore::run(&datadir, network, args).await,
+        Command::Restore(args) => restore::run(&base, network, args).await,
     }
 }
 
