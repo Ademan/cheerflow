@@ -18,6 +18,7 @@
 
 mod quit;
 mod review;
+mod sending;
 mod service;
 mod settings;
 mod state;
@@ -103,6 +104,10 @@ textarea { font: inherit; font-size: .9rem; color: var(--cf-text); background: v
 select { font: inherit; color: var(--cf-text); background: var(--cf-bg); border: 1px solid var(--cf-border-strong); border-radius: .375rem; padding: .375rem .5rem; }
 .warning-text { color: var(--cf-warning); }
 .hint { font-size: .8rem; color: var(--cf-muted); margin: .25rem 0 0; }
+.wrap { word-break: break-all; }
+.summary { display: grid; grid-template-columns: max-content 1fr; gap: .25rem .75rem; margin: .5rem 0; }
+.summary dt { color: var(--cf-muted); }
+.summary dd { margin: 0; }
 .header-action { margin-left: auto; margin-top: 0; }
 button.attention { border-color: var(--cf-warning); color: var(--cf-warning); }
 .review { list-style: none; margin: 0; padding: 0; }
@@ -295,6 +300,7 @@ enum View {
     Settings,
     Review,
     Activity,
+    Send,
 }
 
 #[component]
@@ -521,6 +527,7 @@ fn App() -> Element {
                             },
                             if unread > 0 { "Activity ({unread})" } else { "Activity" }
                         }
+                        button { onclick: move |_| view.set(View::Send), "Send" }
                         button { onclick: move |_| view.set(View::Settings), "Settings" }
                     }
                 }
@@ -603,6 +610,13 @@ fn App() -> Element {
                     items: current.review.clone(),
                     candidates: current.candidates.clone(),
                     note: current.review_note.clone(),
+                    running,
+                }
+            }
+            if view() == View::Send {
+                sending::SendView {
+                    sending: current.sending.clone(),
+                    balance: current.balance,
                     running,
                 }
             }

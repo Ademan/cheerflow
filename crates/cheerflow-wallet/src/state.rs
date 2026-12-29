@@ -373,6 +373,35 @@ pub enum Restore {
     Done { replaced: Option<String> },
 }
 
+/// A payment out, as the Send screen shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SendQuote {
+    /// "Lightning", "Ark" or "on-chain".
+    pub kind: String,
+    pub destination: String,
+    /// What the recipient gets, the fee, and both: in sats.
+    pub amount: u64,
+    pub fee: u64,
+    pub total: u64,
+    /// The payment request's label or message, if any.
+    pub note: Option<String>,
+}
+
+/// Where a payment out is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sending {
+    /// Working out the fee.
+    Quoting,
+    /// Worked out, for the streamer to confirm.
+    Quoted(SendQuote),
+    /// Confirmed and being sent.
+    InProgress(SendQuote),
+    /// Sent. `reference`: the transaction id, payment hash or Ark movement.
+    Sent { quote: SendQuote, reference: String },
+    /// Not worked out or not sent, for this reason.
+    Failed(String),
+}
+
 /// Where the service is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -395,6 +424,8 @@ pub struct State {
     /// The cheer link, once the endpoint is published.
     pub link: Option<String>,
     pub balance: Option<Balance>,
+    /// The Send screen's payment, if one is under way or just done.
+    pub sending: Option<Sending>,
     /// Which unit the balance shows first.
     pub balance_first: BalanceUnit,
     /// Newest first.
@@ -510,6 +541,8 @@ pub enum Update {
     /// What a change to the backup folder did.
     BackupNote(String),
     Restore(Restore),
+    /// A payment out, or `None` once it's put away.
+    Send(Option<Sending>),
     /// Whether to say what to do after a restore.
     Restored(bool),
     Recovering(Option<Recovering>),
@@ -595,6 +628,7 @@ impl State {
             }
             Update::BackupNote(note) => self.backup_note = Some(note),
             Update::Restore(restore) => self.restore = Some(restore),
+            Update::Send(sending) => self.sending = sending,
             Update::Restored(restored) => self.restored = restored,
             Update::Recovering(recovering) => self.recovering = recovering,
             Update::Stream(stream) => self.stream = Some(stream),

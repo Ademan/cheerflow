@@ -14,6 +14,10 @@ pub struct Risk {
     pub refreshing: u64,
     /// Sats of Lightning payments received but not yet claimed.
     pub claiming: u64,
+    /// Sats of a payment out the streamer confirmed, still being sent.
+    pub sending: u64,
+    /// Sats of payments out Bark hasn't finished: Lightning, Ark, offboards.
+    pub outgoing: u64,
     /// The lower refresh threshold: less than this waiting is no reason to
     /// stay.
     pub lower: u64,
@@ -28,6 +32,13 @@ impl Risk {
             reasons.push(format!(
                 "{} sats of Lightning cheers are still being claimed. If Cheerflow stays closed too long, they can be lost.",
                 group(self.claiming)
+            ));
+        }
+        let sending = self.sending.max(self.outgoing);
+        if sending > 0 {
+            reasons.push(format!(
+                "A payment of {} sats is still being sent. Quitting now could leave it unfinished until Cheerflow opens again.",
+                group(sending)
             ));
         }
         if self.refreshing > 0 {
@@ -72,5 +83,14 @@ mod tests {
         assert!(risk.reasons()[0].starts_with("A refresh of 21,000 sats"));
         risk.claiming = 500;
         assert_eq!(risk.reasons().len(), 2);
+        // A payment out, in flight or in Bark: said once, the larger.
+        risk.sending = 5_000;
+        risk.outgoing = 5_100;
+        assert_eq!(risk.reasons().len(), 3);
+        assert!(
+            risk.reasons()
+                .iter()
+                .any(|r| r.starts_with("A payment of 5,100 sats"))
+        );
     }
 }

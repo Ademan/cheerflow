@@ -32,7 +32,8 @@ use cheerflow_service::profile;
 use cheerflow_service::refresh::Thresholds;
 use cheerflow_service::restore::{self, Prepared};
 use cheerflow_service::review::{Action, Answer};
-use cheerflow_service::run::{self, Command, NewSettings, Report, StreamCommand};
+use cheerflow_service::run::{self, Command, NewSettings, Report, SendLog, StreamCommand};
+use cheerflow_service::send;
 use cheerflow_service::sink::{Delivery, MockSink, Sink};
 use cheerflow_service::startup::{LEDGER_FILE, Service};
 use cheerflow_service::streamlabs::{self, Account, Streamlabs};
@@ -44,14 +45,22 @@ use cheerflow_service::wallet::{self, NotCreated, Setup};
 use nostr::key::Keys;
 use nostr::types::{RelayUrl, Timestamp};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::quit::Risk;
 use crate::settings::{self, Form};
-use crate::state::{self, Balance, Cheer, Name, Restore, Saving, StreamSettings, Update};
+use crate::state::{
+    self, Balance, Cheer, Name, Restore, Saving, SendQuote, Sending, StreamSettings, Update,
+};
 
 /// How often the balance is read besides after credits: payments that
 /// aren't cheers, and refreshes, change it too.
 const BALANCE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The service threads' stack. Polling Bark's payments (the Send screen)
+/// takes more than the 2 MiB tokio gives a thread by default, at least in a
+/// debug build.
+const SERVICE_STACK: usize = 8 * 1024 * 1024;
 
 /// How long quitting waits for the service to publish `paused` and stop.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -108,6 +117,17 @@ pub enum Request {
     SetRefresh(String, String),
     /// Pause, then quit once nothing's pending (refreshes, claims).
     QuitWhenDone,
+    /// Work out paying this invoice, address or BIP 321 URI, with the
+    /// amount as typed (sats; empty if the destination has one), for the
+    /// streamer to confirm.
+    QuoteSend {
+        destination: String,
+        amount: String,
+    },
+    /// Send the payment worked out.
+    ConfirmSend,
+    /// Put the Send screen's payment away: one worked out isn't sent.
+    CancelSend,
     /// Send the recovery words, to show.
     ShowWords,
     /// Stop showing the recovery words.
@@ -166,6 +186,7 @@ pub fn start(
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
                     .thread_name("service-worker")
+                    .thread_stack_size(SERVICE_STACK)
                     .enable_all()
                     .build()
                     .expect("failed to build the service runtime");
@@ -603,6 +624,12 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
     // incomplete, waiting for the streamer.
     let mut preparing: Option<Preparing> = None;
     let mut prepared: Option<Prepared> = None;
+    // A payment out being worked out, worked out and waiting for the
+    // streamer, and being sent: beside the loop, so a slow Lightning
+    // payment holds nothing up.
+    let mut quoting: Option<JoinHandle<anyhow::Result<send::Quote>>> = None;
+    let mut quote: Option<send::Quote> = None;
+    let mut sending: Option<JoinHandle<(send::Quote, anyhow::Result<send::Sent>)>> = None;
     let mut quit_when_done = false;
     send_cheers(store, updates);
     send_review(&commands, updates).await;
@@ -612,6 +639,39 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
     let exit = loop {
         tokio::select! {
             finished = &mut running => break Exit::Ended(finished),
+            quoted = joined(&mut quoting) => {
+                quoting = None;
+                let _ = updates.send(Update::Send(Some(match quoted {
+                    Ok(Ok(worked_out)) => {
+                        let shown = Sending::Quoted(send_quote(&worked_out));
+                        quote = Some(worked_out);
+                        shown
+                    }
+                    Ok(Err(error)) => Sending::Failed(format!("{error:#}")),
+                    Err(error) => Sending::Failed(format!("{error}")),
+                })));
+            }
+            sent = joined(&mut sending) => {
+                sending = None;
+                risk.lock().unwrap().sending = 0;
+                let shown = match sent {
+                    Ok((quote, result)) => {
+                        let shown = match &result {
+                            Ok(sent) => Sending::Sent {
+                                quote: send_quote(&quote),
+                                reference: sent.reference.clone(),
+                            },
+                            Err(error) => Sending::Failed(format!("Not sent: {error:#}")),
+                        };
+                        let result = result.map_err(|error| format!("{error:#}"));
+                        let _ = commands.send(Command::Sent(SendLog { quote, result })).await;
+                        shown
+                    }
+                    Err(error) => Sending::Failed(format!("The payment's task failed ({error}); check the balance and the activity before trying again.")),
+                };
+                let _ = updates.send(Update::Send(Some(shown)));
+                send_balance(&commands, updates, &risk).await;
+            }
             Some(report) = reports.recv() => {
                 if let Report::Status { accepting: now, .. } = &report {
                     accepting = *now;
@@ -798,6 +858,63 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
                         Err(error) => Update::Notice(format!("Couldn't save that: {error:#}")),
                     });
                 }
+                Some(Request::QuoteSend { destination, amount }) if sending.is_none() => {
+                    quote = None;
+                    if let Some(task) = quoting.take() {
+                        task.abort();
+                    }
+                    match send::parse_sats(&amount) {
+                        Ok(amount) => match send::wallet(&commands).await {
+                            Ok(wallet) => {
+                                let _ = updates.send(Update::Send(Some(Sending::Quoting)));
+                                quoting = Some(tokio::spawn(async move {
+                                    send::quote(&wallet, &destination, amount).await
+                                }));
+                            }
+                            Err(error) => {
+                                let _ = updates.send(Update::Send(Some(Sending::Failed(format!("{error:#}")))));
+                            }
+                        },
+                        Err(error) => {
+                            let _ = updates.send(Update::Send(Some(Sending::Failed(format!("{error:#}")))));
+                        }
+                    }
+                }
+                // One is being sent.
+                Some(Request::QuoteSend { .. }) => {}
+                Some(Request::ConfirmSend) => {
+                    if let (Some(confirmed), None) = (quote.take(), &sending) {
+                        match send::wallet(&commands).await {
+                            Ok(wallet) => {
+                                risk.lock().unwrap().sending = confirmed.total;
+                                let _ = updates.send(Update::Send(Some(Sending::InProgress(send_quote(&confirmed)))));
+                                sending = Some(tokio::spawn(async move {
+                                    let result = send::send(&wallet, &confirmed).await;
+                                    (confirmed, result)
+                                }));
+                            }
+                            Err(error) => {
+                                let _ = updates.send(Update::Send(Some(Sending::Failed(format!("{error:#}")))));
+                            }
+                        }
+                    }
+                }
+                Some(Request::CancelSend) => {
+                    quote = None;
+                    if let Some(task) = quoting.take() {
+                        task.abort();
+                    }
+                    if sending.is_none() {
+                        let _ = updates.send(Update::Send(None));
+                    }
+                }
+                // A restore starts everything again, which would stop a
+                // payment halfway.
+                Some(Request::Restore { .. }) if sending.is_some() => {
+                    let _ = updates.send(Update::Restore(Restore::Failed(
+                        "A payment is still being sent; restore once it's done.".to_owned(),
+                    )));
+                }
                 Some(Request::Restore { words, file }) if preparing.is_none() => {
                     prepared = None;
                     let refused = |why: String| Update::Restore(Restore::Failed(format!(
@@ -946,6 +1063,26 @@ async fn run_loop<S: Sink + Send + Sync + 'static>(
         std::process::exit(0);
     }
     result.map(|()| Ended::Stopped)
+}
+
+/// A task's result once it's done; never, if there's none.
+async fn joined<T>(task: &mut Option<JoinHandle<T>>) -> Result<T, tokio::task::JoinError> {
+    match task {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// A payment worked out, as the Send screen shows it.
+fn send_quote(quote: &send::Quote) -> SendQuote {
+    SendQuote {
+        kind: quote.kind.to_string(),
+        destination: quote.destination.clone(),
+        amount: quote.amount,
+        fee: quote.fee,
+        total: quote.total,
+        note: quote.note.clone(),
+    }
 }
 
 /// A restore being prepared ([`prepare`]). Not `Send` (it holds the
@@ -1294,7 +1431,14 @@ async fn send_balance(
             currency,
             quote,
         })) => {
-            risk.lock().unwrap().claiming = balance.claimable_lightning_receive.to_sat();
+            {
+                let mut risk = risk.lock().unwrap();
+                risk.claiming = balance.claimable_lightning_receive.to_sat();
+                risk.outgoing = (balance.pending_arkoor_send
+                    + balance.pending_lightning_send
+                    + balance.pending_offboard)
+                    .to_sat();
+            }
             let _ = updates.send(Update::Balance(Balance {
                 spendable: balance.spendable.to_sat(),
                 refreshing: balance.pending_in_round.to_sat(),
@@ -1645,6 +1789,39 @@ mod tests {
 
         requests.send(Request::BackedUp).unwrap();
         wait_for(&mut updates, "backed up", |u| *u == Update::BackedUp(true));
+
+        // Send: what's refused is said, and nothing is sent; Cancel puts
+        // it away.
+        let refused = |requests: &mpsc::UnboundedSender<Request>,
+                       updates: &mut mpsc::UnboundedReceiver<Update>,
+                       destination: &str,
+                       amount: &str,
+                       why: &str| {
+            requests
+                .send(Request::QuoteSend {
+                    destination: destination.to_owned(),
+                    amount: amount.to_owned(),
+                })
+                .unwrap();
+            wait_for(
+                updates,
+                why,
+                |u| matches!(u, Update::Send(Some(Sending::Failed(said))) if said.contains(why)),
+            );
+        };
+        // BIP 173's mainnet example, on regtest.
+        let mainnet = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        refused(&requests, &mut updates, mainnet, "5k", "whole number");
+        refused(&requests, &mut updates, mainnet, "1000", "another network");
+        refused(
+            &requests,
+            &mut updates,
+            "nonsense",
+            "",
+            "can pay on this network",
+        );
+        requests.send(Request::CancelSend).unwrap();
+        wait_for(&mut updates, "put away", |u| *u == Update::Send(None));
 
         let (done, stopped) = std_mpsc::channel();
         requests.send(Request::Shutdown(done)).unwrap();
